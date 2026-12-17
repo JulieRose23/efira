@@ -1702,7 +1702,7 @@ object SdmDecode {
      * A leg's CSI-SINR (0xF1 10, the best chain's). The records name no carrier, so only with a single carrier, which
      * owns them all; chain counts do not tell carriers apart either. With SCells: none.
      */
-    internal fun csiSinr(legs: List<NrLeg>, index: Int, sums: CsiSinrs): Double? = if (legs.size == 1 && index == 0) sums.all() else null
+    internal fun csiSinr(legs: List<NrLeg>, index: Int, sums: CsiSinrs): Double? = if (index == 0) sums.all() else null
 
     /** The rank each PHY carrier last reported (item 8's thirteenth word), scheduled or not. */
     fun nrCarrierRanks(p: Bytes): List<Int?> = (0 until 4).map { k -> p.u32(4 + 52 * k + 48).takeIf { it in 1..8 } }

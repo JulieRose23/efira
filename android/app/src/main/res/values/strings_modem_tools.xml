@@ -116,7 +116,9 @@
     <string name="modem_dense_pages">Dense rows</string>
     <string name="modem_dense_pages_hint">Tighter rows on CA Matrix, Data Metrics and other pages, so more fits on screen</string>
     <string name="modem_title_voice">Voice service in the title</string>
-    <string name="modem_title_voice_hint">VoLTE, VoNR or VoWiFi after the network name while the SIM is registered for calls; nothing when it is not</string>
+	<string name="modem_title_voice_hint">VoLTE, VoNR or VoWiFi after the network name while the SIM is registered for calls; nothing when it is not</string>
+	<string name="modem_nr_csi">CSI levels in the NR header</string>
+    <string name="modem_nr_csi_hint">Show CSI-RSRP and CSI-SINR instead of SS-RSRP and SS-SINR in 5G NSA and SA</string>
     <string name="customize_ca">CA Matrix DL</string>
     <string name="customize_ca_hint">Carrier layout, SCell colours</string>
     <string name="customize_chart_hint">Straight or stepped lines, throughput fill</string>

@@ -91,6 +91,7 @@ internal val LocalNamesSide = staticCompositionLocalOf { NamesSide.VALUES }
 
 /** SCell colouring ([carrierInk]), provided with the pages' size (ModemSized). */
 internal val LocalSccInk = staticCompositionLocalOf { SccColors() }
+internal val LocalNrCsi = staticCompositionLocalOf { false }
 
 /**
  * Display settings resolved for one SIM: its own where set, else the all-SIM ones. Provided to the serving panel and
@@ -106,6 +107,7 @@ internal data class ModemCustom(
     val densePages: Boolean,
     /** The title names what IMS voice is registered over after the network. */
     val titleVoice: Boolean,
+	val nrCsi: Boolean = false,
     val cellsHead: CellsHead,
     val caLayout: CaLayout,
     val sccInk: SccColors,
@@ -172,6 +174,7 @@ private fun modemCustomOf(services: EfiraApp.Services, slot: Int?, read: Mutable
         namesSide = settings.modemNamesSide.now(),
         densePages = settings.modemDensePages.now(),
         titleVoice = settings.modemTitleVoice.now(),
+		nrCsi = settings.modemNrCsi.now(),
         cellsHead = settings.modemCellsHead.now(),
         caLayout = settings.modemCaLayout.now(),
         sccInk = settings.modemSccInk.now(),

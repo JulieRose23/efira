@@ -336,6 +336,7 @@ class Settings(private val context: Context) {
     val modemDensePages: SimScoped<Boolean> = scopedBool("modemDensePages", false)
     /** What IMS voice is registered over (VoLTE, VoNR, VoWiFi) after the network name in the title. Default off. */
     val modemTitleVoice: SimScoped<Boolean> = scopedBool("modemTitleVoice", false)
+	val modemNrCsi: SimScoped<Boolean> = scopedBool("modemNrCsi", false)
     /** SCell colours on the CA matrices and tables; default one step of the app's gradient each. */
     val modemSccInk: SimScoped<SccColors> = run {
         val all = Stored(SccColors.parse(prefs.getString("modemSccInk", null)) ?: SccColors()) {
@@ -394,7 +395,7 @@ class Settings(private val context: Context) {
     /** Every choice with per-SIM overrides, so a SIM's overrides can be reset together. */
     val simScoped: List<SimScoped<*>> = listOf(
         nrCellIdFormat, pciFormat, tacFormat, lteCellIdFormat, wcdmaLacFormat, wcdmaCellIdFormat, gsmLacFormat, gsmCellIdFormat, gnbLength,
-        modemNamesSide, modemDensePages, modemTitleVoice, modemCellsHead, modemCaLayout, modemSccInk, modemHighlights, modemRowsNrNsa, modemRowsNrSa, modemRowsLte, modemRowsOlder, modemDenseRows, modemServingShade, modemSameCellBeams, modemChartLine, modemChartFill,
+        modemNamesSide, modemDensePages, modemTitleVoice, modemNrCsi, modemCellsHead, modemCaLayout, modemSccInk, modemHighlights, modemRowsNrNsa, modemRowsNrSa, modemRowsLte, modemRowsOlder, modemDenseRows, modemServingShade, modemSameCellBeams, modemChartLine, modemChartFill,
         modemListOrder, modemSignallingHints, modemSignallingHeaders, modemSignallingFollow, modemMessagePane, modemLegends,
     ) + highlightPlaces.values
 

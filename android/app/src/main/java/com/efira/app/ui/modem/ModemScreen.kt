@@ -1479,7 +1479,7 @@ internal fun ModemSized(scale: Float, custom: ModemCustom, taStepM: Double, span
     val sized = remember(density, scale) { Density(density.density * scale, density.fontScale) }
     val rowAir = animateDpAsState(if (custom.densePages) DENSE_ROW_AIR else ROW_AIR, tween(220, easing = FastOutSlowInEasing), label = "row air")
     CompositionLocalProvider(
-        LocalDensity provides sized, LocalRowAir provides rowAir, LocalNciShow provides custom.nci, LocalPciFormat provides custom.pci, LocalIdFormats provides custom.ids,
+        LocalDensity provides sized, LocalRowAir provides rowAir, LocalNciShow provides custom.nci, LocalPciFormat provides custom.pci, LocalIdFormats provides custom.ids, LocalNrCsi provides custom.nrCsi,
         LocalTaStepM provides taStepM, LocalNamesSide provides custom.namesSide, LocalCellsHead provides custom.cellsHead, LocalCaLayout provides custom.caLayout, LocalSccInk provides custom.sccInk, LocalLegends provides custom.legends,
         LocalHighlights provides rememberHighlightInks(custom.highlights, custom.highlightPlaces),
         LocalChartLook provides custom.chart, LocalChartSpan provides (span ?: LocalChartSpan.current), LocalTableRows provides custom.rows,
@@ -1940,16 +1940,23 @@ internal fun ServingPanel(sim: ResolvedSim, primary: ResolvedCell, modifier: Mod
                     Cell(if (nr) "SSB-ARFCN" else channelLabel(cell.rat), cell.arfcn?.toString(), 1f, ink = LocalHighlights.current.at(HighlightPlace.PANEL).marked(null, null, channelKey(cell)))
                     Cell(idLabel(cell.rat), hideId(cell.pci?.let { pci.id(cell.rat, it) }), 0.7f, hides)
                     // NR without SS levels (Android, some modems in NSA) falls back to the CSI levels.
-                    val csiPower = nr && cell.rsrp == null && cell.csiRsrp != null
-                    val csiQuality = nr && cell.sinr == null && cell.csiSinr != null
-                    val power = if (csiPower) cell.csiRsrp else cell.rsrp ?: cell.rssi
+                    val preferCsi = LocalNrCsi.current
+                    val diagNr = if (nr) sim.sim.diag?.nr?.let { list ->
+                        list.firstOrNull { it.pcell == true && (cell.pci == null || it.pci == cell.pci) }
+                            ?: list.firstOrNull { it.csiRsrp != null || it.csiSinr != null }
+                    } else null
+                    val nrCsiRsrp = cell.csiRsrp ?: diagNr?.csiRsrp
+                    val nrCsiSinr = cell.csiSinr ?: diagNr?.csiSinr
+                    val csiPower = nr && (preferCsi || (cell.rsrp == null && nrCsiRsrp != null))
+                    val csiQuality = nr && (preferCsi || (cell.sinr == null && nrCsiSinr != null))
+                    val power = if (csiPower) nrCsiRsrp else cell.rsrp ?: cell.rssi
                     BarCell(if (csiPower) "CSI-RSRP" else if (nr) "SS-RSRP" else if (cell.rat == Rat.LTE) "RSRP" else if (cell.rat == Rat.GSM) "RxLev" else "RSCP", power, "dBm", levelOf(cell.rat), 1.3f, cell.rat)
                     // GSM C/I: the bursts' SNR, from a call's channel or else the serving cell's CCCH (Qualcomm).
                     if (cell.rat == Rat.GSM) BarCell("C/I", sim.sim.diag?.gsm?.ci, "dB", Level.C2I, 1.1f, cell.rat)
                     // WCDMA has no SINR; Ec/No instead.
                     else if (cell.rat == Rat.WCDMA) BarCell("Ec/No", cell.rsrq, "dB", Level.ECN0, 1.1f, cell.rat)
                     else BarCell(
-                        if (csiQuality) "CSI-SINR" else if (nr) "SS-SINR" else "SINR", if (csiQuality) cell.csiSinr else cell.sinr, "dB", Level.SINR, 1.1f, cell.rat,
+                        if (csiQuality) "CSI-SINR" else if (nr) "SS-SINR" else "SINR", if (csiQuality) nrCsiSinr else cell.sinr, "dB", Level.SINR, 1.1f, cell.rat,
                         // "*" marks a SINR from the signal report rather than measured (no root).
                         mark = if (!csiQuality && cell.sinrReported) "*" else "",
                     )

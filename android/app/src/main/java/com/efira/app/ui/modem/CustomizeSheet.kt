@@ -204,6 +204,8 @@ internal fun CustomizeSheet(visible: Boolean, onDismiss: () -> Unit, services: E
                             HintSwitch(R.string.modem_dense_pages, R.string.modem_dense_pages_hint, settings.modemDensePages.inScope(scope))
                             Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
                             HintSwitch(R.string.modem_title_voice, R.string.modem_title_voice_hint, settings.modemTitleVoice.inScope(scope))
+							Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
+                            HintSwitch(R.string.modem_nr_csi, R.string.modem_nr_csi_hint, settings.modemNrCsi.inScope(scope))
                             Spacer(Modifier.height(16.dp))
                         }
                         pageSection == CustomizeSection.IDS -> {
@@ -317,7 +319,7 @@ private enum class CustomizeSection(@StringRes val title: Int, @StringRes val hi
     /** The settings this section changes, to mark a SIM that has its own values there. */
     fun settings(settings: Settings): List<SimScoped<*>> = with(settings) {
         when (this@CustomizeSection) {
-            PAGES -> listOf(modemNamesSide, modemDensePages, modemTitleVoice)
+            PAGES -> listOf(modemNamesSide, modemDensePages, modemTitleVoice, modemNrCsi)
             IDS -> listOf(pciFormat, nrCellIdFormat, gnbLength, tacFormat, lteCellIdFormat, wcdmaLacFormat, wcdmaCellIdFormat, gsmLacFormat, gsmCellIdFormat)
             CELLS -> listOf(modemCellsHead, modemDenseRows, modemServingShade, modemSameCellBeams, modemRowsNrNsa, modemRowsNrSa, modemRowsLte, modemRowsOlder)
             CA -> listOf(modemCaLayout, modemSccInk)

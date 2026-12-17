@@ -742,7 +742,7 @@ static CsiSinr csi_sinr[3];
 static void csi_sinr_record(int radio, const uint8_t *b, int len) {
     if (radio < 0 || radio > 2) return;
     CsiSinr *s = &csi_sinr[radio];
-    for (int at = 12; at + 8 <= len; at += 8) {
+    for (int at = 8; at + 8 <= len; at += 8) {
         int chains = 0, best = -128;
         for (int i = 0; i < 4; i++) if (b[at + i]) chains = i + 1;
         if (!chains) continue;
@@ -945,6 +945,9 @@ static void sched_turn(int64_t mono) {
     for (int radio = 0; radio <= 2; radio++) {
         CsiSinr *c = &csi_sinr[radio];
         if (!c->seen) continue;
+        uint32_t total = 0;
+        for (int i = 0; i < 4; i++) total += c->count[i];
+        if (!total) continue;
         uint8_t out[4 + 4 * 8];
         wr32(out, span);
         for (int i = 0; i < 4; i++) { wr32(out + 4 + 8 * i, c->count[i]); wr32(out + 8 + 8 * i, (uint32_t)c->sum[i]); }
@@ -1101,7 +1104,7 @@ static void packet(const uint8_t *p, int n) {
         else if (wanted) keep_item((radio << 16) | ((0x80 | (command & 0x0f)) << 8) | (int)id, body, len);
         else if (command == 0xf1 && (id == 3 || id == 5 || id == 6 || id == 11)) sched_record(radio, id, body, len);
         else if (command == 0xf1 && id == 1) nr_power_record(radio, body, len);
-        else if (command == 0xf1 && id == 10) csi_sinr_record(radio, body, len);   /* v27 */
+        if (command == 0xf1 && id == 10) csi_sinr_record(radio, body, len); /* v27 */
         return;
     }
     if (group == 0x02 && (command == 0x70 || command == 0x71)) { rtp_record(command == 0x70, p, body, len); return; }
