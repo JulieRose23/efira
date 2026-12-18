@@ -253,6 +253,7 @@ object ModemTrack {
     fun build(
         places: List<Timed<LatLon>>, samples: List<Sample>, metric: TrackMetric, levelColor: (Double, Rat) -> Int, noData: Int,
         nsaLeg: Boolean = true,
+    nrOnly: Boolean = false,
     ): ModemTrackView {
         // Serving cells, handover count, and how each served (first, last, time, times).
         val order = LinkedHashMap<Long, Int>()
@@ -275,7 +276,7 @@ object ModemTrack {
 
         fun colorOf(sample: Sample): Int {
             if (metric == TrackMetric.CELL) return sample.cellId?.let { order[it] }?.let(::cellColor) ?: noData
-            val (value, rat) = valueOf(sample, metric, nsaLeg) ?: return noData
+            val (value, rat) = valueOf(sample, metric, nsaLeg, nrOnly) ?: return noData
             return levelColor(value, rat)
         }
 
@@ -438,11 +439,13 @@ object ModemTrack {
      * leg's value as NR, falling back to the anchor's. Null without a value, for cells (no number), and for a rate below
      * TrackLabels.MOVING_MBPS: idle time between tests is no data, not a slow link.
      */
-    fun valueOf(sample: Sample, metric: TrackMetric, nsaLeg: Boolean = true): Pair<Double, Rat>? {
+    fun valueOf(sample: Sample, metric: TrackMetric, nsaLeg: Boolean = true, nrOnly: Boolean = false): Pair<Double, Rat>? {
         if (metric == TrackMetric.CELL) return null
-        if (metric == TrackMetric.DOWN || metric == TrackMetric.UP) {
+        val rat0 = sample.rat ?: Rat.LTE
+    if (nrOnly && rat0 != Rat.NR && sample.nrRsrp == null) return null
+    if (metric == TrackMetric.DOWN || metric == TrackMetric.UP) {
             val rate = if (metric == TrackMetric.DOWN) sample.down else sample.up
-            return rate?.takeIf { it >= TrackLabels.MOVING_MBPS }?.let { it to (sample.rat ?: Rat.LTE) }
+            return rate?.takeIf { it >= TrackLabels.MOVING_MBPS }?.let { it to (if (nrOnly && sample.nrRsrp != null) Rat.NR else rat0) }
         }
         val own = when (metric) {
             TrackMetric.RSRQ -> sample.rsrq
@@ -453,7 +456,7 @@ object ModemTrack {
         }
         val rat = sample.rat ?: Rat.LTE
         // NSA: the leg's value while there is a leg (its SS-RSRP signals that the leg exists).
-        val leg = if (nsaLeg && rat == Rat.LTE && sample.nrRsrp != null) when (metric) {
+        val leg = if ((nsaLeg || nrOnly) && rat == Rat.LTE && sample.nrRsrp != null) when (metric) {
             TrackMetric.RSRQ -> sample.nrRsrq
             TrackMetric.SINR -> sample.nrSinr
             TrackMetric.RSSI -> sample.nrRssi
@@ -462,6 +465,7 @@ object ModemTrack {
         } else null
         return when {
             leg != null -> leg to Rat.NR
+            nrOnly && rat != Rat.NR -> null
             own != null -> own to rat
             else -> null
         }

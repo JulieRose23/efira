@@ -174,6 +174,7 @@ internal fun ModemMapPage(
     LaunchedEffect(handovers) { engine.setModemHandovers(handovers) }
     val metric by settings.modemMapMetric.state.collectAsStateWithLifecycle()
     val nsaLeg by settings.modemMapNsaLeg.state.collectAsStateWithLifecycle()
+    val nrOnly by settings.modemMapNrOnly.state.collectAsStateWithLifecycle()
     // Track labels are built (with the track) only while one of them is on.
     val values by settings.modemMapValues.state.collectAsStateWithLifecycle()
     val speedDown by settings.modemMapSpeedDown.state.collectAsStateWithLifecycle()
@@ -222,7 +223,7 @@ internal fun ModemMapPage(
     // Cell names per SIM, kept for the session so switching SIMs back doesn't unpack the log again.
     val namings = remember(session) { HashMap<Int, CellNaming>() }
     LaunchedEffect(engine, live) { engine.setModemLabelFade(!live) }
-    LaunchedEffect(session, slot, slot2, metric, legends, legends2, nsaLeg, noData, live, labelled, valued, labelDown, labelUp) {
+    LaunchedEffect(session, slot, slot2, metric, legends, legends2, nsaLeg, nrOnly, noData, live, labelled, valued, labelDown, labelUp) {
         val shown = session
         if (shown == null) {
             track = ModemTrackView.NONE
@@ -246,8 +247,8 @@ internal fun ModemMapPage(
                 val built = ModemTrack.build(places, samples, metric, { value, measured ->
                     val key = LegendKey.of(levelOf(metric), measured)
                     legends.of(key).color(value, betterUp = !key.level.worseUp).toArgb()
-                }, noData, nsaLeg)
-                val number: ((com.efira.app.modem.Sample) -> Double?)? = if (valued) { sample -> ModemTrack.valueOf(sample, metric, nsaLeg)?.first } else null
+                }, noData, nsaLeg, nrOnly)
+                val number: ((com.efira.app.modem.Sample) -> Double?)? = if (valued) { sample -> ModemTrack.valueOf(sample, metric, nsaLeg, nrOnly)?.first } else null
                 Triple(built, samples, if (labelled) com.efira.app.map.TrackLabels.geoJson(places, samples, number, labelDown, labelUp) else MapEngine.EMPTY)
             }
             // Two SIMs in Car mode: offset each track to its side of the road, enough to part the dots at this zoom.
@@ -257,7 +258,7 @@ internal fun ModemMapPage(
                 val other = ModemTrack.build(shown.placesUpTo(), shown.samplesUpTo(slot2), metric, { value, measured ->
                     val key = LegendKey.of(levelOf(metric), measured)
                     legends2.of(key).color(value, betterUp = !key.level.worseUp).toArgb()
-                }, noData, nsaLeg)
+                }, noData, nsaLeg, nrOnly)
                 val metres = CAR_TRACK_ASIDE_DP * EQUATOR_METRES * kotlin.math.cos(Math.toRadians(latitude)) / (512.0 * Math.pow(2.0, zoom))
                 val left = view.points.aside(metres)
                 val right = other.points.aside(-metres)
@@ -988,6 +989,7 @@ internal fun ModemMapPage(
                         MenuToggle(stringResource(R.string.modem_map_handover_marks), handovers) { settings.modemMapHandovers.set(!handovers) }
                         MenuToggle(stringResource(R.string.modem_map_motion), motionShown) { settings.modemMapMotion.set(!motionShown) }
                         MenuToggle(stringResource(R.string.modem_map_nsa_leg), nsaLeg) { settings.modemMapNsaLeg.set(!nsaLeg) }
+                    MenuToggle(stringResource(R.string.modem_map_nr_only), nrOnly) { settings.modemMapNrOnly.set(!nrOnly) }
                         LabelsRow(values, speedDown, speedUp, settings)
                         MenuSeparator()
                         FilesMenuSection(cellFiles, fileActions)

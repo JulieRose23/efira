@@ -438,7 +438,7 @@ private fun affects(part: Part, keys: Set<String>, file: SettingsFile.Parsed, ow
 
 /** Customization sections by their keys. */
 private val CUSTOMIZATION_AREAS: List<Pair<Int, Set<String>>> = listOf(
-    R.string.customize_pages to setOf("modemNamesSide", "modemDensePages", "modemTitleVoice"),
+    R.string.customize_pages to setOf("modemNamesSide", "modemDensePages", "modemTitleVoice", "modemNrCsi"),
     R.string.customize_ids to setOf("pciFormat", "nrCellIdFormat", "gnbLength", "tacFormat", "lteCellIdFormat", "wcdmaLacFormat", "wcdmaCellIdFormat", "gsmLacFormat", "gsmCellIdFormat"),
     R.string.customize_cells to setOf("modemCellsHead", "modemRowsNrNsa", "modemRowsNrSa", "modemRowsLte", "modemRowsOlder", "modemDenseRows", "modemServingShade", "modemSameCellBeams"),
     R.string.customize_ca to setOf("modemCaLayout", "modemSccInk"),
@@ -454,7 +454,7 @@ private val SETTINGS_AREAS: List<Pair<Int, Set<String>>> = listOf(
     R.string.set_group_appearance to setOf("theme", "glass", "splashAnimation"),
     R.string.nav_modem_map to setOf(
         "mapStyle", "mapVariant", "mapSatelliteLabels", "modemOnMap", "modemMapHandovers", "modemMapSpeedDown", "modemMapSpeedUp",
-        "modemMapValues", "modemMapMotion", "modemMapNsaLeg", "modemMapMetric", "indoorPins",
+        "modemMapValues", "modemMapMotion", "modemMapNsaLeg", "modemMapNrOnly", "modemMapMetric", "indoorPins",
     ),
     R.string.settings_file_area_reading to setOf("modemRate", "modemTaStep", "modemDiagMemoryDevice", "modemRawDiagLevel"),
     R.string.settings_file_area_location to setOf("modemGps", "gpsGuard"),

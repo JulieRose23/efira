@@ -222,6 +222,7 @@ class Settings(private val context: Context) {
     val modemMapMotion: Stored<Boolean> = boolValue("modemMapMotion", true)
     /** In NSA, colour the track by the NR leg, not the LTE anchor. Default on. */
     val modemMapNsaLeg: Stored<Boolean> = boolValue("modemMapNsaLeg", true)
+    val modemMapNrOnly: Stored<Boolean> = boolValue("modemMapNrOnly", false)
     /** What colours the modem map's track. */
     val modemMapMetric: Stored<TrackMetric> = enumValue("modemMapMetric", TrackMetric.RSRP, TrackMetric.entries) { it.key }
     /** Numbered pins on the indoor floor plan. Default on. */
