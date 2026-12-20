@@ -95,6 +95,10 @@ internal fun SourceChecks(services: EfiraApp.Services, source: SourceKind?, slot
 @Composable
 internal fun SourceChecksList(services: EfiraApp.Services, source: SourceKind?, slot: Int?, below: Dp = 0.dp) {
     val modem = services.modem
+    val held by modem.forcing.collectAsStateWithLifecycle()
+    val state = slot?.let { held[it] }
+    val scope = rememberCoroutineScope()
+    var clearing by remember { mutableStateOf(false) }
     var tries by remember { mutableIntStateOf(0) }
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         CheckRows(services, source, slot, tries)
@@ -106,6 +110,23 @@ internal fun SourceChecksList(services: EfiraApp.Services, source: SourceKind?, 
             },
             Modifier.fillMaxWidth(), kind = BtnKind.OUTLINE, icon = R.drawable.ic_refresh,
         )
+        if (slot != null && slot >= 0 && state != null) {
+            SetButton(
+                stringResource(R.string.modem_forcing_clear_all),
+                {
+                    if (clearing) return@SetButton
+                    clearing = true
+                    scope.launch {
+                        try {
+                            modem.force(slot, com.efira.app.modem.ForcingCommand.ClearAll(state))
+                        } finally {
+                            clearing = false
+                        }
+                    }
+                },
+                Modifier.fillMaxWidth(), kind = BtnKind.OUTLINE, enabled = !clearing,
+            )
+        }
         Column { DebugArchiveButton(services, below) }
     }
 }
