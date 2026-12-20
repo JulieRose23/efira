@@ -2628,9 +2628,9 @@ object SdmDecode {
         nrDownByCarrier = scheduled.nrCarriers.isNotEmpty(),
         nrUpByCarrier = scheduled.nrUpCarriers.isNotEmpty(),
         carriers = carriers.mapIndexed { slot, c ->
-            val rx = antennas.firstOrNull { it.pci == c.pci }
+            val rx = antennas.getOrNull(c.index)?.takeIf { it.pci == c.pci } ?: antennas.getOrNull(slot)?.takeIf { it.pci == c.pci } ?: antennas.firstOrNull { it.pci == c.pci }
             val chains = rx?.rsrp?.dropLastWhile { it == null }
-            val phy = extra.phy.firstOrNull { it.pci == c.pci }
+            val phy = extra.phy.getOrNull(c.index)?.takeIf { it.pci == c.pci } ?: extra.phy.getOrNull(slot)?.takeIf { it.pci == c.pci } ?: extra.phy.firstOrNull { it.pci == c.pci }
             val down = scheduled.lteDown.getOrNull(c.index)
             // An SCell's uplink is the n-th SCell block of 0x13 for the n-th SCell with an uplink.
             val up = if (slot == 0) scheduled.lteUp else c.takeIf { it.uplink }?.let { scheduled.lteUpScells.getOrNull(carriers.filter { o -> o.index > 0 && o.uplink }.indexOf(it)) }
