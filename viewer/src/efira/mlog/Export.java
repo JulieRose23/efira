@@ -183,6 +183,9 @@ final class Export {
                 c.put("t", s.getAt());
                 c.put("cell", s.getCellId());
                 c.put("rat", s.getRat() == null ? null : s.getRat().name().substring(0, 1));
+                // The serving cell's band and the NR leg's, for the statistics by band (Summary, its CSV and report).
+                c.put("band", s.getBand());
+                c.put("nrband", s.getNrBand());
                 c.put("rsrp", tenths(s.getRsrp()));
                 c.put("rsrq", tenths(s.getRsrq()));
                 c.put("sinr", tenths(s.getSinr()));
@@ -410,16 +413,20 @@ final class Export {
             out.put("source", snapshot.getSource().name());
             JSONArray sims = new JSONArray();
             for (SimRadio sim : snapshot.getSims()) {
-                JSONObject shown = sim(framed(sim, view));
+                SimRadio shownSim = framed(sim, view);
+                JSONObject shown = sim(shownSim);
                 if (sim.getPrimary() == null && sim.getSlot() >= 0) {
                     Long served = session.lastServedAt(sim.getSlot(), at);
                     if (served != null && session.readingAt(served).getFirst() instanceof Reading.Cells then) {
                         for (SimRadio before : then.getSnapshot().getSims()) {
-                            if (before.getSlot() == sim.getSlot() && before.getPrimary() != null) shown = sim(framed(before, view)).put("staleAt", served);
+                            if (before.getSlot() == sim.getSlot() && before.getPrimary() != null) {
+                                shownSim = framed(before, view);
+                                shown = sim(shownSim).put("staleAt", served);
+                            }
                         }
                     }
                 }
-                if (sim.getSlot() == pagesSlot && pagesSlot >= 0) shown.put("pages", pages(view, sim, at));
+                if (sim.getSlot() == pagesSlot && pagesSlot >= 0) shown.put("pages", pages(view, sim, shownSim, at));
                 sims.put(shown);
             }
             out.put("sims", sims);
@@ -432,8 +439,9 @@ final class Export {
      * withNrBands, withPscell, withLteBands, withNrWidths, withNrUplinks, withNrMaxPower, withNrPowerLimit, in its order): where the moment's window has nothing, 0 for
      * what went and each carrier's link as it last was (LinkHold.withHeld); the NR carriers' CSI-RS ports, a band and bandwidth parts the modem left out, a Shannon carrier's
      * «Tx Mode» up from its PUSCH's ports (CsiPorts.withPorts); the LTE serving cell's timing advance from its last random access
-     * where the readings carry none (Rach.withAccessTa); a neighbour on a channel two bands hold gets the band RRC gave the
-     * frequency, else a serving cell's, else the country's (Verizon's n261, not n257); NR-DC's secondary group — the carriers
+     * where the readings carry none (Rach.withAccessTa); a cell on a channel two bands hold gets only a band something said
+     * (NrBands.withNrBands: the modem's carrier, RRC, a serving cell on the same channel), never the country's or the
+     * most used; NR-DC's secondary group — the carriers
      * the modem named, and those that are cells of the group RRC configured — and its PSCell, the group's carrier the RRC's
      * sync named, are marked (DiagNrCarrier.scg, pscell); an LTE carrier the modem left without its band or width
      * gets its channel's band and the width RRC gave the cell (LteBands.withLteBands); each NR serving carrier the width of the
@@ -467,6 +475,10 @@ final class Export {
      * whether the call is on at [at]).
      */
     static JSONObject pages(SessionView view, SimRadio sim, long at) {
+        return pages(view, sim, framed(sim, view), at);
+    }
+
+    private static JSONObject pages(SessionView view, SimRadio sim, SimRadio shown, long at) {
         int slot = sim.getSlot();
         JSONObject out = new JSONObject();
         put(out, "sessions", Dump.of(view.getSessions().get(slot)));
@@ -490,7 +502,8 @@ final class Export {
         VolteCall call = view.getCalls().get(slot);
         if (call != null && Dump.of(call) instanceof JSONObject json) out.put("call", json.put("live", call.live(at)));
         put(out, "bands", Dump.of(view.getBands().get(slot)));
-        put(out, "frame", Dump.of(view.getFrames().get(slot)));
+        NrFrame frame = view.getFrames().get(slot);
+        put(out, "frame", Dump.of(frame == null ? null : frame.forView(shown)));
         AndroidSide side = view.getAndroid().get(slot);
         if (side != null) {
             put(out, "network", Dump.of(side.getNetwork()));

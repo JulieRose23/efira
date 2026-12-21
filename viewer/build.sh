@@ -10,7 +10,8 @@
 # Build from a clean checkout: the page, src/, the schemas and the facts are taken from beside this script, the classes
 # are whatever its tree held when they were compiled.
 #   CLASSES=<classes dir> ./build.sh       # another checkout's classes (a git worktree at HEAD)
-# Out: build/efira-mlog.jar (run it: java -jar build/efira-mlog.jar) and build/efira-qdss.
+# Out: build/efira-mlog.jar (run it: java -jar build/efira-mlog.jar), and beside it what it runs: build/efira-raw.jar
+# and the readers build/efira-qdss, build/efira-sdmread and build/efira-muxread.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -71,6 +72,17 @@ path=$(IFS=:; echo "$classes:${jars[*]}")
 
 rm -rf "$out"
 mkdir -p "$out/classes" "$out/jar"
+# The raw log converter (efira.raw), in a jar of its own beside the service's: a .log, and a .trp of a Samsung modem or
+# without modem packets, go through it (Iphone.java, in its own JVM). Not in efira-mlog.jar, where it would hide the
+# desktop viewers' copy.
+raw=$android/app/src/rawlog/java
+[ -d "$raw/efira/raw" ] || raw=$here/../../shared/engine/raw/src
+if [ -d "$raw/efira/raw" ]; then
+  mkdir -p "$out/raw"
+  "$jdk/bin/javac" --release 17 -encoding UTF-8 -Xlint:-options -implicit:class -cp "$path" -sourcepath "$raw" -d "$out/raw" "$raw/efira/raw/Open.java"
+  "$jdk/bin/jar" --create --file "$out/efira-raw.jar" -C "$out/raw" .
+  echo "$out/efira-raw.jar"
+fi
 "$jdk/bin/javac" --release 17 -encoding UTF-8 -Xlint:-options -cp "$path" -d "$out/classes" "$here"/src/efira/mlog/*.java
 
 # The facts in the app's own English: FactKind → R.string.fact_* as SignallingFacts.kt pairs them, the text as strings.xml has it.
@@ -117,16 +129,28 @@ for file in fonts/newsreader-450.woff2 fonts/nunito-sans.woff2 splash.js favicon
 done
 printf 'Main-Class: efira.mlog.Server\n' > "$out/manifest.txt"
 "$jdk/bin/jar" --create --file "$out/efira-mlog.jar" --manifest "$out/manifest.txt" -C "$out/jar" .
-rm -rf "$out/jar" "$out/classes" "$out/manifest.txt"
+rm -rf "$out/jar" "$out/classes" "$out/raw" "$out/manifest.txt"
 echo "$out/efira-mlog.jar: $(du -h "$out/efira-mlog.jar" | cut -f1)"
 
-# The iPhone trace reader: the DIAG helper's own C sources built for this computer.
+# The readers of iPhone traces, .trp and .log: the phone helpers' own C sources built for this computer.
 if command -v cc >/dev/null 2>&1; then
   if cc -O2 -w -I "$android/modemd" -I "$android/modemd/test/host" -o "$out/efira-qdss" "$here/qdss/efira-qdss.c" -lm -lpthread; then
     echo "$out/efira-qdss"
   else
-    echo "efira-qdss not built: iPhone traces will not open" >&2
+    echo "efira-qdss not built: iPhone traces and Qualcomm .trp and .log will not open" >&2
   fi
+  # [name] [its source elsewhere] [what does not open without it]
+  reader() {
+    local source=$android/modemd/read/$1.c
+    [ -f "$source" ] || source=$here/../../$2
+    if cc -O2 -w -D_GNU_SOURCE -I "$android/modemd" -I "$android/modemd/test/host" -o "$out/$1" "$source" -lm -lpthread; then
+      echo "$out/$1"
+    else
+      echo "$1 not built: $3 will not open" >&2
+    fi
+  }
+  reader efira-sdmread mac/engine/sdm/efira-sdmread.c ".trp and .log of Samsung modems"
+  reader efira-muxread mac/engine/mtk/efira-muxread.c ".log of MediaTek modems"
 else
-  echo "no C compiler: efira-qdss not built, iPhone traces will not open" >&2
+  echo "no C compiler: the readers not built, iPhone traces, .trp and .log will not open" >&2
 fi

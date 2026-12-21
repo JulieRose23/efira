@@ -1,6 +1,7 @@
 # Efira Viewer
 
-Modem logs from Efira (`.mlog`), and iPhone baseband traces from a sysdiagnose, in the browser — on your own computer.
+Modem logs from Efira (`.mlog`), iPhone baseband traces from a sysdiagnose, and field-test logs (`.trp`, `.log`, `.log.gz`)
+in the browser — on your own computer.
 The logs are read by the app's own decoders, so the viewer shows what the phone showed: every page of the modem,
 signalling decoded field by field, charts, events and the drive on the map, played back second by second.
 
@@ -26,7 +27,7 @@ cd viewer && docker compose up --build     # docker compose down stops it
 The first Docker build takes a few minutes on x86-64 Linux and 10–30 minutes on Apple Silicon, where the Android build
 runs emulated.
 
-Then open http://127.0.0.1:8792/viewer and drop a `.mlog` file — or an iPhone's sysdiagnose — on the page. The built
+Then open http://127.0.0.1:8792/viewer and drop a `.mlog`, `.trp` or `.log` file — or an iPhone's sysdiagnose — on the page. The built
 jar runs on Java 17 or newer: `java -jar viewer/build/efira-mlog.jar` (`--no-browser` only prints the address).
 
 ## Settings
@@ -40,10 +41,11 @@ jar runs on Java 17 or newer: `java -jar viewer/build/efira-mlog.jar` (`--no-bro
 
 Its files are in `~/.efira-viewer`: open logs in `open/`, deleted when they are closed.
 
-## iPhone traces
+## iPhone traces and field-test logs
 
-An iPhone's baseband trace goes through the phone helper's own C readers: `build.sh` builds them as `efira-qdss` beside
-the jar when a C compiler is there (on a Mac, the Xcode Command Line Tools). Without it, `.mlog` files open as usual and iPhone traces are refused.
+Raw modem packets go through the phone helpers' own C readers: `build.sh` builds them (`efira-qdss`, `efira-sdmread`,
+`efira-muxread`) beside the jar when a C compiler is there (on a Mac, the Xcode Command Line Tools). Without it, `.mlog`
+files open as usual and these logs are refused.
 
 ## How it is made
 
@@ -54,4 +56,4 @@ the jar when a C compiler is there (on a Mac, the Xcode Command Line Tools). Wit
 | `maplibre/` | MapLibre GL JS (BSD-3-Clause, its `LICENSE.txt` beside it), for the vector base map |
 | `static/` | Fonts (OFL, licences beside them), icons and the launch animation the page loads |
 | `qdss/` | The iPhone trace reader |
-| `build.sh` | One jar: the app's compiled classes, their libraries, the service, the page and its files |
+| `build.sh` | The raw log readers, and one jar: the app's compiled classes, their libraries, the service, the page and its files |

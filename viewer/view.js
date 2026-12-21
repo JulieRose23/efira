@@ -85,8 +85,35 @@
   // Each change worth knowing of gets a version and its lines here. The pill in the window (and the link under the
   // page before a log) opens the list; a browser that had seen an older version gets a dot on the pill until the list
   // is opened. Nothing opens by itself.
-  const VIEWER = '0.4-alpha';
+  const VIEWER = '0.6-alpha';
   const NEWS = [
+    ['0.6-alpha', '21 Dec 2026', [
+      'Opens field-test logs, .log and .log.gz.',
+      'Opens a .trp without the modem’s own packets, from the values its recorder decoded.',
+      'Summary: time by band, and statistics (min, P10, median, mean, P90, max) for levels and rates; save them as .csv or a PDF report.',
+      'Map: «5G only» in the menu — only the points with 5G.',
+      'Qualcomm raw logs: right times when the modem’s clock was not set or it restarted; a lost LTE cell no longer stays on screen.',
+      '5G band: on a channel shared by several bands a dash, unless the modem or the network names it.',
+      'Signalling: LPP, SUPL and more of 5G NAS and 3G system information are decoded.',
+      'Exynos, LTE CA: an SCell with the same PCI as the PCell shows its own antennas.',
+    ]],
+    ['0.5-alpha', '18 Dec 2026', [
+      'A log left alone warns a minute before it closes, with a countdown; reading, scrolling and the map now keep it open too.',
+      'Pixel and Galaxy with Exynos: after a handover the cell ID and TAC are the new cell’s, not the last one’s; 5G takes its ID from SIB1.',
+      'Pixel: NR-DC in SA (the mmWave group) in the cell table and the matrices; 5G SCell widths on Pixel 7 and 8; call Latency from the modem.',
+      'Qualcomm .trp and raw logs: more LTE neighbours, the Cell ID of the cell nearby, and 5G SA no longer shown as NSA.',
+      'Qualcomm: the active 5G BWP from the modem; LTE uplink MCS, BLER and power on X75; CQI, rank, MCS and powers on old Snapdragons.',
+      'LTE CA: an SCell’s transmission mode from RRC («TM9-8L») where the modem names none; CA Matrix puts five carriers in a row, more below.',
+      'MediaTek: a real SINR for idle cells instead of 40 dB. Base stations: Nokia no longer taken for Ericsson; Bulat recognised.',
+    ]],
+    ['0.4.2-alpha', '17 Dec 2026', [
+      '.trp logs from Pixel phones: 5G RBs, MCS, modulation, BLER, rank and CQI are filled in, per carrier.',
+      'Calls on Pixel: the EVS bandwidth beside the rate («EVS-SWB/24.4 kbps»).',
+      '.trp logs show the time in their own time zone.',
+    ]],
+    ['0.4.1-alpha', '16 Dec 2026', [
+      'Opens .trp drive-test logs from Pixel and other phones with a Samsung modem too.',
+    ]],
     ['0.4-alpha', '15 Dec 2026', [
       'Close a log and open another: ✕ by its name (⋯ → Close log on a phone), or drop a file on the open log.',
       '.trp with several phones: choose which to open. More of the modem’s messages are read, at the modem’s own time.',
@@ -762,7 +789,8 @@
     // The map's menu (in the app's «Settings» part of the file, not its Customization).
     const mapNames = [];
     for (const [appKey, key, words] of [['modemMapHandovers', 'handovers', 'handovers'], ['modemMapValues', 'values', 'value labels'],
-      ['modemMapSpeedDown', 'down', 'DL labels'], ['modemMapSpeedUp', 'up', 'UL labels'], ['modemMapNsaLeg', 'nsaLeg', '5G signal in NSA']]) {
+      ['modemMapSpeedDown', 'down', 'DL labels'], ['modemMapSpeedUp', 'up', 'UL labels'], ['modemMapNrOnly', 'nrOnly', '5G only'],
+      ['modemMapNsaLeg', 'nsaLeg', '5G signal in NSA']]) {
       const typed = general[appKey];
       const v = typed && typeof typed === 'object' ? typed.bool : undefined;
       if (typeof v !== 'boolean' || (mapChoice[key] !== false) === v) continue;
@@ -1475,7 +1503,7 @@
     return /\.gpx$/i.test(file.name);
   }
 
-  /** A drive-test log (.trp), by its name: a ZIP package with the modem's own DIAG packets of a Qualcomm phone. */
+  /** A .trp, by its name: a ZIP package with the modem's own DIAG packets of a Qualcomm phone. */
   function isTrp(file) {
     return /\.trp$/i.test(file.name);
   }
@@ -1608,53 +1636,59 @@
   }
 
   /**
-   * The phones of a .trp whose modem's packets can be read: per device trp/providers/spN/, the channel (channels/chM/)
-   * whose serviceproviderchannel.xml says category AirInterface, producer QualcommGenericFrame, and has a channel.log.
-   * Each with its label in the recording (Label: «EQ1»), model (ManufacturerModelName) and modem firmware (AndroidCp,
-   * one per SIM, else Revision); the device's IMEI, IMSI, serial and numbers beside them are never read. An Error to show
-   * where there is none.
+   * The phones of a .trp that can be read: per device trp/providers/spN/, the channel (channels/chM/) whose
+   * serviceproviderchannel.xml says category AirInterface and producer QualcommGenericFrame (DIAG) or SamsungDiagnostic
+   * (a Samsung modem's DM frames), and has a channel.log with something in it; for a phone without one, what the
+   * recorder decoded (cdf/, [trpValues]): it can be told to keep that alone. Each with its label in the recording (Label:
+   * «EQ1»), model (ManufacturerModelName) and modem firmware (AndroidCp, one per SIM); the device's IMEI, IMSI, serial
+   * and numbers beside them are never read. An Error to show where there is none.
    */
   async function trpPhones(file) {
     const entries = await zipEntries(file);
     const channels = [...entries.keys()]
       .filter((n) => /^trp\/providers\/[^/]+\/channels\/[^/]+\/serviceproviderchannel\.xml$/i.test(n))
       .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    const modems = { QualcommGenericFrame: 'qualcomm', SamsungDiagnostic: 'shannon' };
     const phones = [];
     let otherModem = false;
     for (const name of channels) {
       const xml = await zipText(file, entries, name);
       if (trpProperty(xml, 'ChannelCategory') !== 'AirInterface') continue;
       const log = name.replace(/serviceproviderchannel\.xml$/i, 'channel.log');
-      if (!entries.has(log)) continue;
+      // An empty channel is its 8 bytes and an empty zlib stream.
+      if (!entries.has(log) || entries.get(log).packed <= 16) continue;
       const producer = trpProperty(xml, 'ProducerIdentity');
-      if (producer && producer !== 'QualcommGenericFrame') { otherModem = true; continue; }
-      const provider = name.split('/')[2];
-      const about = await zipText(file, entries, 'trp/providers/' + provider + '/serviceprovider.xml');
-      phones.push({ provider, log, packed: entries.get(log).packed, label: trpProperty(about, 'Label'),
-        model: trpProperty(about, 'ManufacturerModelName'), modem: trpProperty(about, 'AndroidCp') || trpProperty(about, 'Revision') });
+      const modem = producer ? modems[producer] : 'qualcomm';
+      if (!modem) {
+        // Wi-Fi scans go by the same category: no modem.
+        if (!/wi-?fi/i.test(producer)) otherModem = true;
+        continue;
+      }
+      phones.push({ provider: name.split('/')[2], log, modem });
+    }
+    for (const [name, entry] of entries) {
+      const provider = (/^trp\/providers\/([^/]+)\/cdf\/data\.cdf$/i.exec(name) || [])[1];
+      if (provider && entry.packed > 64 && !phones.some((phone) => phone.provider === provider)) phones.push({ provider, log: name, modem: 'values' });
     }
     if (!phones.length) {
-      throw new Error(otherModem ? 'The phone of this .trp does not have a Qualcomm modem: only Qualcomm phones’ modem packets are read.'
-        : 'This .trp has no raw modem packets, only values decoded on the phone: the site reads the modem’s own packets of a Qualcomm phone.');
+      throw new Error(otherModem ? 'The phone of this .trp has neither a Qualcomm nor a Samsung modem: only their packets are read.'
+        : 'This .trp has neither the modem’s packets nor values decoded from them.');
+    }
+    phones.sort((a, b) => a.provider.localeCompare(b.provider, 'en', { numeric: true }));
+    for (const phone of phones) {
+      const about = await zipText(file, entries, 'trp/providers/' + phone.provider + '/serviceprovider.xml');
+      Object.assign(phone, { label: trpProperty(about, 'Label'), model: trpProperty(about, 'ManufacturerModelName'), baseband: trpProperty(about, 'AndroidCp') });
     }
     return { entries, phones };
   }
 
   /**
-   * What the page sends of a .trp, a drive-test log, for one of its phones ([trpPhones]): the DIAG packets of its
-   * Qualcomm modem, as an iPhone's trace goes (Iphone.java on the service makes a log of them). The package (ZIP, ZIP64
-   * for big ones): trp/content.xml (start and stop of the recording, UTC offset), trp/positions/wptrack.xml (GPX of the
-   * drive), the phone's channel.log — 8 bytes, then one zlib stream (not closed: it ends without its last block) of
-   * records [u64 .NET DateTime.ToBinary: low 62 bits ticks of 100 ns since 0001-01-01 UTC, when it reached the
-   * recorder][u16][u64 message type][u16 length L][L bytes: 0, the way (1 sent to the modem, 2 from it, 3 the recorder's
-   * own), the DIAG packet as it went, no HDLC]. Taken: what came from the modem, logs (0x10, also behind the multi-SIM
-   * header 0x98, so each keeps its SIM) and events. Time: the modem's own clock, which keeps the logs' order to the
-   * millisecond; the records' times come up to a second later, and in bursts. Where the modem's clock is off the
-   * recorder's by more than a minute (an unset clock), its logs are moved by that offset; a log that strays more than
-   * 10 min from it gets the record's time. In time order; only the recording ± 60 s (a phone may save what the modem
-   * had buffered long before its start); a record [0xED] before a pause over 5 min (efira-qdss does not follow its clock
-   * past a jump over 10). A file copied while it was written ends mid-stream: what came before is kept.
-   * Out: "EFIRADG1" [u32 meta length][meta JSON], then [u32 length][packet]…, gzipped; or an Error to show.
+   * What the page sends of a .trp for one of its phones ([trpPhones]): its modem's packets, or what
+   * the recorder decoded of its cells, as an iPhone's trace goes (Iphone.java on the service makes a log of them). The
+   * package (ZIP, ZIP64 for big ones): trp/content.xml (start and stop of the recording, UTC offset),
+   * trp/positions/wptrack.xml (GPX of the drive), the phone's channel.log ([trpRecords]) or cdf/ ([trpValues]). Only the
+   * recording ± 60 s: a phone may save what the modem had buffered long before its start.
+   * Out: "EFIRADG1" [u32 meta length][meta JSON], then [u32 length][record]…, gzipped; or an Error to show.
    */
   async function trpTrace(file, told, listed, phone) {
     const { entries, phones } = listed;
@@ -1674,9 +1708,32 @@
     const offset = parseInt(xmlValue(xmlBlock(content, 'StartTime'), 'UtcOffset'), 10);
     const zone = Number.isFinite(offset) && Math.abs(offset) < 24 * 60
       ? (offset < 0 ? '-' : '+') + String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0') + String(Math.abs(offset) % 60).padStart(2, '0') : null;
+    const read = { shannon: trpFrames, values: trpValues }[phone.modem] || trpPackets;
+    const { blocks, first, last, meta } = await read(file, entries.get(phone.log), told, from, to, entries, phone);
+    if (!blocks.length && phone.modem === 'values') throw new Error('This .trp has no cells of the phone in it: neither the modem’s packets nor values decoded from them.');
+    if (!blocks.length) {
+      throw new Error(meta.cut && !meta.outside ? 'The modem channel of this .trp could not be unpacked.'
+        : 'The modem channel of this .trp has no packets from the modem of the recording’s time.');
+    }
+    Object.assign(meta, { kind: 'trp', modem: phone.modem, name: file.name, phones: phones.length });
+    if (device) meta.device = device;
+    if (phone.baseband) meta.baseband = phone.baseband;
+    if (zone) meta.zone = zone;
+    const places = trpPlaces(await zipText(file, entries, 'trp/positions/wptrack.xml'), Math.max(from, first - 600_000), Math.min(to, last + 600_000));
+    if (places.length) meta.places = places;
+    const head = new TextEncoder().encode(JSON.stringify(meta));
+    const size = new Uint8Array(4);
+    new DataView(size.buffer).setUint32(0, head.length, true);
+    const plain = new Blob([new TextEncoder().encode('EFIRADG1'), size, head, ...blocks]);
+    return { body: await new Response(plain.stream().pipeThrough(new CompressionStream('gzip'))).blob(), device };
+  }
 
-    // channel.log: its 8 bytes, then the zlib stream, read as it unpacks.
-    const entry = entries.get(phone.log);
+  /**
+   * A stream file of a .trp ([8 bytes][one zlib stream]) inflated, given to [take](bytes) as it comes: how many of them
+   * it took; the rest comes again, before what follows. The stream is often not closed (it ends without its last block),
+   * and a file copied while it was written ends mid-stream: what came before is kept. True when it ended so.
+   */
+  async function trpStream(file, entry, told, take) {
     let read = 0;
     const counted = new TransformStream({ transform(chunk, ctl) { read += chunk.length; told(entry.packed ? read / entry.packed : 0); ctl.enqueue(chunk); } });
     let skip = 8;
@@ -1687,63 +1744,262 @@
           skip -= cut;
           chunk = chunk.subarray(cut);
           if (!skip && chunk.length && ((chunk[0] & 0x0F) !== 8 || ((chunk[0] << 8) | chunk[1]) % 31)) {
-            throw new Error('The modem channel of this .trp is in a form the site does not read.');
+            throw new Error('The phone’s data in this .trp is in a form the site does not read.');
           }
         }
         if (chunk.length) ctl.enqueue(chunk);
       },
     });
     const reader = (await zipStream(file, entry, counted)).pipeThrough(headless).pipeThrough(new DecompressionStream('deflate')).getReader();
-    const arrived = [];   // when each packet reached the recorder, ms since 1970
-    const clocks = [];    // the modem's time in a log's header, ms since 1970; NaN for an event
-    const packets = [];
-    let outside = 0;
-    let cut = false;
     let left = new Uint8Array(0);
     for (;;) {
       let chunk;
       try {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) return false;
         chunk = value;
       } catch (err) {
         if (err && /form the site/.test(err.message)) throw err;
-        cut = true;
-        break;
+        return true;
       }
       const buf = left.length ? new Uint8Array(left.length + chunk.length) : chunk;
       if (left.length) { buf.set(left); buf.set(chunk, left.length); }
+      left = buf.slice(take(buf));
+    }
+  }
+
+  /**
+   * A .trp channel's records in order ([trpStream]), each given to [take](bytes, where its data is, its length, when it
+   * reached the recorder: ms since 1970): [u64 .NET DateTime.ToBinary: low 62 bits ticks of 100 ns since 0001-01-01 UTC]
+   * [u16][u64 message type][u16 length][data].
+   */
+  function trpRecords(file, entry, told, take) {
+    return trpStream(file, entry, told, (buf) => {
       const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
       let p = 0;
       while (p + 20 <= buf.length) {
         const length = dv.getUint16(p + 18, true);
         if (p + 20 + length > buf.length) break;
-        const first = buf[p + 22];
-        if (length > 2 && buf[p + 20] === 0 && buf[p + 21] === 2 && (first === 0x10 || first === 0x60 || first === 0x98)) {
-          const ms = ((dv.getUint32(p + 4, true) & 0x3FFFFFFF) * 4294967296 + dv.getUint32(p, true)) / 10000 - 62135596800000;
-          if (ms < from || ms > to) outside++;
-          else {
-            const packet = buf.slice(p + 22, p + 20 + length);
-            const at = diagLogAt(packet);
-            let clock = NaN;
-            if (at >= 0 && packet.length >= at + 16) {
-              const head = new DataView(packet.buffer);
-              // 1.25 ms units since 6 Jan 1980 in the upper 48 bits of a u64.
-              clock = (head.getUint32(at + 12, true) * 65536 + (head.getUint32(at + 8, true) >>> 16)) * 1.25 + 315964800000;
-            }
-            arrived.push(ms);
-            clocks.push(clock);
-            packets.push(packet);
-          }
-        }
+        const ms = ((dv.getUint32(p + 4, true) & 0x3FFFFFFF) * 4294967296 + dv.getUint32(p, true)) / 10000 - 62135596800000;
+        if (length > 3) take(buf, p + 20, length, ms);
         p += 20 + length;
       }
-      left = buf.slice(p);
+      return p;
+    });
+  }
+
+  /**
+   * What is read of a recorder's decoded values: the phone's cells, their levels, scheduling and rates, as the raw log
+   * converter lists them (TrpValues.java; its test holds the two lists together), and a layer-3 message's bytes with what
+   * it is. An element outside is not sent: the phone's and the SIM's identities, addresses, calls and web pages are there.
+   */
+  const TRP_VALUES = {
+    'Radio.': 'ServingSystem.Mcc ServingSystem.Mnc ServingSystem.NetworkOperator Lte.ServingSystem.Tac Lte.ServingSystem.RrcState '
+      + 'Nr.Downlink.MacThroughputTotal Nr.Uplink.MacThroughputTotal Nr.Rlc.Downlink.ThroughputTotal Nr.Rlc.Uplink.ThroughputTotal '
+      + 'Lte.Rlc.Downlink.ThroughputTotal Lte.Rlc.Uplink.ThroughputTotal Common.Mrdc.Pdcp.Downlink.ThroughputTotal Common.Mrdc.Pdcp.Uplink.ThroughputTotal '
+      + 'Lte.ServingCellTotal.Mac.Downlink.Throughput Lte.ServingCellTotal.Mac.Uplink.Throughput Lte.ServingCellTotal.Pdsch.Throughput',
+    'Radio.Lte.ServingCell.': 'CellType Pci Downlink.Earfcn Uplink.Earfcn Band Downlink.Bandwidth CellIdentity.Complete Rsrp Rsrq Rssi RsSinr RxAntenna.Rsrp '
+      + 'RxAntenna.Rsrq RxAntenna.Cinr Downlink.Pathloss TransmissionMode eNodeBAntennaCount UeAntennaCount CqiCodeword0Average Stream.Cqi RankIndication Pmi '
+      + 'Rank1.Count Rank2.Count Rank3.Count Rank4.Count Pdsch.Throughput Pdsch.NumberOfResourceBlocks Pdsch.ResourceBlockAllocationCount Pdsch.TtiAllocationCount '
+      + 'Pdsch.NumberOfLayers Pdsch.Bler Pdsch.Stream.Mcs Pdsch.Stream.Modulation Pdsch.Stream.Modulation.DistributionCountCurrent Pusch.Throughput '
+      + 'Pusch.NumberOfResourceBlocks Pusch.Mcs Pusch.Modulation Pusch.BlockErrorRate Pusch.TxPower Pucch.TxPower',
+    'Radio.Nr.ServingCell.': 'CellType CellGroup Pci Downlink.NrArfcn Downlink.BwpCenterNrArfcn Downlink.BwpBandwidth Downlink.BwpId Band Downlink.Bandwidth '
+      + 'Downlink.BwpSubCarrierSpacing Uplink.NrArfcn SsRsrp SsRsrq SsSinr Rssi RxAntenna.Rsrp RxAntenna.Sinr RxAntenna.Rssi SsbBeam.Serving.BeamIndex Cri.Cqi '
+      + 'Pdsch.RankIndicator Pdsch.NumberOfLayers Pdsch.Throughput Pdsch.AverageResourceBlocksPerAllocatedSlot Pdsch.Bler Pdsch.Codeword.Mcs Pdsch.Codeword.Modulation '
+      + 'Pdsch.Codeword.Modulation.DistributionCountCurrent Mac.Downlink.Throughput Pusch.Throughput Pusch.AverageResourceBlocksPerAllocatedSlot Pusch.Mcs '
+      + 'Pusch.Modulation Pusch.NumberOfLayers Pusch.TxPower Pucch.TxPower Srs.TxPower Mac.Uplink.Throughput Mac.Uplink.BlerInitial Pusch.Modulation.DistributionCountCurrent',
+    'Radio.Lte.Neighbor.': 'Earfcn Pci Rsrp Rsrq Rssi',
+    'Radio.Nr.StrongestSsbBeam.': 'Type NrArfcn Pci BeamIndex Rsrp Rsrq Snr',
+    'Radio.Intersystem.NrNeighbor.': 'NrArfcn Pci BestBeamIndex SsRsrp SsRsrq SsSinr',
+  };
+  const TRP_MESSAGE = 'Message.3Gpp.Layer3Message';
+  const TRP_MESSAGE_PARTS = ['MessageIdentity', 'Protocol', 'ChannelType', 'DeviceTime', 'Payload'];
+
+  /**
+   * A protobuf message's fields in [b] from [at] to [end], each given to [each](its number, its wire type, its value or
+   * where its bytes begin, where they or the field end, where the field begins). Values past 2^53 lose their low bits.
+   */
+  function protoFields(b, at, end, each) {
+    const varint = () => {
+      let v = 0;
+      for (let scale = 1; at < end; scale *= 128) {
+        const c = b[at++];
+        v += (c & 127) * scale;
+        if (c < 128) break;
+      }
+      return v;
+    };
+    while (at < end) {
+      const begin = at;
+      const key = varint();
+      const wire = key % 8;
+      if (wire === 0) {
+        const v = varint();
+        each((key - wire) / 8, wire, v, at, begin);
+      } else if (wire === 2) {
+        const length = varint();
+        if (length > end - at) return;
+        at += length;
+        each((key - wire) / 8, wire, at - length, at, begin);
+      } else if (wire === 1 || wire === 5) {
+        at += wire === 1 ? 8 : 4;
+        if (at > end) return;
+        each((key - wire) / 8, wire, at - (wire === 1 ? 8 : 4), at, begin);
+      } else return;
     }
-    if (!packets.length) {
-      throw new Error(cut && !outside ? 'The modem channel of this .trp could not be unpacked.'
-        : 'The modem channel of this .trp has no packets from the modem of the recording’s time.');
+  }
+
+  /** The messages of one of cdf/'s files ([trpStream]), each after its length (a varint), given to [take](bytes, from, to). */
+  function trpMessages(file, entry, told, take) {
+    return trpStream(file, entry, told, (buf) => {
+      for (let p = 0; ;) {
+        const [length, at] = varintAt(buf, p) || [];
+        if (at == null || at + length > buf.length) return p;
+        if (length > 0) take(buf, at, at + length);
+        p = at + Math.max(0, length);
+      }
+    });
+  }
+
+  /** An element of declarations.cdf: its name (1), first id (2), the enum its type names (5: 6) and an event's parameters (6: 1: 1). */
+  function trpElement(b, at, end) {
+    const text = (a, z) => new TextDecoder().decode(b.subarray(a, z));
+    const out = { name: '', id: -1, enum: null, parts: [] };
+    protoFields(b, at, end, (field, wire, a, z) => {
+      if (field === 1 && wire === 2) out.name = text(a, z);
+      else if (field === 2 && wire === 0) out.id = a;
+      else if (field === 5 && wire === 2) protoFields(b, a, z, (f, w, a1, z1) => { if (f === 6 && w === 2) out.enum = text(a1, z1); });
+      else if (field === 6 && wire === 2) {
+        protoFields(b, a, z, (f, w, a1, z1) => { if (w === 2) protoFields(b, a1, z1, (f2, w2, a2, z2) => { if (w2 === 2) out.parts.push(trpElement(b, a2, z2)); }); });
+      }
+    });
+    return out;
+  }
+
+  /**
+   * What the recorder decoded of a phone, of a .trp without its modem's packets, for [trpTrace]: trp/providers/spN/cdf/,
+   * each file a stream of protobuf messages ([trpMessages]). declarations.cdf: the elements ([trpElement]; an array [n]
+   * takes n ids). lookuptables.cdf: the enums, a name (1) and its values. data.cdf: a moment (1: seconds (1), ns (2)) and
+   * what changed (3: an id (1) and its value; an event's parameters are in it (15), each (1) an id and a value). Out: the
+   * declarations of what is read ([TRP_VALUES]) as one record, their enums as another, then a record a moment, with
+   * nothing else in them.
+   */
+  async function trpValues(file, entry, told, from, to, entries, phone) {
+    const beside = (name) => entries.get(phone.log.replace(/data\.cdf$/i, name));
+    const wanted = new Set(Object.entries(TRP_VALUES).flatMap(([group, names]) => names.split(' ').map((name) => group + name)));
+    const ids = new Set();
+    const parts = new Set();
+    const enums = new Set();
+    let message = -1;
+    const declared = [];
+    const tables = [];
+    const quiet = () => {};
+    const take = (list) => (b, at, end) => list.push(...varintBytes(end - at), ...b.subarray(at, end));
+    if (beside('declarations.cdf')) {
+      await trpMessages(file, beside('declarations.cdf'), quiet, (b, at, end) => {
+        const element = trpElement(b, at, end);
+        if (element.id < 0) return;
+        if (element.name === TRP_MESSAGE) {
+          message = element.id;
+          for (const part of element.parts) {
+            if (!TRP_MESSAGE_PARTS.includes(part.name.slice(part.name.lastIndexOf('.') + 1))) continue;
+            parts.add(part.id);
+            if (part.enum) enums.add(part.enum);
+          }
+        } else {
+          const count = (element.name.match(/\[\d+\]/g) || []).reduce((n, size) => n * parseInt(size.slice(1), 10), 1);
+          if (!wanted.has(element.name.replace(/\[\d+\]/g, '')) || !(count > 0 && count <= 65536)) return;
+          for (let k = 0; k < count; k++) ids.add(element.id + k);
+          if (element.enum) enums.add(element.enum);
+        }
+        take(declared)(b, at, end);
+      });
     }
+    if (beside('lookuptables.cdf')) {
+      await trpMessages(file, beside('lookuptables.cdf'), quiet, (b, at, end) => { if (enums.has(trpElement(b, at, end).name)) take(tables)(b, at, end); });
+    }
+    if (!ids.size || !tables.length) return { blocks: [], meta: {} };
+    const out = recordBlocks();
+    out.put(Uint8Array.from(declared));
+    out.put(Uint8Array.from(tables));
+    let kept = new Uint8Array(1 << 16);
+    let moments = 0;
+    let outside = 0;
+    let first = null;
+    let last = null;
+    const cut = await trpMessages(file, entry, told, (b, at, end) => {
+      if (kept.length < end - at + 32) kept = new Uint8Array((end - at) * 2 + 32);
+      let used = 0;
+      let values = 0;
+      let ms = NaN;
+      const keep = (bytes) => { kept.set(bytes, used); used += bytes.length; };
+      protoFields(b, at, end, (field, wire, a, z, begin) => {
+        if (field === 1 && wire === 2) {
+          ms = 0;
+          protoFields(b, a, z, (f, w, v) => { if (w === 0) ms += f === 1 ? v * 1000 : f === 2 ? v / 1e6 : 0; });
+          keep(b.subarray(begin, z));
+        }
+        if (field !== 3 || wire !== 2) return;
+        let id = -1;
+        let given = null;
+        protoFields(b, a, z, (f, w, v, e) => { if (f === 1 && w === 0 && id < 0) id = v; else if (f === 15 && w === 2) given = [v, e]; });
+        if (ids.has(id)) {
+          keep(b.subarray(begin, z));
+          values++;
+        } else if (id === message && given) {
+          // The event with the parts read alone.
+          const some = [];
+          protoFields(b, given[0], given[1], (f, w, v, e, start) => {
+            let part = -1;
+            if (f === 1 && w === 2) protoFields(b, v, e, (f2, w2, v2) => { if (f2 === 1 && w2 === 0 && part < 0) part = v2; });
+            if (parts.has(part)) some.push(b.subarray(start, e));
+          });
+          const head = [1 << 3, ...varintBytes(id), 15 << 3 | 2, ...varintBytes(some.reduce((sum, part) => sum + part.length, 0))];
+          keep([3 << 3 | 2, ...varintBytes(some.reduce((sum, part) => sum + part.length, head.length)), ...head]);
+          some.forEach(keep);
+          values++;
+        }
+      });
+      if (!(ms >= from && ms <= to)) { outside++; return; }
+      if (!values) return;
+      out.put(kept.subarray(0, used));
+      moments++;
+      first = first == null ? ms : Math.min(first, ms);
+      last = last == null ? ms : Math.max(last, ms);
+    });
+    return { blocks: moments ? out.blocks() : [], first, last, meta: { moments, outside, cut } };
+  }
+
+  /**
+   * A Qualcomm phone's DIAG packets from its channel ([trpRecords]), for [trpTrace]. A record's data: 0, the way (1 sent
+   * to the modem, 2 from it, 3 the recorder's own), the packet as it went, no HDLC. Taken: what came from the modem,
+   * logs (0x10, also behind the multi-SIM header 0x98, so each keeps its SIM) and events. Time: the modem's own clock,
+   * which keeps the logs' order to the millisecond; the records' times come up to a second later, and in bursts. Where
+   * the modem's clock is off the recorder's by more than a minute (an unset clock), its logs are moved by that offset; a
+   * log that strays more than 10 min from it gets the record's time. In time order; a record [0xED] before a pause over
+   * 5 min (efira-qdss does not follow its clock past a jump over 10).
+   */
+  async function trpPackets(file, entry, told, from, to) {
+    const arrived = [];   // when each packet reached the recorder, ms since 1970
+    const clocks = [];    // the modem's time in a log's header, ms since 1970; NaN for an event
+    const packets = [];
+    let outside = 0;
+    const cut = await trpRecords(file, entry, told, (buf, at, length, ms) => {
+      const first = buf[at + 2];
+      if (buf[at] !== 0 || buf[at + 1] !== 2 || (first !== 0x10 && first !== 0x60 && first !== 0x98)) return;
+      if (ms < from || ms > to) { outside++; return; }
+      const packet = buf.slice(at + 2, at + length);
+      const log = diagLogAt(packet);
+      let clock = NaN;
+      if (log >= 0 && packet.length >= log + 16) {
+        const head = new DataView(packet.buffer);
+        // 1.25 ms units since 6 Jan 1980 in the upper 48 bits of a u64.
+        clock = (head.getUint32(log + 12, true) * 65536 + (head.getUint32(log + 8, true) >>> 16)) * 1.25 + 315964800000;
+      }
+      arrived.push(ms);
+      clocks.push(clock);
+      packets.push(packet);
+    });
     // How far the modem's clock is from the recorder's: the median over the logs (a second or so behind, the time the
     // packets took to arrive, where the clock is set).
     const offsets = new Float64Array(clocks.length);
@@ -1759,31 +2015,84 @@
       else times[i] = arrived[i] + (unset ? 0 : median);
       if (!Number.isFinite(clock) || times[i] === clock) continue;
       // The log's header gets the time it is given here, its 16 lowest bits kept.
-      const at = diagLogAt(packets[i]);
+      const log = diagLogAt(packets[i]);
       const head = new DataView(packets[i].buffer);
       const units = Math.round((times[i] - 315964800000) / 1.25);
       if (units < 0) continue;
-      head.setUint32(at + 8, (units % 65536) * 65536 + (head.getUint32(at + 8, true) & 0xFFFF), true);
-      head.setUint32(at + 12, Math.floor(units / 65536), true);
+      head.setUint32(log + 8, (units % 65536) * 65536 + (head.getUint32(log + 8, true) & 0xFFFF), true);
+      head.setUint32(log + 12, Math.floor(units / 65536), true);
       moved++;
     }
     const order = packets.map((_, i) => i).sort((a, b) => times[a] - times[b] || a - b);
-    const parts = [];
-    let runs = 1;
+    const out = recordBlocks();
+    let runs = order.length ? 1 : 0;
     let last = null;
     for (const i of order) {
       if (last != null && times[i] - last > 300_000) {
-        parts.push(new Uint8Array([1, 0, 0, 0, 0xED]));
+        out.put(new Uint8Array([0xED]));
         runs++;
       }
       last = times[i];
-      const length = new Uint8Array(4);
-      new DataView(length.buffer).setUint32(0, packets[i].length, true);
-      parts.push(length, packets[i]);
+      out.put(packets[i]);
     }
-    // Where the phone was: the drive's track over the recording, one fix a second at the most.
-    const places = [];
-    const track = await zipText(file, entries, 'trp/positions/wptrack.xml');
+    return { blocks: out.blocks(), first: order.length ? times[order[0]] : null, last, meta: { packets: packets.length, runs, outside, clock: Math.round(median), moved, cut } };
+  }
+
+  /**
+   * A Samsung modem's DM frames from its channel ([trpRecords]), for [trpTrace]. A record's data: 9 (from the modem; 11
+   * sent to it), two bytes, the frame whole (7F … 7E). Frames carry the modem's own clock, which no wall time is known
+   * of: before the frames that came a second or more after the last mark goes [0xEE][u64 ms, when the recorder had
+   * them], from which the service finds the wall time.
+   */
+  async function trpFrames(file, entry, told, from, to) {
+    const out = recordBlocks();
+    const mark = new Uint8Array(9);
+    mark[0] = 0xEE;
+    let frames = 0;
+    let outside = 0;
+    let first = null;
+    let last = null;
+    let marked = -Infinity;
+    const cut = await trpRecords(file, entry, told, (buf, at, length, ms) => {
+      if (buf[at] !== 9 || buf[at + 3] !== 0x7F || buf[at + length - 1] !== 0x7E) return;
+      if (ms < from || ms > to) { outside++; return; }
+      if (ms - marked >= 1000) {
+        new DataView(mark.buffer).setBigUint64(1, BigInt(Math.floor(ms)), true);
+        out.put(mark);
+        marked = ms;
+      }
+      out.put(buf.subarray(at + 3, at + length));
+      frames++;
+      first ??= ms;
+      last = ms;
+    });
+    return { blocks: frames ? out.blocks() : [], first, last, meta: { frames, outside, cut } };
+  }
+
+  /** Records [u32 length][bytes] written one after another into blocks of a megabyte, the parts of a Blob: not one a record. */
+  function recordBlocks() {
+    const done = [];
+    let block = new Uint8Array(1 << 20);
+    let used = 0;
+    return {
+      put(bytes) {
+        if (used + 4 + bytes.length > block.length) {
+          done.push(block.subarray(0, used));
+          block = new Uint8Array(Math.max(4 + bytes.length, 1 << 20));
+          used = 0;
+        }
+        new DataView(block.buffer).setUint32(used, bytes.length, true);
+        block.set(bytes, used + 4);
+        used += 4 + bytes.length;
+      },
+      blocks() {
+        return used ? [...done, block.subarray(0, used)] : done;
+      },
+    };
+  }
+
+  /** Where the phone was: the drive's track (GPX) from [from] to [to], a fix a second at the most, [ms, lat, lon]. */
+  function trpPlaces(track, from, to) {
     const point = /<(?:[\w.-]+:)?trkpt\b([^>]*)>([\s\S]*?)<\/(?:[\w.-]+:)?trkpt>/g;
     const fixes = [];
     for (let m; (m = point.exec(track));) {
@@ -1791,26 +2100,540 @@
       const lon = Number((/\blon\s*=\s*["']([^"']+)/.exec(m[1]) || [])[1]);
       const at = Date.parse(xmlValue(m[2], 'time') || '');
       if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0)) continue;
-      if (Number.isFinite(at) && at >= Math.max(from, times[order[0]] - 600_000) && at <= Math.min(to, last + 600_000)) fixes.push([at, lat, lon]);
+      if (Number.isFinite(at) && at >= from && at <= to) fixes.push([at, lat, lon]);
     }
     fixes.sort((a, b) => a[0] - b[0]);
-    let lastFix = -Infinity;
+    const places = [];
+    let last = -Infinity;
     for (const [at, lat, lon] of fixes) {
-      if (at - lastFix < 1000) continue;
-      lastFix = at;
+      if (at - last < 1000) continue;
+      last = at;
       places.push([at, Math.round(lat * 1e6) / 1e6, Math.round(lon * 1e6) / 1e6]);
     }
-    const meta = { kind: 'trp', name: file.name, packets: packets.length, runs, outside, phones: phones.length, clock: Math.round(median), moved };
-    if (device) meta.device = device;
-    if (phone.modem) meta.baseband = phone.modem;
-    if (zone) meta.zone = zone;
-    if (cut) meta.cut = true;
-    if (places.length) meta.places = places;
-    const head = new TextEncoder().encode(JSON.stringify(meta));
+    return places;
+  }
+
+  /** A .log's magic: 21 4E 53 47. */
+  function fieldMagic(b) {
+    return !!b && b.length >= 4 && b[0] === 0x21 && b[1] === 0x4E && b[2] === 0x53 && b[3] === 0x47;
+  }
+
+  /**
+   * A .log (or gzipped: .log.gz), by its first bytes, as they are or inside gzip: its name does
+   * not say it (logs travel as «test.log (1).gz»).
+   */
+  async function isFieldLog(file) {
+    try {
+      const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+      if (fieldMagic(head)) return true;
+      if (head[0] !== 0x1F || head[1] !== 0x8B) return false;
+      const reader = file.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+      let got = new Uint8Array(0);
+      while (got.length < 4) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const both = new Uint8Array(got.length + value.length);
+        both.set(got);
+        both.set(value, got.length);
+        got = both;
+      }
+      reader.cancel().catch(() => {});
+      return fieldMagic(got);
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /**
+   * A gzipped file's bytes inflated, given to [take] as they come (it says false to stop): every member (a file can be
+   * several gzip members one after another: such a log is written a megabyte at a time), and of a file cut
+   * short (copied while it was written) what came before the cut. DecompressionStream reads one member and fails on what
+   * follows it, and says not where: the file is fed to it a piece at a time, so where it failed is within the last
+   * pieces it took; the next member's head is looked for there, and the member read again up to it (what it gave is not
+   * given twice; a failed try only ever gives the member's own first bytes). The file's last megabyte goes in small
+   * pieces: where it is cut short, the failure takes along what the last piece gave and was not read yet.
+   * [told]: the share of the file read.
+   */
+  async function gunzipped(file, told, take) {
+    const PIECE = 1 << 18;
+    const TAIL = 1 << 14;
+    let start = 0;
+    let shown = 0;
+    const tell = (at) => { if (at > shown) { shown = at; told(file.size ? at / file.size : 0); } };
+    while (start + 18 <= file.size) {
+      const head = new Uint8Array(await file.slice(start, start + 3).arrayBuffer());
+      if (head[0] !== 0x1F || head[1] !== 0x8B || head[2] !== 8) return;
+      let given = 0;
+      const member = start;
+      // The member from its head up to [end], its bytes ([given] skipped) to [take]: whether it ended there whole, and
+      // how far into the file it was fed (a piece or two ahead of where it is, at the most: nothing more is queued).
+      const run = async (end) => {
+        let fed = member;
+        let made = 0;
+        const pieces = new ReadableStream({
+          async pull(ctl) {
+            if (fed >= end) { ctl.close(); return; }
+            const to = Math.min(end, fed + (file.size - fed > 1 << 20 ? PIECE : TAIL));
+            const bytes = new Uint8Array(await file.slice(fed, to).arrayBuffer());
+            fed = to;
+            tell(fed);
+            ctl.enqueue(bytes);
+          },
+        }, { highWaterMark: 0 });
+        const reader = pieces.pipeThrough(new DecompressionStream('gzip')).getReader();
+        try {
+          for (;;) {
+            let got;
+            try {
+              got = await reader.read();
+            } catch (err) {
+              return { ok: false, fed };
+            }
+            if (got.done) return { ok: true, fed };
+            const value = got.value;
+            const skip = Math.min(value.length, Math.max(0, given - made));
+            made += value.length;
+            if (skip < value.length) {
+              given += value.length - skip;
+              if ((await take(skip ? value.subarray(skip) : value)) === false) return { stop: true };
+            }
+          }
+        } finally {
+          reader.cancel().catch(() => {});
+        }
+      };
+      const whole = await run(file.size);
+      if (whole.stop || whole.ok) return;
+      // The next member's head within the last pieces fed, nearest first; none: the file is cut short, or damaged.
+      const from = Math.max(member + 18, whole.fed - 4 * PIECE);
+      const near = new Uint8Array(await file.slice(from, whole.fed).arrayBuffer());
+      let next = -1;
+      for (let i = 0; i + 10 <= near.length && next < 0; i++) {
+        if (near[i] !== 0x1F || near[i + 1] !== 0x8B || near[i + 2] !== 8 || near[i + 3] & 0xE0) continue;
+        const tried = await run(from + i);
+        if (tried.stop) return;
+        if (tried.ok) next = from + i;
+      }
+      if (next < 0) return;
+      start = next;
+    }
+  }
+
+  /** A file's own bytes given to [take] as they come (it says false to stop); [told]: the share read. */
+  async function plainChunks(file, told, take) {
+    const reader = file.stream().getReader();
+    let read = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        read += value.length;
+        told(file.size ? read / file.size : 0);
+        if ((await take(value)) === false) return;
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+  }
+
+  /** A varint of [b] at [i] (little-endian groups of seven bits): [value, where the next byte is]; null when cut short. */
+  function varintAt(b, i) {
+    let value = 0;
+    for (let shift = 0; shift < 70; shift += 7) {
+      if (i >= b.length) return null;
+      const x = b[i++];
+      value += (x & 0x7F) * 2 ** shift;
+      if (!(x & 0x80)) return [value, i];
+    }
+    return [-1, i];
+  }
+
+  /** [value] as a varint. */
+  function varintBytes(value) {
+    const out = [];
+    do {
+      const low = value % 128;
+      value = Math.floor(value / 128);
+      out.push(value ? low | 0x80 : low);
+    } while (value);
+    return out;
+  }
+
+  /**
+   * What the page sends of a .log: the log again with only what the desktop viewers' converter reads of
+   * it (efira.raw.FieldLog there; the service runs it) — the magic; a head naming the modem and the phone (maker, model,
+   * Android's SDK level, the modem's firmware) and when it began; the start records; the modem's own records (DIAG logs,
+   * DM frames or the MediaTek logger's stream); standalone SIP messages (0x16, SMS left out); sanitized Android records
+   * for cell identity fallback (0x42 ScheduleCellInfo radio fields, binary 0x00/0x05) and SIM slots and operator names
+   * (subscriptionsChanged, serviceState). Phone and SIM identities, call states, SMS and the app's own records stay here;
+   * places go in the meta, a fix a second at the most, as a .trp's do: Android's own, else the GPS receiver's sentences
+   * (RMC, GGA).
+   * The log: 21 4E 53 47, [varint n][n bytes of XML], then records [u8 module][varint SIM][varint µs since the start]
+   * [u8 type][varint flag][varint length][data]; type 00 the start (u64 µs since 1970), 03 a masked DIAG log (logs of
+   * 2020 to 2023), 10 a DIAG log, 16 a SIP message,
+   * 18 a DM frame, 19 the MediaTek logger's stream, 30 a GPS sentence, 35 Android's ([kind][JSON], kind 40…44; binary
+   * 00/05/20 in logs of 2021).
+   * The modem's records are those of its module (the head's index, 1): another processor's (module FF) are not sent.
+   * Out: { body: gzip("EFIRADG1" [u32 meta length][meta JSON]) + gzip(the log), modem }; or an Error to show.
+   */
+  async function fieldLogTrace(file, told) {
+    const first = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+
+    const pack = new CompressionStream('gzip');
+    const writer = pack.writable.getWriter();
+    const packed = new Response(pack.readable).blob();
+    // Dropped when reading fails: not an error of its own.
+    packed.catch(() => {});
+    const block = new Uint8Array(1 << 20);
+    let used = 0;
+    let kept = 0;
+    const put = async (bytes) => {
+      if (used + bytes.length > block.length && used) {
+        await writer.write(block.slice(0, used));
+        used = 0;
+      }
+      if (bytes.length > block.length) await writer.write(bytes.slice());
+      else { block.set(bytes, used); used += bytes.length; }
+      kept += bytes.length;
+      if (kept > 500 * 1048576) throw new Error('The modem’s records of this log come to more than 500 MB, more than the site reads: Efira Viewer for Mac or Windows opens it.');
+    };
+
+    const VENDORS = { ModuleQualcomm: ['qualcomm', 0x10], ModuleExynos: ['shannon', 0x18], ModuleMediatek: ['mediatek', 0x19] };
+    let modem = null;
+    let modemType = -1;
+    let modemModule = 1;
+    let headStart = -1;
+    let start = -1;
+    let left = new Uint8Array(0);
+    let head = false;
+    let cut = false;
+    let records = 0;
+    let modemRecords = 0;
+    let slots = null;
+    const subToSlot = {};
+    const simCarriers = {};
+    const lastOperator = {};
+    const lastCells = {};
+    const lastBinary = {};
+    const CELL_FIELDS = ['type', 'mcc', 'mnc', 'tac', 'lac', 'eci', 'nci', 'ci', 'pci', 'psc', 'bsic', 'earfcn', 'arfcn', 'uarfcn', 'bandWidth', 'registered'];
+    const places = [];
+    const binary = [];
+    const rmc = [];
+    const gga = [];
+    const text = new TextDecoder();
+    const encoder = new TextEncoder();
+    const cleanName = (raw) => {
+      if (typeof raw !== 'string') return '';
+      const t = raw.trim();
+      return (!t || t.toLowerCase() === 'null') ? '' : t;
+    };
+    const sameBytes = (a, b) => {
+      if (!b || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+      return true;
+    };
+    const forwardSip = (b, q, end) => {
+      const len = end - q;
+      if (len < 16) return false;
+      const dv = new DataView(b.buffer, b.byteOffset + q, len);
+      if (dv.getUint16(0, true) !== 1) return false;
+      const isResp = b[q + 2];
+      const dir = b[q + 3];
+      if ((isResp !== 0 && isResp !== 1) || (dir !== 0 && dir !== 1)) return false;
+      let o = 7;
+      const skip = () => {
+        if (o < 0 || o >= len) { o = -1; return false; }
+        o += 1 + b[q + o];
+        if (o > len) { o = -1; return false; }
+        return true;
+      };
+      if (!skip()) return false;
+      o += 2;
+      if (!skip()) return false;
+      o += 2;
+      if (!skip() || o + 4 > len) return false;
+      o += 4;
+      if (isResp) {
+        if (o + 4 > len) return false;
+        o += 4;
+        if (!skip()) return false;
+      }
+      if (o + 4 > len) return false;
+      const tlen = dv.getUint32(o, true);
+      o += 4;
+      if (tlen <= 0 || tlen > 0xFFFF || o + tlen > len) return false;
+      const head = text.decode(b.subarray(q + o, q + o + Math.min(tlen, 16)));
+      if (head.startsWith('MESSAGE ')) return false;
+      return true;
+    };
+    const fix = (to, at, lat, lon) => {
+      if (!Number.isFinite(at) || !Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0)) return;
+      to.push([at, lat, lon]);
+    };
+    // Android's record: a place, the SIMs' slots and names, or sanitized telephony fallback (returned as 0x35 records to send).
+    const android = (b, at, end, us, rawUs, rawSim) => {
+      const kind = b[at];
+      if (kind < 0x40 || kind > 0x44) {
+        if (kind === 0x20 && end - at >= 49) {
+          const dv = new DataView(b.buffer, b.byteOffset + at, end - at);
+          fix(binary, Number(dv.getBigUint64(41, true) / 1000n), dv.getFloat64(5, true), dv.getFloat64(13, true));
+        } else if (kind === 0x05 && end - at >= 21 && b[at + 1] === 1) {
+          const plmnLen = b[at + 20];
+          if ((plmnLen === 5 || plmnLen === 6) && end - at >= 21 + plmnLen) {
+            const slice = b.subarray(at, at + 21 + plmnLen);
+            if (!sameBytes(slice, lastBinary[0x05])) {
+              lastBinary[0x05] = slice.slice();
+              return [slice];
+            }
+          }
+        } else if (kind === 0x00 && end - at >= 10 && b[at + 1] === 1) {
+          const slice = b.subarray(at, end);
+          if (!sameBytes(slice, lastBinary[0x00])) {
+            lastBinary[0x00] = slice.slice();
+            return [slice];
+          }
+        }
+        return null;
+      }
+      const json = text.decode(b.subarray(at + 1, end));
+      const place = json.includes('"latitude"');
+      const sims = json.includes('"defaultDataSubscriptionId"') || json.includes('"subscriptions"');
+      const telephony = kind === 0x42 && (json.includes('"cells"') || json.includes('"operator-long"') || json.includes('"operator-short"'));
+      if (!place && !sims && !telephony) return null;
+      let said;
+      try { said = JSON.parse(json); } catch (err) { return null; }
+      if (!said || typeof said !== 'object') return null;
+      if (sims && Array.isArray(said.subscriptions)) {
+        for (const s of said.subscriptions) {
+          if (!s || typeof s !== 'object') continue;
+          const slot = s.simSlotIndex;
+          if (slot !== 0 && slot !== 1) continue;
+          if ('subscriptionId' in s && s.subscriptionId !== null) subToSlot[String(s.subscriptionId)] = slot;
+          const name = cleanName(s.carrierName) || cleanName(s.displayName);
+          if (name) simCarriers[slot] = name;
+        }
+        if (!slots && 'defaultDataSubscriptionId' in said) {
+          const data = String(said.defaultDataSubscriptionId);
+          const sub = said.subscriptions.find((s) => s && 'subscriptionId' in s && String(s.subscriptionId) === data);
+          if (sub && (sub.simSlotIndex === 0 || sub.simSlotIndex === 1)) slots = { sub: said.defaultDataSubscriptionId, slot: sub.simSlotIndex };
+        }
+      }
+      let out = null;
+      if (telephony) {
+        const ev = said.event || '';
+        if (ev === 'serviceState' || 'operator-long' in said || 'operator-short' in said) {
+          const name = cleanName(said['operator-long']) || cleanName(said['operator-short']);
+          let slot = (said.slotId === 0 || said.slotId === 1) ? said.slotId : -1;
+          if (slot < 0 && 'subId' in said && said.subId !== null && String(said.subId) in subToSlot) slot = subToSlot[String(said.subId)];
+          if (slot < 0 && said.default && slots) slot = slots.slot;
+          if (name && (slot === 0 || slot === 1) && lastOperator[slot] !== name) {
+            lastOperator[slot] = name;
+            const body = encoder.encode(JSON.stringify({ event: 'serviceState', slotId: slot, 'operator-long': name }));
+            const rec = new Uint8Array(1 + body.length);
+            rec[0] = 0x42;
+            rec.set(body, 1);
+            out = out || [];
+            out.push(rec);
+          }
+        }
+        if ((ev === 'ScheduleCellInfo' || Array.isArray(said.cells)) && Array.isArray(said.cells)) {
+          const keptCells = [];
+          for (const c of said.cells) {
+            if (!c || typeof c !== 'object') continue;
+            if (!('mcc' in c || 'tac' in c || 'lac' in c || 'eci' in c || 'nci' in c || 'ci' in c || 'bandWidth' in c)) continue;
+            const clean = {};
+            for (const f of CELL_FIELDS) if (f in c && c[f] !== null && c[f] !== undefined) clean[f] = c[f];
+            if ('type' in clean) keptCells.push(clean);
+          }
+          if (keptCells.length) {
+            const slotKey = (said.slotId === 0 || said.slotId === 1) ? said.slotId : rawSim;
+            const serialized = JSON.stringify({ event: 'ScheduleCellInfo', cells: keptCells });
+            if (lastCells[slotKey] !== serialized) {
+              lastCells[slotKey] = serialized;
+              const body = encoder.encode(serialized);
+              const rec = new Uint8Array(1 + body.length);
+              rec[0] = 0x42;
+              rec.set(body, 1);
+              out = out || [];
+              out.push(rec);
+            }
+          }
+        }
+      }
+      if (place && said.event === 'change' && 'latitude' in said && 'longitude' in said) {
+        let time = Number(said.time);
+        if (!(time && Number.isFinite(time))) time = us / 1e6;
+        const seconds = time > 1e11 ? time / 1000 : time;
+        fix(places, Math.floor(Math.round(seconds * 1e6) / 1000), Number(said.latitude), Number(said.longitude));
+      }
+      return out;
+    };
+    // A GPS sentence: RMC with a valid fix (its own UTC date and time), GGA with a fix (its time of day, on the record's
+    // day); its checksum, where it has one, must hold.
+    const degrees = (value, side) => {
+      if (!value) return NaN;
+      const v = Number(value);
+      const whole = Math.floor(v / 100);
+      const d = whole + (v - whole * 100) / 60;
+      return side === 'S' || side === 'W' ? -d : d;
+    };
+    const ofDay = (t) => Number(t.slice(0, 2)) * 3600000 + Number(t.slice(2, 4)) * 60000 + Math.round(Number(t.slice(4)) * 1000);
+    const nmea = (b, at, end, us) => {
+      const line = text.decode(b.subarray(at, end)).trim();
+      if (line.length < 6 || line[0] !== '$') return;
+      const star = line.indexOf('*');
+      const body = line.slice(1, star > 0 ? star : line.length);
+      if (star > 0) {
+        let sum = 0;
+        for (let i = 0; i < body.length; i++) sum ^= body.charCodeAt(i);
+        if (parseInt(line.slice(star + 1, star + 3), 16) !== sum) return;
+      }
+      const f = body.split(',');
+      const kind = f[0].length === 5 ? f[0].slice(2) : '';
+      if (kind === 'RMC' && f.length >= 10 && f[2] === 'A' && f[9].length === 6 && f[1].length >= 6) {
+        const year = Number(f[9].slice(4, 6));
+        const day = Date.UTC(year < 80 ? 2000 + year : 1900 + year, Number(f[9].slice(2, 4)) - 1, Number(f[9].slice(0, 2)));
+        fix(rmc, day + ofDay(f[1]), degrees(f[3], f[4]), degrees(f[5], f[6]));
+      } else if (kind === 'GGA' && f.length >= 7 && f[6] && f[6] !== '0' && f[1].length >= 6) {
+        const now = Math.floor(us / 1000);
+        let ms = Math.floor(now / 86400000) * 86400000 + ofDay(f[1]);
+        if (ms - now > 43200000) ms -= 86400000;
+        else if (now - ms > 43200000) ms += 86400000;
+        fix(gga, ms, degrees(f[2], f[3]), degrees(f[4], f[5]));
+      }
+    };
+
+    // A piece of the log, after the bytes [left] of the last: its records; false when the rest is not read (damaged).
+    const eat = async (chunk) => {
+      const buf = left.length ? new Uint8Array(left.length + chunk.length) : chunk;
+      if (left.length) { buf.set(left); buf.set(chunk, left.length); }
+      let p = 0;
+      if (!head) {
+        if (buf.length < 4) { left = buf; return true; }
+        if (!fieldMagic(buf)) throw new Error('This is not a field-test log.');
+        const n = varintAt(buf, 4);
+        if (!n) { left = buf; return true; }
+        if (n[0] < 0 || n[0] > 64 * 1048576) throw new Error('The head of this log is damaged.');
+        if (n[1] + n[0] > buf.length) { left = buf; return true; }
+        const xml = text.decode(buf.subarray(n[1], n[1] + n[0]));
+        const module = (/<type>\s*(Module\w+)\s*<\/type>/.exec(xml) || [])[1];
+        if (!module) throw new Error('This log names no modem.');
+        if (!VENDORS[module]) {
+          const name = module.replace(/^Module/, '');
+          throw new Error('This log is of a ' + (/^hisilicon$/i.test(name) ? 'HiSilicon' : name) + ' modem: its records are not read.');
+        }
+        [modem, modemType] = VENDORS[module];
+        for (const block of xml.matchAll(/<module>([\s\S]*?)<\/module>/g)) {
+          if (!/<type>\s*Module\w+\s*<\/type>/.test(block[1])) continue;
+          const index = /<index>\s*(\d{1,3})\s*<\/index>/.exec(block[1]);
+          if (index) modemModule = Number(index[1]);
+          break;
+        }
+        const host = xmlBlock(xml, 'host');
+        const startText = (/<(?:root|config)\b[^>]*\sstart="([^"]+)"/.exec(xml) || [])[1];
+        const began = Date.parse(startText || '');
+        if (Number.isFinite(began)) headStart = began * 1000;
+        const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        let mine = '<root' + (startText ? ' start="' + esc(startText) + '"' : '') + '><test><modules><module><index>' + modemModule + '</index><type>' + module + '</type></module></modules></test><host>';
+        for (const tag of ['manufacturer', 'model', 'sdk_int', 'radio']) {
+          let value = xmlValue(host, tag);
+          if (value && tag === 'radio') value = value.split(',')[0].trim();
+          if (value) mine += '<' + tag + '>' + esc(value.slice(0, 128)) + '</' + tag + '>';
+        }
+        mine += '</host></root>';
+        const bytes = new TextEncoder().encode(mine);
+        await put(new Uint8Array([0x21, 0x4E, 0x53, 0x47, ...varintBytes(bytes.length)]));
+        await put(bytes);
+        head = true;
+        p = n[1] + n[0];
+      }
+      while (p < buf.length) {
+        const at = p;
+        let q = p + 1;
+        const sim = varintAt(buf, q); if (!sim) break; q = sim[1];
+        const us = varintAt(buf, q); if (!us) break; q = us[1];
+        if (q >= buf.length) break;
+        const type = buf[q++];
+        const flag = varintAt(buf, q); if (!flag) break; q = flag[1];
+        const length = varintAt(buf, q); if (!length) break; q = length[1];
+        if (sim[0] < 0 || us[0] < 0 || flag[0] < 0 || length[0] < 0 || length[0] > 64 * 1048576) { cut = true; p = buf.length; break; }
+        if (q + length[0] > buf.length) break;
+        const end = q + length[0];
+        if (type === 0x00 && length[0] === 8) start = Number(new DataView(buf.buffer, buf.byteOffset + q, 8).getBigUint64(0, true));
+        const when = (start >= 0 ? start : Math.max(0, headStart)) + us[0];
+        // 03: a DIAG log behind a mask (efira.raw.FieldLog takes it off).
+        const modems = (type === modemType || (type === 0x03 && modemType === 0x10)) && buf[at] === modemModule;
+        if (type === 0x00 || modems) {
+          await put(buf.subarray(at, end));
+          if (modems) modemRecords++;
+        } else if (type === 0x16 && buf[at] !== 0xFF && length[0] >= 16) {
+          if (forwardSip(buf, q, end)) await put(buf.subarray(at, end));
+        } else if (type === 0x35 && length[0] >= 1) {
+          const extra = android(buf, q, end, when, us[0], sim[0]);
+          if (extra) {
+            const simBytes = varintBytes(sim[0]);
+            const usBytes = varintBytes(us[0]);
+            for (const rec of extra) {
+              await put(new Uint8Array([0, ...simBytes, ...usBytes, 0x35, 0, ...varintBytes(rec.length), ...rec]));
+            }
+          }
+        } else if (type === 0x30 && length[0] >= 6) {
+          nmea(buf, q, end, when);
+        }
+        records++;
+        p = end;
+      }
+      if (cut) return false;
+      left = buf.slice(p);
+      return true;
+    };
+    try {
+      await (first[0] === 0x1F && first[1] === 0x8B ? gunzipped : plainChunks)(file, told, eat);
+    } catch (err) {
+      writer.abort(err).catch(() => {});
+      throw err;
+    }
+    if (!head) throw new Error('This log ends before its head: it is not whole.');
+    if (!modemRecords) throw new Error('This log has no records of its modem.');
+    if (slots || Object.keys(simCarriers).length) {
+      const subs = [];
+      if (slots) {
+        const entry = { subscriptionId: slots.sub, simSlotIndex: slots.slot };
+        if (simCarriers[slots.slot]) entry.carrierName = simCarriers[slots.slot];
+        subs.push(entry);
+      }
+      for (const slotKey of Object.keys(simCarriers)) {
+        const slotNum = Number(slotKey);
+        if (slots && slotNum === slots.slot) continue;
+        subs.push({ simSlotIndex: slotNum, carrierName: simCarriers[slotNum] });
+      }
+      const metaSubs = slots ? { defaultDataSubscriptionId: slots.sub, subscriptions: subs } : { subscriptions: subs };
+      const json = encoder.encode(JSON.stringify(metaSubs));
+      await put(new Uint8Array([0, 0, 0, 0x35, 0, ...varintBytes(json.length + 1), 0x40, ...json]));
+    }
+    if (used) await writer.write(block.slice(0, used));
+    await writer.close();
+    const log = await packed;
+
+    const found = places.length ? places : binary.length ? binary : rmc.length ? rmc : gga;
+    found.sort((a, b) => a[0] - b[0]);
+    const thinned = [];
+    let last = -Infinity;
+    for (const [at, lat, lon] of found) {
+      if (at - last < 1000) continue;
+      last = at;
+      thinned.push([at, Math.round(lat * 1e6) / 1e6, Math.round(lon * 1e6) / 1e6]);
+    }
+    const began = start >= 0 ? start / 1000 : headStart >= 0 ? headStart / 1000 : Date.now();
+    const offset = -new Date(began).getTimezoneOffset();
+    const zone = (offset < 0 ? '-' : '+') + String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0') + String(Math.abs(offset) % 60).padStart(2, '0');
+    const meta = { kind: 'log', modem, name: file.name, records, modemRecords, kept, cut, zone };
+    if (thinned.length) meta.places = thinned;
+    const said = new TextEncoder().encode(JSON.stringify(meta));
     const size = new Uint8Array(4);
-    new DataView(size.buffer).setUint32(0, head.length, true);
-    const plain = new Blob([new TextEncoder().encode('EFIRADG1'), size, head, ...parts]);
-    return { body: await new Response(plain.stream().pipeThrough(new CompressionStream('gzip'))).blob(), device };
+    new DataView(size.buffer).setUint32(0, said.length, true);
+    const front = await new Response(new Blob([new TextEncoder().encode('EFIRADG1'), size, said]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+    return { body: new Blob([front, log]), modem };
   }
 
   /**
@@ -1982,7 +2805,7 @@
       if (q.length < 16 || q[0] !== 0x10) continue;
       const ts = new DataView(q.buffer, q.byteOffset, q.byteLength).getBigUint64(8, true);
       const ms = 315964800000 + Number(ts >> 16n) * 1.25;
-      if (ms > 1577836800000) { start = ms; break; }
+      if (ms > 1262304000000) { start = ms; break; }
     }
     const boots = timesync(syncs);
     const sip = sipMessages(sipLines, boots);
@@ -2651,10 +3474,15 @@
 
   async function send(files) {
     if (sending) return;
+    // A .log is told by its bytes: its name may be anything ending in .log or .gz.
+    sending = true;
+    const field = files.length === 1 && !isTrp(files[0]) && !isSysdiagnose(files[0]) && !isTrack(files[0]) && await isFieldLog(files[0]);
+    sending = false;
     const iphones = files.filter(isSysdiagnose);
     const tracks = files.filter(isTrack);
     const trp = files.some(isTrp);
     if (trp && files.length > 1) return say('Drop a .trp by itself: its track is in it.', true);
+    if (files.length > 1 && files.some((f) => /\.log(\.gz)?$/i.test(f.name))) return say('Drop a .log by itself: its places are in it.', true);
     if (tracks.length && !iphones.length) return say('A .gpx track goes with an iPhone’s sysdiagnose: drop them together. A log from the app has its places already.', true);
     if (iphones.length && iphones.length + tracks.length < files.length) return say('Drop sysdiagnoses by themselves, with a .gpx track if you have one: a .mlog opens on its own.', true);
     if (!iphones.length && files.length > 1) return say('One .mlog at a time; several iPhone sysdiagnoses go together.', true);
@@ -2668,7 +3496,22 @@
     const sentName = iphones.length > 1 ? 'sysdiagnose ×' + iphones.length + ' (' + stamp(sorted[0]) + ' - ' + stamp(sorted[sorted.length - 1]) + ')'
       : iphone ? iphones[0].name : file.name;
     const total = iphones.reduce((sum, f) => sum + f.size, 0);
-    if (trp) {
+    if (field) {
+      try {
+        say('Reading ' + file.name + '…');
+        bar(0);
+        body = (await fieldLogTrace(file, (part) => bar(part))).body;
+      } catch (err) {
+        sending = false;
+        bar();
+        return say(err && err.message ? err.message : 'This log could not be read.', true);
+      }
+      if (body.size > MOST) {
+        sending = false;
+        bar();
+        return say('The modem’s records of this log come to ' + Math.ceil(body.size / 1048576) + ' MB packed, more than the 64 MB the site takes: Efira Viewer for Mac or Windows opens it.', true);
+      }
+    } else if (trp) {
       try {
         say('Reading the .trp…');
         const listed = await trpPhones(file);
@@ -2690,7 +3533,7 @@
       if (body.size > MOST) {
         sending = false;
         bar();
-        return say('The modem’s packets of this .trp come to ' + Math.ceil(body.size / 1048576) + ' MB packed, more than the 64 MB the site takes.', true);
+        return say('What is read of this .trp comes to ' + Math.ceil(body.size / 1048576) + ' MB packed, more than the 64 MB the site takes.', true);
       }
     } else if (iphone) {
       try {
@@ -2720,12 +3563,12 @@
       return say(reason(body.size > MOST ? 413 : 415), true);
     }
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', iphone || trp ? '/api/mlog/iphone' : '/api/mlog/view');
+    xhr.open('POST', iphone || trp || field ? '/api/mlog/iphone' : '/api/mlog/view');
     xhr.setRequestHeader('X-Efira-Mlog', '1');
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.setRequestHeader('X-Efira-Name', encodeURIComponent(sentName));
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) bar(e.loaded / e.total); };
-    xhr.upload.onload = () => { bar(null); say(iphone || trp ? 'Making a log of it…' : 'Reading ' + file.name + '…'); };
+    xhr.upload.onload = () => { bar(null); say(iphone || trp || field ? 'Making a log of it…' : 'Reading ' + file.name + '…'); };
     xhr.onload = () => {
       sending = false;
       const body = parse(xhr.responseText);
@@ -2743,6 +3586,7 @@
     bar(0);
     say(iphone ? 'Uploading the modem’s part (' + (body.size / 1048576).toFixed(1) + ' MB of ' + (total / 1048576).toFixed(0) + ' MB)…'
       : trp ? 'Uploading the modem’s packets (' + (body.size / 1048576).toFixed(1) + ' MB)…'
+      : field ? 'Uploading the modem’s records (' + (body.size / 1048576).toFixed(1) + ' MB of ' + Math.ceil(file.size / 1048576) + ' MB)…'
       : 'Uploading ' + file.name + (body !== file ? ' without its raw packets' : '') + '…');
     xhr.send(body);
   }
@@ -2787,7 +3631,9 @@
     }
   });
 
-  async function ask(path) {
+  /** The service's answer to [path]; [keeping]: asked by the page itself to keep the log open, not by its user. */
+  async function ask(path, keeping) {
+    const sent = Date.now();
     let answer;
     try {
       answer = await fetch(path, { headers: { 'X-Efira-Token': token } });
@@ -2803,6 +3649,7 @@
       if (log && (failed.status === 401 || failed.status === 410)) closed();
       throw failed;
     }
+    logUsed(sent, keeping);
     return answer.json();
   }
 
@@ -2877,20 +3724,145 @@
     if (opening.shown) hideOpening();
   }
 
-  /** The server closed the log (5 minutes without a question): a line over the page with the way back. */
+  // ── A log left alone ────────────────────────────────────────────────
+  // The service closes a log nobody has asked it about for IDLE_MS. The page counts its user's actions instead: most of
+  // them (reading a message, scrolling a list, moving the map) ask nothing, so after one the page asks by itself, at
+  // most every KEEP_MS. With no action for IDLE_MS − WARN_MS a line counts down to the close. By the wall clock:
+  // timers stand still while a computer sleeps and run late in a hidden tab.
+  const IDLE_MS = 5 * 60_000;   // Workers.IDLE_MS
+  const WARN_MS = 60_000;
+  const KEEP_MS = 30_000;
+  const idle = { on: false, askedAt: 0, actedAt: 0, keepingAt: 0, keeping: false, shown: '', timer: 0, title: '', x: -1, y: -1 };
+
+  /** The service answered a question sent at [sent]. Its own count began no earlier, so ours never runs past it. */
+  function logUsed(sent, keeping) {
+    idle.askedAt = Math.max(idle.askedAt, sent);
+    if (!keeping) idle.actedAt = Math.max(idle.actedAt, sent);
+    idleTick();
+  }
+
+  function idleLeft(now) {
+    return IDLE_MS - Math.max(now - idle.actedAt, now - idle.askedAt);
+  }
+
+  function idleTick() {
+    if (!idle.on) return;
+    clearTimeout(idle.timer);
+    const now = Date.now();
+    if (playing && !document.hidden) idle.actedAt = now;
+    if (idle.actedAt > idle.askedAt && now - idle.askedAt >= KEEP_MS) keepLog();
+    const left = idleLeft(now);
+    if (left <= 0) {
+      closed();
+      return;
+    }
+    if (left <= WARN_MS) warnIdle(left);
+    else if (idle.shown) hideIdle();
+    // While warning, at each whole second of the count; before, when the warning is due, or sooner for the two lines above.
+    idle.timer = setTimeout(idleTick, left <= WARN_MS ? left % 1000 || 1000 : Math.min(5000, left - WARN_MS));
+  }
+
+  /** A question of the cheapest kind, for the service to go on keeping the log; again in 5 s if it failed. */
+  async function keepLog() {
+    const now = Date.now();
+    if (idle.keeping || now - idle.keepingAt < 5000) return;
+    idle.keeping = true;
+    idle.keepingAt = now;
+    try {
+      await ask(hasReadings ? '/api/mlog/at/' + Math.round(moment) : rows.length ? '/api/mlog/m/' + rows[0].i : '/api/mlog/series', true);
+    } catch (failed) { /* closed: ask() has said so; no connection: the count goes on */ } finally {
+      idle.keeping = false;
+    }
+  }
+
+  /** Something done on the page. Under the warning the pointer passing by does not count: the line would go from under it. */
+  function acted(e) {
+    if (!idle.on) return;
+    if (e.type === 'pointermove') {
+      // A page that moves under a resting pointer sends these too.
+      const still = e.clientX === idle.x && e.clientY === idle.y;
+      idle.x = e.clientX;
+      idle.y = e.clientY;
+      if (still || idle.shown) return;
+    } else if (e.type === 'keydown' && /^(Meta|Control|Alt|Shift)$/.test(e.key)) {
+      return;
+    }
+    // Back after a sleep, before the timer: the log may be closed already, and an action does not bring it back.
+    if (idleLeft(Date.now()) > 0) idle.actedAt = Date.now();
+    if (idle.shown) {
+      idle.keepingAt = 0;
+      keepLog();
+    }
+    if (idle.shown || Date.now() - idle.askedAt >= KEEP_MS) idleTick();
+  }
+  for (const type of ['pointerdown', 'pointermove', 'wheel', 'touchmove', 'keydown']) window.addEventListener(type, acted, { capture: true, passive: true });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && idle.title && idle.shown) document.title = idle.title;
+    if (!idle.on) return;
+    if (!document.hidden && !idle.shown && idleLeft(Date.now()) > WARN_MS) idle.actedAt = Date.now();
+    idleTick();
+  });
+  // Space on its button presses it, not the player.
+  $('idle').addEventListener('keydown', (e) => e.stopPropagation());
+  $('idle-do').addEventListener('click', () => {
+    if (idle.shown === 'closed') quietly(() => location.reload());
+  });
+
+  /** The line says it, in [state] 'warning' or 'closed': it comes in, or its words change and its size follows. */
+  function sayIdle(state, text, button) {
+    const box = $('idle');
+    const was = idle.shown;
+    idle.shown = state;
+    const put = () => {
+      $('idle-text').textContent = text;
+      $('idle-do').textContent = button;
+      box.classList.toggle('closed', state === 'closed');
+    };
+    if (!was) {
+      put();
+      showLayer(box);
+      return;
+    }
+    const from = { width: box.offsetWidth + 'px', height: box.offsetHeight + 'px' };
+    const inner = $('idle-in');
+    put();
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    box.animate([from, { width: box.offsetWidth + 'px', height: box.offsetHeight + 'px' }], { duration: 220, easing: 'cubic-bezier(.2, 0, 0, 1)' });
+    inner.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: 'ease-out' });
+  }
+
+  function warnIdle(left) {
+    const seconds = Math.ceil(left / 1000);
+    const clock = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+    if (idle.shown !== 'warning') {
+      $('idle-bar').style.transition = 'none';
+      $('idle-bar').style.transform = 'scaleX(' + Math.min(1, left / WARN_MS) + ')';
+      $('idle-said').textContent = 'No activity: the log closes in a minute.';
+      sayIdle('warning', 'No activity. The log closes in', 'Keep it open');
+      $('idle-bar').style.transition = '';
+    }
+    $('idle-clock').textContent = clock;
+    // Where it will be a second from now: the transition takes that second.
+    $('idle-bar').style.transform = 'scaleX(' + Math.max(0, seconds - 1) * 1000 / WARN_MS + ')';
+    if (document.hidden) document.title = 'Closes in ' + clock + ' · ' + idle.title;
+  }
+
+  function hideIdle() {
+    idle.shown = '';
+    $('idle-said').textContent = '';
+    hideLayer($('idle'));
+    document.title = idle.title;
+  }
+
+  /** The service closed the log, or is about to: the line with the way back. */
   function closed() {
+    if (idle.shown === 'closed') return;
+    idle.on = false;
+    clearTimeout(idle.timer);
     pause();
-    if ($('closed')) return;
-    const line = el('div', null);
-    line.id = 'closed';
-    line.style.cssText = 'position:fixed;left:50%;top:70px;transform:translateX(-50%);z-index:30;padding:10px 16px;border-radius:12px;background:var(--ink);color:var(--paper);font-size:14px;box-shadow:var(--shadow)';
-    line.append(reason(410) + ' ');
-    const again = el('button', null, 'Open it again');
-    again.type = 'button';
-    again.style.cssText = 'all:unset;cursor:pointer;font-weight:700;text-decoration:underline;margin-left:6px';
-    again.addEventListener('click', () => quietly(() => location.reload()));
-    line.append(again);
-    document.body.append(line);
+    $('idle-said').textContent = reason(410);
+    sayIdle('closed', reason(410), 'Open it again');
+    if (document.hidden) document.title = 'Closed · ' + idle.title;
   }
 
   // ── Closing the log, opening another ────────────────────────────────
@@ -2973,6 +3945,8 @@
   /** A log dropped on the one shown: that one closes in place, this one goes up from the page to open one. */
   function swapTo(files) {
     pause();
+    idle.on = false;
+    if (idle.shown) hideIdle();
     closePhoneMenus();
     const app = $('app');
     app.classList.add('going');
@@ -2993,6 +3967,17 @@
   // ── Times ───────────────────────────────────────────────────────────
   let clockFormat;
   let dayFormat;
+
+  /**
+   * A log's zone as Intl knows it: an offset («GMT+01:00», a log made of an iPhone's or a .trp) is not one of its names,
+   * and the log's times showed in the zone of who looked. Whole hours as Etc/GMT, whose sign is the other way round.
+   */
+  function zoneName(zone) {
+    const m = /^(?:GMT|UTC)([+-])(\d\d):(\d\d)$/.exec(zone || '');
+    if (!m) return zone;
+    if (m[3] !== '00') return m[1] + m[2] + ':' + m[3];
+    return +m[2] ? 'Etc/GMT' + (m[1] === '+' ? '-' : '+') + Number(m[2]) : 'UTC';
+  }
 
   function formats(zone) {
     const clockOptions = { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' };
@@ -3039,6 +4024,7 @@
 
   function enter() {
     entered = true;
+    log.zone = zoneName(log.zone);
     formats(log.zone);
     document.body.classList.remove('locked');
     if ($('preview')) $('preview').remove();
@@ -3050,6 +4036,7 @@
     $('app-open').hidden = !ANDROID;
     $('title').textContent = log.device || 'Modem log';
     document.title = (log.device || 'Modem log') + ' — modem log';
+    Object.assign(idle, { on: true, title: document.title, actedAt: Date.now() });
     const meta = $('meta');
     const basebands = log.baseband ? [...new Set(log.baseband.split(',').map((b) => b.trim()).filter(Boolean))].join(' / ') : '';
     // An anonymous copy's date is made up (AnonymousLog): left out, as the app leaves it.
@@ -3080,7 +4067,8 @@
     hasReadings = sims.length > 0;
     hasMap = !!(series && series.places && series.places.length);
     hasIndoor = !!(series && series.indoor && series.indoor.walks && series.indoor.walks.length);
-    $('get-more').hidden = !hasMap;
+    $('get-more').hidden = !hasMap && !hasReadings;
+    for (const item of $('getmenu').querySelectorAll('[data-get]')) item.hidden = ['stats', 'report'].includes(item.dataset.get) ? !hasReadings : !hasMap;
     const readings = [];
     for (const c of Object.values((series && series.sims) || {})) readings.push(...c.t);
     readings.sort((a, b) => a - b);
@@ -4109,6 +5097,7 @@
       head.append(el('b', null, log.device || 'Modem log'), el('span', null, metaLine));
       if (log.anonymous) head.append(el('span', 'anon', 'Anonymous'));
       const items = [head, menuItem('Download', '.mlog', downloadLog)];
+      if (hasReadings) items.push(menuItem('Statistics', '.csv', statsCsv), menuItem('Report', '.pdf', printReport));
       if (hasMap) items.push(menuItem('Track with readings', '.csv', trackCsv), menuItem('Track', '.gpx', trackGpx), menuItem('Track in the map’s colours', '.kml', trackKml));
       if (ANDROID) items.push(menuItem('Open in Efira', null, () => $('app-open').click()));
       items.push(menuItem('What’s new', 'v' + VIEWER, openNews), menuItem('Close log', null, closeLog));
@@ -5640,9 +6629,9 @@
     return !!log && !log.android && /^iOS /.test(log.firmware || '');
   }
 
-  /** A log made of a .trp's modem packets (Iphone.java): no Android, no app and no iPhone wrote it. */
-  function isTrpLog() {
-    return !!log && !log.android && !log.app && !isIphoneLog() && !/^Apple /.test(log.device || '');
+  /** A log made of a modem's raw packets (a .trp here, a raw log in the desktop viewers): no Android, no app and no iPhone wrote it. */
+  function isRawLog() {
+    return !!log && log.app === '' && !log.android && !isIphoneLog() && !/^Apple /.test(log.device || '');
   }
 
   function renderMoment(d) {
@@ -5657,7 +6646,8 @@
     // An iPhone's sysdiagnose made into a log (Iphone.java): no root — the modem's own trace where the reading has its
     // figures, else the QMI of the system log.
     if (d.source && isIphoneLog()) parts.push((d.sims || []).some((s) => s.diag) ? 'iPhone, the modem’s trace' : 'iPhone, the system log');
-    else if (d.source && isTrpLog()) parts.push('Qualcomm, the modem’s packets of a .trp');
+    else if (d.source === 'RECORDED') parts.push('Values decoded by the recorder');
+    else if (d.source && isRawLog()) parts.push((log.chip || 'Modem') + ', the modem’s own packets');
     else if (d.source) parts.push({ QUALCOMM: 'Qualcomm (root)', SHANNON: 'Shannon (root)', MEDIATEK: 'MediaTek (root)', ANDROID: 'Android, no root', SHIZUKU: 'Android with Shizuku', SCRIPT: 'a script' }[d.source] || d.source);
     $('n-note').textContent = parts.join(' · ');
     $('n-note').classList.remove('err');
@@ -6556,6 +7546,9 @@
       }).observe($('pg'));
     }
     fitRanks(root);
+    const bars = [...root.querySelectorAll('.pc:is(.cols-3, .cols-4, .cols-5) .bar')];
+    for (const b of bars) b.style.fontSize = '';
+    if (bars.length) fitText(bars, FIT_LEAST);
     const groups = [...root.querySelectorAll('.fit')];
     // A value marked itself (fitPlain) is a group of its own, as the app's FitPlain fits each value alone.
     const all = groups.map((group) => (group.tagName === 'B' ? [group] : [...group.querySelectorAll('b')]));
@@ -6851,7 +7844,7 @@
   }
 
   function signalledBy(d) {
-    return d.source === 'QUALCOMM' || d.source === 'SHANNON';
+    return d.source === 'QUALCOMM' || d.source === 'SHANNON' || d.source === 'RECORDED';
   }
 
   // ── Sessions ──
@@ -7261,6 +8254,12 @@
     return rtp || sip || (registered === 'WIFI' || registered === 'CROSS_SIM' ? registered : null) || (nr ? 'NR' : 'LTE');
   }
 
+  /** «EVS 24.4» with its audio bandwidth, given as the sampling rate, Hz: «EVS-SWB 24.4» (Volte.kt withEvsBand). */
+  function withEvsBand(codec, hz) {
+    const band = { 8000: 'NB', 16000: 'WB', 32000: 'SWB', 48000: 'FB' }[hz];
+    return band ? codec.replace(/^EVS(?=$| (?!IO))/, 'EVS-' + band) : codec;
+  }
+
   /** «VxLTE Analysis» («VoNR Analysis» for VoNR): the call's SIP dialog and its RTP each way over the last second. */
   function volteSection(call, down, up, speech, link, nr, registered) {
     const technology = callTechnology(link && link.access, call && call.access, registered, nr);
@@ -7270,7 +8269,7 @@
       if (!named) return 'PT ' + stream.payloadType;
       const full = (call.headerFull || []).includes(stream.payloadType);
       const sized = stream.speechBytes != null ? speechBySize(named, stream.speechBytes, full) : null;
-      return sized ? kbpsNamed(sized) : named.split('/')[0];
+      return kbpsNamed(withEvsBand(sized || named.split('/')[0], stream.bandwidthHz));
     };
     const id = call && call.callId ? el('span', 'callid', call.callId) : null;
     const packets = (stream) => (stream && stream.total != null ? stream.total + (stream.totalLost > 0 ? ' (−' + stream.totalLost + ')' : '') : null);
@@ -7716,7 +8715,7 @@
       box.style.setProperty('--c', color);
       box.style.setProperty('--w', (ratio * 100).toFixed(1) + '%');
     }
-    box.append(el('span', null, text));
+    box.append(text instanceof Node ? text : el('span', null, text));
     return box;
   }
 
@@ -7983,7 +8982,8 @@
       });
     }
     // «One block»: up to three carriers a column each («PCell», «SCell 1», «SCell 2»), as the SA matrix.
-    return [caMatrix(list, list.length <= CA_COLUMN_EACH)];
+    const blocks = carrierBlocks(list);
+    return blocks.map((block) => caMatrix(block, true, Math.max(2, blocks[0].length)));
   }
 
   /** «Rank 2 [1.9 L]»: the rank, and the layers the carrier was sent on in a chip of its ink; short where columns are many. */
@@ -8041,7 +9041,7 @@
   function matrixPairs(label, count, columns, firstAlone, cell) {
     const line = el('div', 'mx mxp');
     line.style.setProperty('--n', String(columns));
-    line.append(el('span', 'mx-n', label));
+    line.append(lineName(label));
     for (let column = 0; column < columns; column++) {
       const stack = el('div', 'mx-s');
       const items = !firstAlone ? [column * 2, column * 2 + 1] : column === 0 ? [0] : [column * 2 - 1, column * 2];
@@ -8049,6 +9049,13 @@
       line.append(stack);
     }
     return line;
+  }
+
+  /** A matrix line's name: a text, or unitName's two. */
+  function lineName(label) {
+    const name = el('span', 'mx-n');
+    name.append(label || '');
+    return name;
   }
 
   /** A name, one value in the first column, and in the second a value for each of [count] items one over the other. */
@@ -8071,7 +9078,7 @@
   function cellsLine(label, cells, named) {
     const line = el('div', 'mx');
     line.style.setProperty('--n', String(cells.length));
-    if (named !== false) line.append(el('span', 'mx-n', label || ''));
+    if (named !== false) line.append(lineName(label));
     for (const cell of cells) {
       const box = el('div', 'mx-c');
       if (cell !== EMPTY) box.append(cell instanceof Node ? cell : plain(cell));
@@ -8092,8 +9099,8 @@
   }
 
   // A carrier's band and width as the pages write them.
-  function lteBand(c) {
-    return [c.band != null ? String(c.band) : null, c.bandwidthMhz != null ? trim(c.bandwidthMhz) + ' MHz' : null].filter(Boolean).join(' / ') || null;
+  function lteBand(c, bare) {
+    return [c.band != null ? String(c.band) : null, c.bandwidthMhz != null ? trim(c.bandwidthMhz) + (bare ? '' : ' MHz') : null].filter(Boolean).join(' / ') || null;
   }
 
   function nrBandText(c, bare) {
@@ -8112,8 +9119,9 @@
     return c.txAntennas == null && c.rxAntennas == null ? null : (c.txAntennas ?? DASH) + ' x ' + (c.rxAntennas ?? DASH);
   }
 
-  function nrMimo(rx) {
-    return { 1: 'SISO', 2: '2 x 2', 3: '3 x 3', 4: '4 x 4' }[rx] || null;
+  /** «4 x 6»: CSI-RS ports × receive antennas for an NR carrier, "-" for an unknown count. */
+  function nrPortsMimo(c) {
+    return c.csiPorts == null && c.rxAntennas == null ? null : (c.csiPorts ?? '-') + ' x ' + (c.rxAntennas ?? '-');
   }
 
   function nrTitle(c, index) {
@@ -8129,11 +9137,33 @@
     return list.map((c) => (c.pcell === true ? 'PCell' : c.pscell ? 'PSCell' : 'SCell ' + ++scell));
   }
 
-  /** nrBlocks: the one block's carriers by block — all in one up to five, else four a block at most, evenly (6: 3 + 3, 7: 4 + 3). */
-  function nrBlocks(count) {
-    if (count <= 5) return [count];
-    const blocks = Math.ceil(count / 4);
-    return Array.from({ length: blocks }, (_, i) => Math.floor(count / blocks) + (i < count % blocks ? 1 : 0));
+  /** Most carriers on one line of a matrix with a column each. */
+  const CARRIERS_PER_LINE = 5;
+
+  /** carrierBlocks: the carriers by block — five on a line, the rest below (6: 5 + 1, 8: 5 + 3). */
+  function carrierBlocks(list) {
+    const blocks = [];
+    for (let from = 0; from < list.length; from += CARRIERS_PER_LINE) blocks.push(list.slice(from, from + CARRIERS_PER_LINE));
+    return blocks;
+  }
+
+  /** [text] with its [unit], left out where three to five columns are too narrow for it (page.html .u): then unitName has it. */
+  function withUnit(text, unit) {
+    if (text == null) return null;
+    const box = el('span', null, text);
+    box.append(el('span', 'u', unit));
+    return box;
+  }
+
+  /** A line's name, and [narrow], with the unit in it, where the values go without theirs. */
+  function unitName(name, narrow) {
+    const box = el('span');
+    box.append(el('span', 'mx-w', name), el('span', 'mx-t', narrow));
+    return box;
+  }
+
+  function rateCell(v, ink) {
+    return fitPlain(withUnit(rate(v), ' Mbps'), ink);
   }
 
   function carrierTitle(c) {
@@ -8331,8 +9361,8 @@
       dc('SINR', levelBar('SINR', lte && lte.sinr, lte && lte.sinr != null ? level(lte.sinr) + ' dB' : null), (i, c) => levelBar('SINR', c.sinr, c.sinr != null ? level(c.sinr) + ' dB' : null)),
       dc('RSRP', levelBar('RSRP', lte && lte.rsrp, lte && lte.rsrp != null ? level(lte.rsrp) + ' dBm' : null), (i, c) => levelBar('RSRP', c.rsrp, c.rsrp != null ? level(c.rsrp) + ' dBm' : null)),
       dc('BLER', levelBar('BLER', lte && lte.bler, lte && lte.bler != null ? trim(lte.bler) + ' %' : null), (i, c) => levelBar('BLER', c.bler, c.bler != null ? trim(c.bler) + ' %' : null)),
-      // NR's by the antennas it is received on (the network's transmitting ones are not known).
-      dc('MIMO', plain(lte ? antennaPair(lte) : null), (i, c) => plain(nrMimo(c.rxAntennas), ink(i))),
+      // NR's: CSI-RS ports × receive antennas (covers 6Rx too).
+      dc('MIMO', plain(lte ? antennaPair(lte) : null), (i, c) => plain(nrPortsMimo(c), ink(i))),
       dc('Rank/Layers', rankLayers(lte && lte.rank, lte && lte.layers, null), (i, c) => rankLayers(c.ri, c.layers, ink(i))),
       // In the CA matrices' scales: LTE's to 100 blocks (20 MHz), NR's to 273 (100 MHz at 30 kHz).
       dc('RBs', amountBar(lte && lte.rbs, 100), (i, c) => amountBar(c.rbs, 273)),
@@ -8415,14 +9445,20 @@
     return out;
   }
 
-  /** The LTE carriers' matrix in the app's default layout: one block, two carriers a column from three on. */
-  /** Up to how many carriers the LTE matrix's one block gives each its own column (the SA matrix's way); in pairs from one more. */
-  const CA_COLUMN_EACH = 3;
+  /** One value over another, each set smaller on its own where too wide: a channel over its PCI. */
+  function twoOver(top, bottom, ink) {
+    const two = el('span', 'mx-two');
+    two.append(fitPlain(top, ink), fitPlain(bottom, ink));
+    return two;
+  }
 
-  function caMatrix(list, columnEach = list.length <= 2) {
-    const columns = columnEach ? Math.max(2, list.length) : Math.max(2, Math.ceil(list.length / 2));
-    // Four columns leave no room for the spaces round the slash; nor do three of a carrier each («66986/503», as the SA matrix).
-    const slash = columns >= 4 || (columnEach && columns >= 3) ? '/' : ' / ';
+  /**
+   * The LTE carriers' matrix: with [columnEach] a carrier a column ([columns] more than the carriers stay empty), else two a
+   * column. As the SA matrix: from four columns the width goes without «MHz» and the PCI stands under the channel.
+   */
+  function caMatrix(list, columnEach = list.length <= 2, columns = 2) {
+    const slash = columns >= 3 ? '/' : ' / ';
+    const narrow = columns >= 4;
     const single = list.length === 1 && list[0].slot === 0;
     const lines = columnEach;
     const firstAlone = list.length % 2 === 1;
@@ -8430,7 +9466,7 @@
     const value2 = (i, text) => plain(text, ink(i));
     const line = (label, empty, cell) => {
       if (single) return cellsLine(label, [cell(0), plain(empty, 'second')]);
-      if (lines) return cellsLine(label, list.map((_, i) => cell(i)).concat(list.length < 2 ? [EMPTY] : []));
+      if (lines) return cellsLine(label, list.map((_, i) => cell(i)).concat(Array(columns - list.length).fill(EMPTY)));
       return matrixPairs(label, list.length, columns, firstAlone, cell);
     };
     const twoBars = (a, b) => {
@@ -8438,27 +9474,42 @@
       box.append(a, b);
       return box;
     };
+    const speed = (i, v) => rateCell(v, ink(i));
+    const mode = (c) => {
+      const name = transmissionModeName(c.transmissionMode);
+      const end = name ? name.indexOf(' ') : -1;
+      return end < 0 ? name : withUnit(name.slice(0, end), name.slice(end));
+    };
+    // Too long for a narrow column, it breaks after the slash.
+    const modulation = (i) => {
+      const text = codewordModulation(list[i], slash, columns >= 3);
+      return value2(i, text ? text.replace('/', '/\u200b') : null);
+    };
     const box = card(
-      matrixTitles(single ? ['PCell', 'SCell'] : lines ? list.map(carrierTitle) : pairTitles(list)),
-      line('EARFCN/PCI', '– / –', (i) => value2(i, list[i].earfcn != null ? list[i].earfcn + slash + list[i].pci : null)),
-      line('Band/Width', '– / –', (i) => value2(i, lteBand(list[i]) ? lteBand(list[i]).replace(' / ', slash) : null)),
-      line('RSRP', DASH, (i) => levelBar('RSRP', list[i].rsrp, list[i].rsrp != null ? level(list[i].rsrp) + ' dBm' : null)),
+      matrixTitles(single ? ['PCell', 'SCell'] : lines ? list.map(carrierTitle).concat(Array(columns - list.length).fill('')) : pairTitles(list)),
+      line('EARFCN/PCI', '– / –', (i) => {
+        const c = list[i];
+        if (c.earfcn == null) return value2(i, null);
+        return narrow ? twoOver(String(c.earfcn), c.pci != null ? String(c.pci) : null, ink(i)) : fitPlain(c.earfcn + slash + c.pci, ink(i));
+      }),
+      line('Band/Width', '– / –', (i) => fitPlain(lteBand(list[i], narrow) ? lteBand(list[i], narrow).replace(' / ', slash) : null, ink(i))),
+      line(unitName('RSRP', 'RSRP dBm'), DASH, (i) => levelBar('RSRP', list[i].rsrp, withUnit(level(list[i].rsrp), ' dBm'))),
       line('SINR', DASH, (i) => levelBar('SINR', list[i].sinr, list[i].sinr != null ? level(list[i].sinr) + ' dB' : null)),
       line('Ant. eNB Tx/Dev. Rx', '– x –', (i) => plain(antennaPair(list[i]) || '– x –', antennaPair(list[i]) ? ink(i) : 'muted')),
-      line('Trans. Mode', DASH, (i) => fitPlain(transmissionModeName(list[i].transmissionMode), ink(i))),
+      line('Trans. Mode', DASH, (i) => fitPlain(mode(list[i]), ink(i))),
       line('BLER', DASH, (i) => levelBar('BLER', list[i].bler, list[i].bler != null ? trim(list[i].bler) + ' %' : null)),
       line('Rank/Layers', DASH, (i) => rankLayers(list[i].rank, list[i].layers, ink(i))),
       line('Rank3 Usage', DASH, (i) => shareBar(share(list[i].ranks, 2))),
       line('Rank4 Usage', DASH, (i) => shareBar(share(list[i].ranks, 3))),
-      line('Thput Cwd0', DASH, (i) => value2(i, list[i].cwMbps ? rate(list[i].cwMbps[0]) + ' Mbps' : null)),
-      line('Thput Cwd1', DASH, (i) => value2(i, list[i].cwMbps ? rate(list[i].cwMbps[1]) + ' Mbps' : null)),
+      line(unitName('Thput Cwd0', 'Cwd0 Mbps'), DASH, (i) => speed(i, list[i].cwMbps ? list[i].cwMbps[0] : null)),
+      line(unitName('Thput Cwd1', 'Cwd1 Mbps'), DASH, (i) => speed(i, list[i].cwMbps ? list[i].cwMbps[1] : null)),
       line('RB', DASH, (i) => amountBar(list[i].rbs, 100)),
       line('CQI Cwd0/1', DASH, (i) => twoBars(amountBar(list[i].cqi0, 31, undefined, CQI_AMBER), amountBar(list[i].cqi1, 31, undefined, CQI_AMBER))),
       line('MCS Cwd0/1', DASH, (i) => twoBars(amountBar(list[i].cwMcs ? list[i].cwMcs[0] : null, 31), amountBar(list[i].cwMcs ? list[i].cwMcs[1] : null, 31))),
-      line('Mod. 0/1', DASH, (i) => value2(i, codewordModulation(list[i], slash, columns >= 3))),
-      line('Thput', DASH, (i) => value2(i, list[i].transportBlocks > 0 || list[i].mbps > 0 ? rate(list[i].mbps) + ' Mbps' : null)),
+      line('Mod. 0/1', DASH, modulation),
+      line(unitName('Thput', 'Thput Mbps'), DASH, (i) => speed(i, list[i].transportBlocks > 0 || list[i].mbps > 0 ? list[i].mbps : null)),
     );
-    box.classList.add('cols-' + Math.min(4, columns));
+    box.classList.add('cols-' + columns);
     return box;
   }
 
@@ -8480,10 +9531,10 @@
   }
 
   /**
-   * «SA CA Matrix DL»: the throughput by layer, then the NR carriers a column each (the app's default layout); more than five
-   * (NR-DC: an n77 PCell and seven n261) in blocks of four columns at most, one under another, as even as they come — a shorter
-   * last block keeps the first's columns. From four columns a line on the width goes without «MHz» and the ARFCN stands over
-   * its PCI and beam: FR2's seven digits with them would run into the next column.
+   * «SA CA Matrix DL»: the throughput by layer, then the NR carriers a column each (the app's default layout), five on a line
+   * and the rest (NR-DC: an n77 PCell and seven n261) in a block below, which keeps the first's columns. From four columns a line
+   * on the width goes without «MHz» and the ARFCN stands over its PCI and beam: FR2's seven digits with them would run into the
+   * next column.
    */
   function nrCaDownPage(s) {
     const out = [heading('SA CA Matrix DL')];
@@ -8498,8 +9549,8 @@
       return { c, index, title: titles[index], csiRsrp: own ?? c.csiRsrp, primary: c.pcell === true };
     });
     const single = shown.length === 1;
-    const sizes = looks.ca === 'block' || looks.ca == null ? nrBlocks(shown.length) : [shown.length];
-    const columns = single ? 2 : sizes[0];
+    const pairs = looks.ca === 'columns2' && shown.length > 2;
+    const columns = pairs || single ? 2 : Math.min(CARRIERS_PER_LINE, shown.length);
     const slash = columns >= 3 ? '/' : ' / ';
     const narrow = columns >= 4;
     const ink = (x) => (x.primary ? null : sccInk(Math.max(1, x.index)));
@@ -8509,7 +9560,7 @@
       if (!c || c.dlPhyMbps == null || !(c.dlGrants > 0) || !(c.rbs > 0)) return null;
       return (c.dlPhyMbps * 1e6 / c.dlGrants / c.rbs).toFixed(1) + ' bits';
     };
-    const v = (x, text) => plain(text, ink(x));
+    const v = (x, text) => fitPlain(text, ink(x));
     const ports = (c) => (c.csiPorts == null && c.rxAntennas == null ? null : (c.csiPorts ?? '-') + ' x ' + (c.rxAntennas ?? '-'));
     const phy = (x) => (own(x) && own(x).dlPhyMbps != null ? rate(own(x).dlPhyMbps) : null);
     const mac = (x) => (own(x) ? rate(own(x).dlMacMbps ?? own(x).mbps) : null);
@@ -8556,21 +9607,13 @@
       return out;
     }
     // «Pairs, two columns»: from three carriers on, the primary alone first when odd, then two a column, two groups a block.
-    const pairs = looks.ca === 'columns2' && shown.length > 2;
     const groups = [];
     if (pairs) {
       const firstAlone = shown.length % 2 === 1;
       if (firstAlone) groups.push(shown.slice(0, 1));
       for (let i = firstAlone ? 1 : 0; i < shown.length; i += 2) groups.push(shown.slice(i, i + 2));
     }
-    const blocks = [];
-    if (!pairs) {
-      let from = 0;
-      for (const size of sizes) {
-        blocks.push(shown.slice(from, from + size));
-        from += size;
-      }
-    }
+    const blocks = pairs ? [] : carrierBlocks(shown);
     for (let i = 0; i < groups.length; i += 2) blocks.push(groups.slice(i, i + 2));
     blocks.forEach((block, blockIndex) => {
       const items = pairs ? block.flat() : block;
@@ -8582,7 +9625,7 @@
         : (label, empty, cell) => cellsLine(label, block.map((x) => cell(x)).concat(single ? [plain(empty, 'second')] : pad));
       const titles = pairs ? block.map((g) => g.map((x) => x.title).join('/')).concat(block.length < 2 ? [''] : []) : single ? ['PCell', 'SCell'] : block.map((x) => x.title).concat(pad.map(() => ''));
       const box = nrMatrixCard(titlesWith(titles, blockIndex === 0 ? chip() : null), line);
-      box.classList.add('cols-' + Math.min(4, pairs ? 2 : columns));
+      box.classList.add('cols-' + columns);
       out.push(box);
     });
     if (!byCarrier) out.push(hint('Throughput and grants are per cell group, shown on the PCell.'));
@@ -8595,13 +9638,11 @@
       line('Band/Width', '– / –', (x) => fitPlain(nrBandText(x.c, narrow) ? nrBandText(x.c, narrow).replace(' / ', slash) : null, ink(x))),
       // Too long for a narrow names' column: it breaks after «PCI/», not inside a word (the column breaks anywhere).
       line('ARFCN/PCI/\u200bBeam', '– / – / –', (x) => {
-        if (!narrow) return fitPlain(x.c.arfcn + slash + (x.c.pci ?? DASH) + slash + (x.c.ssb ?? DASH), ink(x));
-        const two = el('span', 'mx-two');
-        two.append(fitPlain(String(x.c.arfcn), ink(x)), fitPlain((x.c.pci ?? DASH) + slash + (x.c.ssb ?? DASH), ink(x)));
-        return two;
+        if (!narrow) return fitPlain(x.c.arfcn + slash + '\u200b' + (x.c.pci ?? DASH) + slash + (x.c.ssb ?? DASH), ink(x));
+        return twoOver(String(x.c.arfcn), (x.c.pci ?? DASH) + slash + (x.c.ssb ?? DASH), ink(x));
       }),
-      line('SS-RSRP', DASH, (x) => levelBar('RSRP', x.c.rsrp, x.c.rsrp != null ? level(x.c.rsrp) + ' dBm' : null, 'NR')),
-      line('CSI-RSRP', DASH, (x) => levelBar('RSRP', x.csiRsrp, x.csiRsrp != null ? level(x.csiRsrp) + ' dBm' : null, 'NR')),
+      line(unitName('SS-RSRP', 'SS-RSRP dBm'), DASH, (x) => levelBar('RSRP', x.c.rsrp, withUnit(level(x.c.rsrp), ' dBm'), 'NR')),
+      line(unitName('CSI-RSRP', 'CSI-RSRP dBm'), DASH, (x) => levelBar('RSRP', x.csiRsrp, withUnit(level(x.csiRsrp), ' dBm'), 'NR')),
       line('SCS', DASH, (x) => v(x, x.c.scsKhz != null ? x.c.scsKhz + ' kHz' : null)),
       line('MIMO', DASH, (x) => v(x, ports(x.c))),
       line('Rank/Layers', DASH, (x) => rankLayers(x.c.ri, x.c.layers, ink(x))),
@@ -8609,7 +9650,7 @@
       line('SS-SINR', DASH, (x) => levelBar('SINR', x.c.sinr, x.c.sinr != null ? level(x.c.sinr) + ' dB' : null, 'NR')),
       line('CSI-SINR', DASH, (x) => levelBar('SINR', x.c.csiSinr, x.c.csiSinr != null ? level(x.c.csiSinr) + ' dB' : null, 'NR')),
       line('RBs', DASH, (x) => amountBar(x.c.rbs, 273)),
-      line('TP/PRB', DASH, (x) => v(x, tpPrb(x))),
+      line(unitName('TP/PRB', 'TP/PRB bits'), DASH, (x) => v(x, tpPrb(x) ? withUnit(tpPrb(x).replace(' bits', ''), ' bits') : null)),
       line('CQI', DASH, (x) => amountBar(x.c.cqi, 31, undefined, CQI_AMBER)),
       line('MCS', DASH, (x) => amountBar(x.c.mcs, 31)),
       line('Modulation', DASH, (x) => v(x, x.c.modulation)),
@@ -8619,8 +9660,8 @@
       line('64Q Util.', DASH, (x) => shareBar(share(x.c.mods, 2))),
       line('16Q Util.', DASH, (x) => shareBar(share(x.c.mods, 1))),
       line('QPSK Util.', DASH, (x) => shareBar(share(x.c.mods, 0))),
-      line('Phy. Thput', DASH, (x) => v(x, own(x) && own(x).dlPhyMbps != null ? rate(own(x).dlPhyMbps) + ' Mbps' : null)),
-      line('MAC Thput', DASH, (x) => v(x, own(x) ? rate(own(x).dlMacMbps ?? own(x).mbps) + ' Mbps' : null)),
+      line(unitName('Phy. Thput', 'Phy. Mbps'), DASH, (x) => rateCell(own(x) ? own(x).dlPhyMbps : null, ink(x))),
+      line(unitName('MAC Thput', 'MAC Mbps'), DASH, (x) => rateCell(own(x) ? own(x).dlMacMbps ?? own(x).mbps : null, ink(x))),
     );
     return box;
     }
@@ -8703,18 +9744,29 @@
     head.push(cellsLine('RB', [amountBar(nrGrantRbs(carriers(false), false), 273), amountBar(nrGrantRbs(carriers(true), true), 273)]));
     if (debug) head.push(cellsLine('UL Buffer', [plain(null), plain(debug.upBuffer != null ? bytesText(debug.upBuffer) : null)]));
     out.push(card(head));
-    const up = list.filter((c) => c.pcell === true || c.hasUplink);
-    const columns = Math.max(2, up.length);
-    const ink = (i) => (up[i].pcell !== true ? 'second' : null);
-    const line = (label, empty, cell) => cellsLine(label, Array.from({ length: columns }, (_, i) => (i < up.length ? cell(i) : plain(empty ?? null, empty != null ? 'second' : null))));
-    const v = (i, text) => plain(text, ink(i));
-    const power = (label, pick) => line(label, null, (i) => levelBar('TX_POWER', pick(up[i]), pick(up[i]) != null ? trim(pick(up[i])) + ' dBm' : null, 'NR'));
+    const all = list.filter((c) => c.pcell === true || c.hasUplink);
+    // In NR-DC the SCells keep the downlink's numbers: two groups' SCells, some without an uplink, would otherwise trade names.
+    const named = list.some((c) => c.pscell) ? nrTitles(list) : null;
+    const titleOf = (c) => (named ? named[list.indexOf(c)] : nrTitle(c, all.indexOf(c)));
     // TP/PRB/TTI only where the rate, grants and RBs are all the carrier's own (Shannon before helper v31: the group's on the PCell).
-    const ownRates = diag.nrRatesByCarrier || diag.nrUpByCarrier || up.length === 1;
+    const ownRates = diag.nrRatesByCarrier || diag.nrUpByCarrier || all.length === 1;
+    const blocks = carrierBlocks(all);
+    // Laid out as the SA matrix down: five on a line, the rest below; the same room for the values.
+    const columns = Math.max(2, blocks[0] ? blocks[0].length : 0);
+    for (const up of blocks) out.push(upCard(up));
+    return out;
+
+    function upCard(up) {
+    const slash = columns >= 3 ? '/' : ' / ';
+    const narrow = columns >= 4;
+    const ink = (i) => (up[i].pcell !== true ? 'second' : null);
+    const line = (label, empty, cell) => cellsLine(label, Array.from({ length: columns }, (_, i) => (i < up.length ? cell(i) : columns > 2 ? EMPTY : plain(empty ?? null, empty != null ? 'second' : null))));
+    const v = (i, text) => fitPlain(text, ink(i));
+    const power = (label, pick) => line(unitName(label, label + ' dBm'), null, (i) => levelBar('TX_POWER', pick(up[i]), withUnit(trim(pick(up[i])), ' dBm'), 'NR'));
     const parts = [
-      matrixTitles(up.map((c, i) => (c.pscell ? 'PSCell' : nrTitle(c, i))).concat(Array(columns - up.length).fill('SCell'))),
+      matrixTitles(up.map(titleOf).concat(Array(columns - up.length).fill(columns > 2 ? '' : 'SCell'))),
       line('ARFCN', DASH, (i) => v(i, up[i].uplinkArfcn != null ? String(up[i].uplinkArfcn) : null)),
-      line('Band/Width', '– / –', (i) => v(i, nrBandText(up[i]))),
+      line('Band/Width', '– / –', (i) => v(i, nrBandText(up[i], narrow) ? nrBandText(up[i], narrow).replace(' / ', slash) : null)),
       // The phone's own report where the modem says it, else an estimate from the carrier's PUSCH power — an
       // SCell's as the primary cell's.
       line('Pwr Headr.', DASH, (i) => headroomBar(up[i].ulPowerHeadroom)),
@@ -8732,7 +9784,7 @@
     parts.push(
       line('BLER', null, (i) => levelBar('BLER', up[i].ulBler, up[i].ulBler != null ? trim(up[i].ulBler) + ' %' : null, 'NR')),
       line('RB', null, (i) => amountBar(up[i].ulRbs, 273)),
-      line('TP/PRB/TTI', DASH, (i) => v(i, ownRates && up[i].ulTpPrb != null ? up[i].ulTpPrb.toFixed(1) + ' bits' : null)),
+      line(unitName('TP/PRB/TTI', 'TP/PRB/\u200bTTI bits'), DASH, (i) => v(i, ownRates && up[i].ulTpPrb != null ? withUnit(up[i].ulTpPrb.toFixed(1), ' bits') : null)),
       line('Tx Mode', DASH, (i) => v(i, up[i].ulTxMode)),
       line('Rank', DASH, (i) => v(i, up[i].ulLayers != null ? 'Rank ' + Math.round(up[i].ulLayers) : null)),
       line('Grants', DASH, (i) => v(i, grants(up[i].ulGrants))),
@@ -8743,14 +9795,16 @@
       line('16Q Usage', null, (i) => shareBar(share(up[i].ulMods, 2))),
       line('64Q Usage', null, (i) => shareBar(share(up[i].ulMods, 3))),
       line('256Q Usage', null, (i) => shareBar(share(up[i].ulMods, 4))),
-      line('MAC Thput', DASH, (i) => v(i, mbpsText(up[i].ulMacMbps ?? up[i].ulMbps))),
-      line('Phy. Thput', DASH, (i) => v(i, mbpsText(up[i].ulPhyMbps))),
+      line(unitName('MAC Thput', 'MAC Mbps'), DASH, (i) => rateCell(up[i].ulMacMbps ?? up[i].ulMbps, ink(i))),
+      line(unitName('Phy. Thput', 'Phy. Mbps'), DASH, (i) => rateCell(up[i].ulPhyMbps, ink(i))),
       line('SUL ARFCN', DASH, () => plain(null)),
-      line('SUL B/W', '– / –', () => plain('– / –', 'muted')),
+      line('SUL B/W', '– / –', () => plain(DASH + slash + DASH, 'muted')),
       line('SUL Thput', DASH, () => plain(null)),
     );
-    out.push(card(parts));
-    return out;
+    const box = card(parts);
+    box.classList.add('cols-' + columns);
+    return box;
+    }
   }
 
   function bytesText(bytes) {
@@ -9413,6 +10467,227 @@
     return { shares: shares.map((x) => x / all), colors: base.c, words: words.map(([, text]) => text) };
   }
 
+  // ── Statistics: each level and rate over the log ──
+  // A reading weighs the time it stands (readingSpans), as the shares above do: percentiles are the first value at or
+  // past that share of the time, means are weighted; the least and the greatest are any reading's. Levels are averaged
+  // in dB. Rates count only while data moved (BUSY_MBPS), as «Mean while moving».
+  const BUSY_MBPS = 0.05;
+  const STAT_NAMES = ['Min', 'P10', 'Median', 'Mean', 'P90', 'Max'];
+  // [part, the technology letter of the readings it takes (null: any), its lines [column, name, unit]]. Unit 'Mbps'
+  // marks a rate, 'whole' a count written as a whole number (the pages' RBs).
+  const STAT_PARTS = [
+    ['LTE', 'L', [['rsrp', 'RSRP', 'dBm'], ['rsrq', 'RSRQ', 'dB'], ['sinr', 'SINR', 'dB'], ['rssi', 'RSSI', 'dBm'], ['pusch', 'PUSCH TX', 'dBm'], ['rbs', 'RBs, PCell', 'whole']]],
+    ['5G SA', 'N', [['rsrp', 'SS-RSRP', 'dBm'], ['rsrq', 'SS-RSRQ', 'dB'], ['sinr', 'SS-SINR', 'dB'], ['rssi', 'RSSI', 'dBm'], ['pusch', 'PUSCH TX', 'dBm'], ['rbs', 'RBs, PCell', 'whole']]],
+    ['5G NSA leg', null, [['nrrsrp', 'SS-RSRP', 'dBm'], ['nrrsrq', 'SS-RSRQ', 'dB'], ['nrsinr', 'SS-SINR', 'dB'], ['nrrssi', 'RSSI', 'dBm'], ['nrpusch', 'PUSCH TX', 'dBm'], ['nrdown', 'Downlink', 'Mbps'], ['nrup', 'Uplink', 'Mbps']]],
+    ['3G', 'W', [['rsrp', 'RSCP', 'dBm'], ['rsrq', 'Ec/No', 'dB'], ['rssi', 'RSSI', 'dBm'], ['pusch', 'TX power', 'dBm']]],
+    ['2G', 'G', [['rssi', 'RxLev', 'dBm'], ['sinr', 'C/I', 'dB'], ['rxqual', 'RxQual', ''], ['pusch', 'TX power', 'dBm']]],
+    ['Throughput', null, [['down', 'Downlink', 'Mbps'], ['up', 'Uplink', 'Mbps']]],
+  ];
+  const STAT_NOTE = 'Each reading counts for the time it stands, up to 10 s. Levels are averaged in dB; rates count only while data moved.';
+
+  /** The least, the greatest, the weighted mean and the 10th, 50th and 90th percentiles of [values] by [weights]. */
+  function weightedStats(values, weights) {
+    const n = values.length;
+    if (!n) return null;
+    const order = values.map((_, i) => i).sort((a, b) => values[a] - values[b]);
+    let total = 0;
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      total += weights[i];
+      sum += values[i] * weights[i];
+    }
+    const shares = [0.1, 0.5, 0.9];
+    const got = [];
+    let passed = 0;
+    for (const i of order) {
+      passed += weights[i];
+      while (got.length < shares.length && passed >= shares[got.length] * total) got.push(values[i]);
+    }
+    while (got.length < shares.length) got.push(values[order[n - 1]]);
+    return { n, ms: total, min: values[order[0]], p10: got[0], median: got[1], mean: sum / total, p90: got[2], max: values[order[n - 1]] };
+  }
+
+  /** Column [key]'s figures over the readings [admits] takes (a rate's only while data moved); null where none has it. */
+  function statOf(c, spans, key, unit, admits) {
+    const col = c[key];
+    if (!col) return null;
+    const values = [];
+    const weights = [];
+    for (let i = 0; i < col.length; i++) {
+      const v = col[i];
+      if (v == null || !admits(i) || (unit === 'Mbps' && !(v > BUSY_MBPS))) continue;
+      values.push(v);
+      weights.push(Math.max(1, spans[i]));
+    }
+    return weightedStats(values, weights);
+  }
+
+  /** A part's lines with figures: [part, [[name, unit, figures]…]], parts without any left out. */
+  function statLines(c, spans, scope) {
+    const out = [];
+    for (const [part, rat, lines] of STAT_PARTS) {
+      const rows = [];
+      for (const [key, name, unit] of lines) {
+        const got = statOf(c, spans, key, unit, (i) => scope.admits(i) && (!rat || (c.rat != null && c.rat[i] === rat)));
+        if (got) rows.push([name, unit, got]);
+      }
+      if (rows.length) out.push([part, rows]);
+    }
+    return out;
+  }
+
+  /** A band as the pages write it, by the reading's technology: «B3», «n78», «3G B1», «2G 900». */
+  function bandWord(rat, band) {
+    if (rat === 'N') return 'n' + band;
+    if (rat === 'W') return '3G B' + band;
+    if (rat === 'G') return '2G ' + band;
+    return 'B' + band;
+  }
+
+  /**
+   * The readings the statistics can be told for: all of them, then those of each serving band, then those of each NR
+   * leg's band (NSA), each the longest first. [admits] takes a reading's index; [ms] and [n] are the readings' time and
+   * count.
+   */
+  function statScopes(c, spans) {
+    const all = { key: 'all', name: 'All', admits: () => true, ms: 0, n: c.t.length };
+    for (const ms of spans) all.ms += ms;
+    const found = new Map();
+    const add = (key, name, leg, admits, i) => {
+      let scope = found.get(key);
+      if (!scope) found.set(key, scope = { key, name, leg, admits, ms: 0, n: 0 });
+      scope.ms += spans[i];
+      scope.n++;
+    };
+    for (let i = 0; i < c.t.length; i++) {
+      const rat = c.rat ? c.rat[i] : null;
+      const band = c.band ? c.band[i] : null;
+      if (rat != null && band != null) add(rat + band, bandWord(rat, band), false, (k) => c.rat[k] === rat && c.band[k] === band, i);
+      const leg = c.nrband ? c.nrband[i] : null;
+      if (leg != null) add('leg' + leg, 'n' + leg + ' NSA', true, (k) => c.nrband[k] === leg, i);
+    }
+    const parts = [...found.values()].sort((a, b) => (a.leg - b.leg) || (b.ms - a.ms));
+    return [all, ...parts];
+  }
+
+  /** A share as Summary writes it: whole percent, one decimal under one percent. */
+  function percent2(share2) {
+    return (share2 > 0 && share2 < 0.01 ? (share2 * 100).toFixed(1) : String(Math.round(share2 * 100))) + ' %';
+  }
+
+  /** How long the SIM was on each band: the serving cell's, then the NR leg's (NSA) under its own heading. */
+  function bandTimeCard(scopes, total) {
+    const bands = scopes.filter((x) => x.key !== 'all');
+    if (!bands.length || !total) return null;
+    const line = (x) => cellsLine(x.name, [amountBar(x.ms / total * 100, 100, percent2(x.ms / total)), minutes(x.ms)]);
+    const legs = bands.filter((x) => x.leg);
+    return card(
+      titleChip('Time by band', 'second'),
+      bands.filter((x) => !x.leg).map(line),
+      legs.length ? [cardSection('5G NSA leg'), legs.map(line)] : null,
+    );
+  }
+
+  function statValue(v, unit) {
+    if (v == null) return null;
+    if (unit === 'Mbps') return rate(v);
+    if (unit === 'whole') return whole(v);
+    return trim(Math.round(v * 10) / 10);
+  }
+
+  /** The figures of [scope]: its time and readings, then a line a value, by parts. */
+  function statsBody(c, spans, scope) {
+    const note = el('p', 'st-note', minutes(scope.ms) + ' · ' + scope.n.toLocaleString('en') + (scope.n === 1 ? ' reading' : ' readings'));
+    const parts = statLines(c, spans, scope);
+    if (!parts.length) return [note, hint('None of these readings has a level.')];
+    const table = el('div', 'st');
+    const head = el('div', 'st-h');
+    head.append(el('span'), ...STAT_NAMES.map((x) => el('span', null, x)));
+    table.append(head);
+    for (const [part, rows] of parts) {
+      table.append(el('h4', 'st-s', part));
+      for (const [name, unit, got] of rows) {
+        const row = el('div', 'st-r');
+        const label = el('span', 'st-n', name);
+        if (unit && unit !== 'whole') label.append(' ', el('i', null, unit));
+        row.title = got.n.toLocaleString('en') + (got.n === 1 ? ' reading, ' : ' readings, ') + minutes(got.ms);
+        row.append(label, ...[got.min, got.p10, got.median, got.mean, got.p90, got.max].map((v) => value(statValue(v, unit))));
+        table.append(row);
+      }
+    }
+    return [note, table];
+  }
+
+  /**
+   * [change] made to [part] of [box]: the box's height follows and the part fades in (the app's AnimatedContent with
+   * its size).
+   */
+  function morph(box, part, change) {
+    const from = box.offsetHeight;
+    for (const running of box.getAnimations()) running.cancel();
+    change();
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const to = box.offsetHeight;
+    if (from !== to) {
+      box.style.overflow = 'hidden';
+      box.animate([{ height: from + 'px' }, { height: to + 'px' }], { duration: 220, easing: 'cubic-bezier(.2, 0, 0, 1)' })
+        .finished.then(() => { box.style.overflow = ''; }, () => {});
+    }
+    part.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: 'ease-out' });
+  }
+
+  /** Statistics: the readings to tell them for (where there is a choice), then their figures. */
+  function statsCard(c, spans, scopes) {
+    let chosen = scopes[0];
+    const body = el('div', 'st-body');
+    const fill = () => body.replaceChildren(...statsBody(c, spans, chosen));
+    const box = card(titleChip('Statistics', 'second'));
+    // A choice only where a band's readings are not simply all of them.
+    if (scopes.length > 2 || (scopes.length === 2 && scopes[1].n !== scopes[0].n)) {
+      const seg = el('div', 'seg st-seg');
+      seg.setAttribute('role', 'group');
+      seg.setAttribute('aria-label', 'Readings');
+      for (const scope of scopes) {
+        const b = el('button', null, scope.name);
+        b.type = 'button';
+        b.setAttribute('aria-pressed', String(scope === chosen));
+        b.addEventListener('click', () => {
+          if (scope === chosen) return;
+          chosen = scope;
+          for (const x of seg.children) x.setAttribute('aria-pressed', String(x === b));
+          morph(box, body, fill);
+        });
+        seg.append(b);
+      }
+      const line = el('div', 'st-scope');
+      line.append(seg);
+      box.append(line);
+    }
+    fill();
+    box.append(body, hint(STAT_NOTE));
+    return box;
+  }
+
+  /** A column's traffic: the peak of a reading, the mean while data moved, how much moved (MB). */
+  function trafficOf(c, spans, key) {
+    const col = c[key];
+    if (!col || !col.some((v) => v != null)) return null;
+    let peak = 0;
+    let moved = 0;
+    let busy = 0;
+    let busyTime = 0;
+    col.forEach((v, i) => {
+      if (v == null) return;
+      peak = Math.max(peak, v);
+      moved += v * spans[i] / 1000 / 8;
+      if (v > BUSY_MBPS) {
+        busy += v * spans[i];
+        busyTime += spans[i];
+      }
+    });
+    return { peak, moved, mean: busyTime ? busy / busyTime : null };
+  }
+
   function buildSummary() {
     const box = $('sum');
     if (summaryFor === dataSim && box.childElementCount) return;
@@ -9447,6 +10722,8 @@
         parts.push(cellsLine(MODE_NAMES[key] || 'No service', [amountBar(share2 * 100, 100, Math.round(share2 * 100) + ' %'), minutes(time[key])]));
       }
       out.push(card(parts));
+      const scopes = statScopes(c, spans);
+      out.push(bandTimeCard(scopes, total));
       // Levels: how much of the time in each of the map's steps.
       const levels = [];
       const nrOnly = modes.some((m) => m === 'SA') && !modes.some((m) => m === 'LTE' || m === 'NSA');
@@ -9460,27 +10737,10 @@
         if (leg) levels.push(shown('NR leg SS-RSRP (NSA)', leg, 'dBm'));
       }
       if (levels.length) out.push(card(titleChip('Levels over the time', 'second'), levels));
+      out.push(statsCard(c, spans, scopes));
       // Traffic: the peaks of a reading, the mean while data moved, how much moved.
-      const traffic = (key) => {
-        const col = c[key];
-        if (!col || !col.some((v) => v != null)) return null;
-        let peak = 0;
-        let moved = 0;
-        let busy = 0;
-        let busyTime = 0;
-        col.forEach((v, i) => {
-          if (v == null) return;
-          peak = Math.max(peak, v);
-          moved += v * spans[i] / 1000 / 8;
-          if (v > 0.05) {
-            busy += v * spans[i];
-            busyTime += spans[i];
-          }
-        });
-        return { peak, moved, mean: busyTime ? busy / busyTime : null };
-      };
-      const down = traffic('down');
-      const up = traffic('up');
+      const down = trafficOf(c, spans, 'down');
+      const up = trafficOf(c, spans, 'up');
       if (down || up) {
         const mb = (v) => (v == null ? null : v >= 1000 ? (v / 1000).toFixed(2) + ' GB' : v.toFixed(v >= 10 ? 0 : 1) + ' MB');
         out.push(card(
@@ -9531,7 +10791,22 @@
         namedValues(byName.map(([line, n]) => [line, '× ' + n.toLocaleString('en')])),
       ));
     }
+    out.push(summaryFiles());
     box.replaceChildren(...out.flat(Infinity).filter(Boolean));
+  }
+
+  /** Under Summary: its figures as files, as the Download menu has them. */
+  function summaryFiles() {
+    if (!hasReadings) return null;
+    const line = el('div', 'sum-get');
+    for (const [label, ext, go] of [['Statistics', '.csv', statsCsv], ['Report', '.pdf', printReport]]) {
+      const b = el('button', 'ghost sm', label);
+      b.type = 'button';
+      b.append(el('span', 'ext', ext));
+      b.addEventListener('click', go);
+      line.append(b);
+    }
+    return line;
   }
 
   // ── The track as files: CSV with the readings at each fix, GPX, KML coloured as the map ──
@@ -9700,6 +10975,153 @@
     const title = xmlText((log.device || 'Modem log') + ' · SIM ' + dataSim + ' · ' + metric.toUpperCase());
     const kml = '<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document>\n  <name>' + title + '</name>\n' + styles + '\n' + marks + '\n</Document></kml>\n';
     saveText(kml, baseName() + '-track-' + metric + '.kml', 'application/vnd.google-earth.kml+xml');
+  }
+
+  // ── Summary's figures as files: the statistics as CSV, the whole as a report to print or keep as PDF ──
+  const STATS_HEAD = ['sim', 'readings_of', 'part', 'value', 'unit', 'readings', 'seconds', 'min', 'p10', 'median', 'mean', 'p90', 'max'];
+
+  /** The SIMs with readings, in order. */
+  function readingSims() {
+    return Object.keys((series && series.sims) || {}).map(Number).sort().filter((x) => columns(x) && columns(x).t.length);
+  }
+
+  function csvCell(v) {
+    const t = v == null ? '' : String(v);
+    return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+  }
+
+  /** Every SIM's statistics, for all its readings and for each band's, a line a value. */
+  function statsCsv() {
+    const lines = [STATS_HEAD.join(',')];
+    const round = (v) => (v == null ? null : Math.round(v * 100) / 100);
+    for (const sim of readingSims()) {
+      const c = columns(sim);
+      const spans = readingSpans(c);
+      for (const scope of statScopes(c, spans)) {
+        for (const [part, rows] of statLines(c, spans, scope)) {
+          for (const [name, unit, got] of rows) {
+            lines.push([sim, scope.key === 'all' ? 'all' : scope.name, part, name, unit === 'whole' ? '' : unit, got.n, Math.round(got.ms / 100) / 10,
+              ...[got.min, got.p10, got.median, got.mean, got.p90, got.max].map(round)].map(csvCell).join(','));
+          }
+        }
+      }
+    }
+    saveText('\uFEFF' + lines.join('\n') + '\n', baseName() + '-statistics.csv', 'text/csv');
+  }
+
+  /** A table for the report: [head]'s names, then rows of cells; a row that is a string is a part's heading. */
+  function reportTable(head, rows) {
+    const table = el('table');
+    const top = el('tr');
+    for (const name of head) top.append(el('th', null, name));
+    table.append(el('thead'));
+    table.firstChild.append(top);
+    const body = el('tbody');
+    for (const row of rows) {
+      const tr = el('tr');
+      if (typeof row === 'string') {
+        const th = el('th', 'rp-part', row);
+        th.colSpan = head.length;
+        tr.append(th);
+      } else {
+        for (const cell of row) tr.append(el('td', null, cell == null ? DASH : String(cell)));
+      }
+      body.append(tr);
+    }
+    table.append(body);
+    return table;
+  }
+
+  /** One SIM in the report: time by technology and by band, the statistics, traffic, cells, the commonest events. */
+  function reportSim(sim) {
+    const c = columns(sim);
+    const spans = readingSpans(c);
+    const out = [el('h2', null, 'SIM ' + sim)];
+    const modes = readingModes(c);
+    const time = {};
+    let total = 0;
+    modes.forEach((m, i) => {
+      time[m || 'none'] = (time[m || 'none'] || 0) + spans[i];
+      total += spans[i];
+    });
+    const share3 = (ms) => (total ? percent2(ms / total) : null);
+    out.push(el('h3', null, 'Time by technology'), reportTable(['Technology', 'Time', 'Share'],
+      ['SA', 'NSA', 'LTE', 'WCDMA', 'GSM', 'none'].filter((k) => time[k]).map((k) => [MODE_NAMES[k] || 'No service', minutes(time[k]), share3(time[k])])));
+    const scopes = statScopes(c, spans);
+    const bands = scopes.filter((x) => x.key !== 'all');
+    if (bands.length) {
+      const legs = bands.filter((x) => x.leg);
+      out.push(el('h3', null, 'Time by band'), reportTable(['Band', 'Time', 'Share'], [
+        ...bands.filter((x) => !x.leg).map((x) => [x.name, minutes(x.ms), share3(x.ms)]),
+        ...(legs.length ? ['5G NSA leg', ...legs.map((x) => [x.name, minutes(x.ms), share3(x.ms)])] : []),
+      ]));
+    }
+    for (const scope of scopes) {
+      const parts = statLines(c, spans, scope);
+      if (!parts.length) continue;
+      const block = el('section', 'rp-block');
+      block.append(
+        el('h3', null, scope.key === 'all' ? 'Statistics: all readings' : 'Statistics: ' + scope.name),
+        el('p', 'rp-n', minutes(scope.ms) + ' · ' + scope.n.toLocaleString('en') + (scope.n === 1 ? ' reading' : ' readings')),
+        reportTable(['', 'Unit', 'Readings', ...STAT_NAMES], parts.flatMap(([part, rows]) => [part, ...rows.map(([name, unit, got]) => [
+          name, unit === 'whole' ? '' : unit, got.n.toLocaleString('en'), ...[got.min, got.p10, got.median, got.mean, got.p90, got.max].map((v) => statValue(v, unit)),
+        ])])),
+      );
+      out.push(block);
+    }
+    const down = trafficOf(c, spans, 'down');
+    const up = trafficOf(c, spans, 'up');
+    if (down || up) {
+      const mb = (v) => (v == null ? null : v >= 1000 ? (v / 1000).toFixed(2) + ' GB' : v.toFixed(v >= 10 ? 0 : 1) + ' MB');
+      out.push(el('h3', null, 'Traffic'), reportTable(['', 'Downlink', 'Uplink'], [
+        ['Peak (a reading), Mbps', down ? rate(down.peak) : null, up ? rate(up.peak) : null],
+        ['Mean while moving, Mbps', down && down.mean != null ? rate(down.mean) : null, up && up.mean != null ? rate(up.mean) : null],
+        ['Data', down ? mb(down.moved) : null, up ? mb(up.moved) : null],
+      ]));
+    }
+    if (c.cell) {
+      const seen = new Set();
+      let changes = 0;
+      c.cell.forEach((cell, i) => {
+        if (cell == null) return;
+        seen.add(cell);
+        if (i > 0 && c.cell[i - 1] != null && c.cell[i - 1] !== cell) changes++;
+      });
+      out.push(el('h3', null, 'Serving cells'), reportTable(['Cells', 'Changes'], [[seen.size, changes]]));
+    }
+    const counts = new Map();
+    for (const e of events) if (e.sim === sim || e.sim === 0) counts.set(e.title, (counts.get(e.title) || 0) + 1);
+    const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
+    if (top.length) out.push(el('h3', null, 'Events'), reportTable(['Event', 'Times'], top.map(([title, n]) => [title.replace(/_/g, ' '), n.toLocaleString('en')])));
+    return out;
+  }
+
+  /**
+   * The report: the log's head, then each SIM's Summary as tables. Printed from the page (the print style shows this
+   * alone), so the browser's print dialog keeps it as PDF; its title names the file.
+   */
+  function printReport() {
+    if (!log) return;
+    $('report')?.remove();
+    const report = el('div', 'report');
+    report.id = 'report';
+    const places = (series && series.places) || [];
+    const facts2 = [
+      'File ' + (name || 'modem log'),
+      'Duration ' + position(end - start),
+      places.length > 1 ? 'Distance ' + (trackMetres(places) / 1000).toFixed(1) + ' km' : null,
+    ].filter(Boolean).join(' · ');
+    report.append(el('h1', null, (log.device || 'Modem log') + ' — report'), el('p', 'rp-meta', metaLine || ''), el('p', 'rp-meta', facts2));
+    for (const sim of readingSims()) report.append(...reportSim(sim));
+    report.append(el('p', 'rp-foot', STAT_NOTE), el('p', 'rp-foot', 'Efira Viewer v' + VIEWER + ' · efira.app'));
+    document.body.append(report);
+    const title = document.title;
+    document.title = baseName() + ' report';
+    window.addEventListener('afterprint', () => {
+      report.remove();
+      document.title = title;
+    }, { once: true });
+    window.print();
   }
 
   // ── A link to the moment: the link of the log with the player's place, the page and the SIM after # ──
@@ -10324,7 +11746,7 @@
   const MAPLIBRE = '/mlog/maplibre-6.17.0/maplibre-gl.mjs';
   const darkScheme = window.matchMedia('(prefers-color-scheme: dark)');
   // What was picked here before (this browser only), as the app keeps it: the style, its variant, labels on imagery.
-  const mapChoice = Object.assign({ style: 'osm', variant: 'auto', labels: false, handovers: true, values: false, down: false, up: false, nsaLeg: true }, stored('efira.mlog.map'));
+  const mapChoice = Object.assign({ style: 'osm', variant: 'auto', labels: false, handovers: true, values: false, down: false, up: false, nsaLeg: true, nrOnly: false }, stored('efira.mlog.map'));
   let base = null;
   let maplibre = null;
 
@@ -10573,11 +11995,20 @@
     }
   }
 
+  /** The NR leg's numbers in NSA: on unless turned off, and always with NR only (the anchor's value at a dot shown for its NR would mislead). */
+  function nsaLegOn() {
+    return mapChoice.nsaLeg !== false || mapChoice.nrOnly === true;
+  }
+
+  /** Reading i of [c] has NR: on NR (SA), or on LTE with an NR leg (its SS-RSRP says the leg is there), as ModemTrack.hasNr. */
+  function hasNr(c, i) {
+    return (c.rat && c.rat[i]) === 'N' || Boolean(c.nrrsrp && c.nrrsrp[i] != null);
+  }
+
   /** The number [kind] picks of reading i and the technology its legend is of; NSA — the NR leg's, as the app's map. */
   function trackValue(c, i, kind) {
     const rat = (c.rat && c.rat[i]) || 'L';
-    // The app's «5G signal in NSA»: beside an LTE anchor, the NR leg's number (on unless turned off).
-    const leg = mapChoice.nsaLeg !== false && rat === 'L' && c.nrrsrp && c.nrrsrp[i] != null;
+    const leg = nsaLegOn() && rat === 'L' && c.nrrsrp && c.nrrsrp[i] != null;
     const pair = TRACK_COLUMNS[kind];
     if (pair) {
       const [own, nr] = pair;
@@ -10649,18 +12080,26 @@
     const c = columns(dataSim);
     const played = upTo(pointTimes, moment);
     // Each fix's colour once for what the map shows (a zoom draws the track again every frame).
-    const colorsKey = metric + '/' + dataSim;
+    const colorsKey = metric + '/' + dataSim + '/' + nsaLegOn() + '/' + (mapChoice.nrOnly === true);
     if (!trackColors || trackColors.key !== colorsKey || trackColors.c !== c || trackColors.order !== cellOrder) {
       const list = points.map((p) => placeColor(c, p.t));
-      trackColors = { key: colorsKey, c, order: cellOrder, list };
+      // NR only: a fix keeps its dot while the reading that colours it has NR; one with no reading near has none.
+      const shown = mapChoice.nrOnly === true ? points.map((p) => {
+        const i = nearestIndex(c, p.t);
+        return i >= 0 && hasNr(c, i);
+      }) : null;
+      trackColors = { key: colorsKey, c, order: cellOrder, list, shown };
     }
-    // While the last track fades out it keeps its colours (swapTrack).
-    const colors = (trackHeld || trackColors).list;
+    // While the last track fades out it keeps its colours and dots (swapTrack).
+    const held = trackHeld || trackColors;
+    const colors = held.list;
+    const shown = held.shown;
     // At the log's first fix nothing is behind yet: the whole track in colour, as the app shows it before playing.
     const passed = played <= 1 ? points.length : played;
     // Ahead: each fix in its own colour darkened, a size smaller, under the
     // ones passed. Passed: its colour, no rim (as the app's: a rim makes a dense stretch look darker than a sparse one).
     for (let k = passed; k < points.length; k++) {
+      if (shown && !shown[k]) continue;
       const x = points[k].x * size - left;
       const y = points[k].y * size - top;
       if (x < -6 || y < -6 || x > w + 6 || y > h + 6) continue;
@@ -10672,6 +12111,7 @@
       ctx.fill();
     }
     for (let k = 0; k < passed; k++) {
+      if (shown && !shown[k]) continue;
       const p = points[k];
       const x = p.x * size - left;
       const y = p.y * size - top;
@@ -10682,8 +12122,8 @@
       ctx.fill();
     }
     ctx.globalAlpha = 1;
-    if (mapChoice.handovers) drawHandovers(ctx, c, size, left, top, w, h, played);
-    if (mapChoice.values || mapChoice.down || mapChoice.up) drawLabels(ctx, c, size, left, top, w, h);
+    if (mapChoice.handovers) drawHandovers(ctx, c, size, left, top, w, h, played, shown);
+    if (mapChoice.values || mapChoice.down || mapChoice.up) drawLabels(ctx, c, size, left, top, w, h, shown);
     trackPlayed = played;
     trackDirty = false;
     trackDrawnAt = performance.now();
@@ -10713,10 +12153,12 @@
     return list;
   }
 
-  function drawHandovers(ctx, c, size, left, top, w, h, played) {
+  /** The rings over the fixes [shown] keeps (null: all); they are counted over every reading, as the app's. */
+  function drawHandovers(ctx, c, size, left, top, w, h, played, shown) {
     const dark = matchMedia('(prefers-color-scheme: dark)').matches;
     ctx.save();
     for (const k of handoversOf(c)) {
+      if (shown && !shown[k]) continue;
       const p = points[k];
       const x = p.x * size - left;
       const y = p.y * size - top;
@@ -10753,7 +12195,8 @@
   const LABEL_CELL = 96;
   const MOVING_MBPS = 0.1;
 
-  function drawLabels(ctx, c, size, left, top, w, h) {
+  /** Over the fixes [shown] keeps (null: all): one left out ends its cell's stretch, so no name lands on the gap. */
+  function drawLabels(ctx, c, size, left, top, w, h, shown) {
     if (!c) return;
     const look = getComputedStyle(document.documentElement);
     const ink = look.getPropertyValue('--ink').trim();
@@ -10765,6 +12208,7 @@
       let from = 0;
       for (let k = 1; k <= points.length; k++) {
         const cellAt = (j) => {
+          if (shown && !shown[j]) return null;
           const i = nearestIndex(c, points[j].t);
           return i >= 0 && c.cell ? c.cell[i] : null;
         };
@@ -10783,7 +12227,9 @@
     } else {
       const [key, , unit, digits] = TRACK_METRICS.find(([k]) => k === metric);
       const bins = new Map();
-      for (const p of points) {
+      for (let k = 0; k < points.length; k++) {
+        if (shown && !shown[k]) continue;
+        const p = points[k];
         const x = p.x * size - left;
         const y = p.y * size - top;
         if (x < 0 || y < 0 || x > w || y > h) continue;
@@ -11209,7 +12655,10 @@
     const top = mapView.cy - box.clientHeight / 2;
     let best = null;
     let bestD = 100;
-    for (const p of points) {
+    const shown = (trackHeld || trackColors || {}).shown;
+    for (let k = 0; k < points.length; k++) {
+      if (shown && !shown[k]) continue;
+      const p = points[k];
       const dx = p.x * size - left - mx;
       const dy = p.y * size - top - my;
       const d = dx * dx + dy * dy;
@@ -11616,7 +13065,7 @@
   function buildStylePanel() {
     const panel = $('mapstyles');
     // What each switch, chip and choice was: drawn anew, they go from there to what they are now (the switches slide).
-    const was = new Map([...panel.querySelectorAll('[data-k]')].map((n) => [n.dataset.k, [n.getAttribute('aria-checked'), n.getAttribute('aria-pressed')]]));
+    const was = new Map([...panel.querySelectorAll('[data-k]')].map((n) => [n.dataset.k, ['aria-checked', 'aria-pressed', 'aria-disabled'].map((a) => n.getAttribute(a))]));
     const style = mapStyle();
     const grid = el('div', 'styles');
     for (const choice of MAP_STYLES) {
@@ -11661,12 +13110,15 @@
       toggle.addEventListener('click', () => pickStyle({ labels: !mapChoice.labels }));
       parts.push(toggle);
     }
-    // The track's own: handovers, the labels beside it, the NR leg's numbers in NSA.
-    const own = (label, key) => {
+    // The track's own: handovers, the labels beside it, NR only, the NR leg's numbers in NSA. [off]: held at [on] by
+    // another choice (aria-disabled is always set, so the fade has a state to start from when the panel is drawn anew).
+    const own = (label, key, on = mapChoice[key] !== false, off = false) => {
       const toggle = el('button', 'toggle');
       toggle.type = 'button';
       toggle.setAttribute('role', 'switch');
-      toggle.setAttribute('aria-checked', String(mapChoice[key] !== false));
+      toggle.setAttribute('aria-checked', String(on));
+      toggle.setAttribute('aria-disabled', String(off));
+      toggle.disabled = off;
       toggle.dataset.k = key;
       toggle.append(el('span', null, label), el('i'));
       toggle.addEventListener('click', () => trackChoice({ [key]: mapChoice[key] === false }));
@@ -11682,13 +13134,16 @@
       chip.addEventListener('click', () => trackChoice({ [key]: !mapChoice[key] }));
       labels.append(chip);
     }
-    parts.push(el('hr', 'ms-line'), own('Handovers', 'handovers'), labels, own('5G signal in NSA', 'nsaLeg'));
+    // NR only colours NSA by its leg, so that switch is held on.
+    const nrOnly = mapChoice.nrOnly === true;
+    parts.push(el('hr', 'ms-line'), own('Handovers', 'handovers'), labels, own('5G only', 'nrOnly', nrOnly),
+      own('5G signal in NSA', 'nsaLeg', nsaLegOn(), nrOnly));
     panel.replaceChildren(...parts);
     const moved = [];
     for (const node of panel.querySelectorAll('[data-k]')) {
       const before = was.get(node.dataset.k);
       if (!before) continue;
-      ['aria-checked', 'aria-pressed'].forEach((attr, i) => {
+      ['aria-checked', 'aria-pressed', 'aria-disabled'].forEach((attr, i) => {
         const now = node.getAttribute(attr);
         if (now != null && before[i] != null && before[i] !== now) {
           node.setAttribute(attr, before[i]);
@@ -11704,9 +13159,11 @@
 
   /** A choice of the track's: kept with the base map's, the track drawn again (its colours too for the NR leg). */
   function trackChoice(change) {
+    // NR only changes dots along the whole track: swapped in with the SIM switch's fade.
+    if ('nrOnly' in change && change.nrOnly !== (mapChoice.nrOnly === true)) swapTrack();
     Object.assign(mapChoice, change);
     store('efira.mlog.map', mapChoice);
-    if ('nsaLeg' in change) {
+    if ('nsaLeg' in change || 'nrOnly' in change) {
       trackColors = null;
       stripCache = null;
       indoorChanged();
@@ -11799,7 +13256,8 @@
    */
   function inDots(k) {
     const c = columns(dataSim);
-    const key = k + '/' + dataSim + '/' + inMetric + '/' + (mapChoice.nsaLeg !== false);
+    const nrOnly = mapChoice.nrOnly === true;
+    const key = k + '/' + dataSim + '/' + inMetric + '/' + nsaLegOn() + '/' + nrOnly;
     if (inDotsCache && inDotsCache.key === key && inDotsCache.c === c) return inDotsCache;
     const walk = indoorWalks()[k];
     const raw = (c && walk && walk.dots[String(dataSim)]) || [];
@@ -11816,7 +13274,8 @@
       const value = trackValue(c, i, inMetric);
       return value ? trackColor(inMetric, value, dataSim) : NO_DATA;
     };
-    const list = raw.map(([i, x, y]) => ({ i, x, y, t: c.t[i], color: colorOf(i) }));
+    // Cells are ordered over every reading above, so their colours stay put when NR only hides some dots.
+    const list = (nrOnly ? raw.filter(([i]) => hasNr(c, i)) : raw).map(([i, x, y]) => ({ i, x, y, t: c.t[i], color: colorOf(i) }));
     inDotsCache = { key, c, list, times: list.map((d) => d.t), cells };
     return inDotsCache;
   }
@@ -12630,15 +14089,15 @@
   });
 
   // ── The file: downloaded, or handed to the app ───────────────────────
-  // The button downloads the log itself («.mlog», not the app); with a track the chevron beside it offers the track as CSV,
-  // GPX, KML.
+  // The button downloads the log itself («.mlog», not the app); the chevron beside it offers Summary's statistics (CSV)
+  // and report (PDF) and, with a track, the track as CSV, GPX, KML.
   $('get').addEventListener('click', downloadLog);
   $('close-log').addEventListener('click', closeLog);
   $('get-more').addEventListener('click', () => downloadMenu());
   for (const item of $('getmenu').querySelectorAll('button')) {
     item.addEventListener('click', () => {
       downloadMenu(false);
-      ({ mlog: downloadLog, csv: trackCsv, gpx: trackGpx, kml: trackKml })[item.dataset.get]();
+      ({ mlog: downloadLog, csv: trackCsv, gpx: trackGpx, kml: trackKml, stats: statsCsv, report: printReport })[item.dataset.get]();
     });
   }
   document.addEventListener('pointerdown', (e) => {
@@ -12656,6 +14115,7 @@
   async function downloadLog() {
     const button = $('get');
     button.setAttribute('aria-busy', 'true');
+    const sent = Date.now();
     try {
       const answer = await fetch('/api/mlog/file', { headers: { 'X-Efira-Token': token } });
       if (answer.status !== 200) {
@@ -12663,6 +14123,7 @@
         else alert(reason(answer.status, parse(await answer.text())));
         return;
       }
+      logUsed(sent);
       const blob = await answer.blob();
       const url = URL.createObjectURL(blob);
       const a = el('a');

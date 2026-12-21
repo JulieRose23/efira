@@ -1,4 +1,4 @@
-# Efira Viewer in a container, built from this repository: the app's modem code, the viewer and the iPhone trace reader.
+# Efira Viewer in a container, built from this repository: the app's modem code, the viewer and the raw log readers.
 #   cd viewer && docker compose up --build        → http://127.0.0.1:8792/viewer
 # (or from the root: docker build -f viewer/Dockerfile -t efira-viewer . && docker run -p 127.0.0.1:8792:8792 efira-viewer)
 
@@ -30,19 +30,22 @@ COPY viewer viewer
 # build.sh takes the Kotlin libraries from that cache.
 RUN --mount=type=cache,target=/root/.gradle viewer/build.sh
 
-# The iPhone trace reader, for the machine's own architecture.
-FROM eclipse-temurin:21-jdk AS qdss
+# The raw log readers, for the machine's own architecture.
+FROM eclipse-temurin:21-jdk AS readers
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY android/modemd android/modemd
 COPY viewer/qdss viewer/qdss
-RUN cc -O2 -w -I android/modemd -I android/modemd/test/host -o efira-qdss viewer/qdss/efira-qdss.c -lm -lpthread
+RUN cc -O2 -w -I android/modemd -I android/modemd/test/host -o efira-qdss viewer/qdss/efira-qdss.c -lm -lpthread \
+ && for reader in efira-sdmread efira-muxread; do \
+      cc -O2 -w -D_GNU_SOURCE -I android/modemd -I android/modemd/test/host -o $reader android/modemd/read/$reader.c -lm -lpthread || exit 1; \
+    done
 
 FROM eclipse-temurin:21-jre
-COPY --from=app /src/viewer/build/efira-mlog.jar /app/
-COPY --from=qdss /src/efira-qdss /app/
+COPY --from=app /src/viewer/build/efira-mlog.jar /src/viewer/build/efira-raw.jar /app/
+COPY --from=readers /src/efira-qdss /src/efira-sdmread /src/efira-muxread /app/
 # In a container it listens on all its interfaces; compose.yaml publishes the port on the host's 127.0.0.1 only.
 ENV EFIRA_MLOG_HOST=0.0.0.0 EFIRA_MLOG_BROWSER=0
 EXPOSE 8792
