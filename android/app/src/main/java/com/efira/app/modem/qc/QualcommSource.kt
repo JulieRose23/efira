@@ -66,6 +66,10 @@ class QualcommSource(
     var diagProblem: String? = null
         private set
     private var diagRetryAt = 0L
+    /** Next "stats" ping while the helper is up without DIAG logs (QRTR commands or userspace SIP capture). */
+    private var diagStatsAt = 0L
+    private var diagNoLogs = false
+    private var diagSipCap = false
 
     /** From the DIAG helper's last report: idle time (null if unknown) and logs since start; plus what they mean. */
     private var diagQuiet: Long? = null
@@ -355,10 +359,11 @@ class QualcommSource(
         return EfsSync(reply.optBoolean("synced"), if (reply.has("sync")) reply.optLong("sync") else null)
     }
 
-    /** Whether the sync [efsCommit] started has reached flash. */
-    fun efsSynced(token: Long): Boolean {
+    /** Whether the sync [efsCommit] started has reached flash; null when the modem doesn't answer that. */
+    fun efsSynced(token: Long): Boolean? {
         diag.ensure()
-        return diag.request(JSONObject().put("cmd", "efs_synced").put("sync", token)).optBoolean("synced")
+        val reply = diag.request(JSONObject().put("cmd", "efs_synced").put("sync", token))
+        return if (reply.optBoolean("ok")) reply.optBoolean("synced") else null
     }
 
     /** A SIM's numbered NV item (slot from 0) as the modem returns it; throws when the modem rejects the command. */
@@ -402,19 +407,30 @@ class QualcommSource(
     }
 
     /**
-     * Applies a live switch (RadioSettings); null on success, else the error. With [slot] it goes on that SIM's client
-     * with the radio on (settings the modem keeps per SIM: [ModemSwitch]). Without, on an unbound client: those are
-     * the ones the modem takes only in low power, where it rejects a bound client.
+     * Applies a switch the modem keeps per SIM ([ModemSwitch]) on that SIM's client, with the radio on; null on
+     * success, else the error.
      */
-    fun nasSwitch(switch: NasSwitch, slot: Int? = null): SwitchFailure? = synchronized(controlLock) {
+    fun nasSwitch(switch: NasSwitch, slot: Int): SwitchFailure? = synchronized(controlLock) {
         qmi.ensure()
+        if (switch.message !in SIM_SWITCHES) return SwitchFailure("not a switch for a SIM", false)
+        val answer = pipe.ask(QmiService.NAS, QmiRequest(switch.message, switch.payload), simClient(slot + 1, sure = true), write = true, waitMs = ONCE_WAIT_MS)
+        QmiForcing.failure(answer)?.let { SwitchFailure(it, QmiForcing.refused(answer)) }
+    }
+
+    /**
+     * Applies a switch the modem takes only in low power (RadioSettings' live switches, the LTE category) for SIM
+     * [slot], on that SIM's client; null on success, else the error. Refused there, it goes again on a client bound
+     * to no SIM. An X52 takes LTE CA off on either SIM's client and on an unbound one alike, and drops CA on both SIMs.
+     */
+    fun lowPowerSwitch(switch: NasSwitch, slot: Int): SwitchFailure? = synchronized(controlLock) {
+        qmi.ensure()
+        if (switch.message !in LOW_POWER_SWITCHES) return SwitchFailure("not a switch for the modem", false)
         val request = QmiRequest(switch.message, switch.payload)
-        if (switch.message !in if (slot != null) SIM_SWITCHES else LOW_POWER_SWITCHES) return SwitchFailure("not a switch for ${if (slot != null) "a SIM" else "the modem"}", false)
-        val answer = if (slot != null) {
-            pipe.ask(QmiService.NAS, request, simClient(slot + 1, sure = true), write = true, waitMs = ONCE_WAIT_MS)
-        } else {
+        val bound = pipe.ask(QmiService.NAS, request, simClient(slot + 1, sure = true), write = true, waitMs = ONCE_WAIT_MS)
+        val answer = if (QmiForcing.refused(bound)) {
+            com.efira.app.modem.ModemJournal.add("NAS 0x%04X on SIM %d's client: %s; sent on a client bound to no SIM".format(switch.message, slot + 1, QmiForcing.failure(bound)), slot)
             pipe.ask(QmiService.NAS, request, UNBOUND, write = true, waitMs = ONCE_WAIT_MS, close = true)
-        }
+        } else bound
         QmiForcing.failure(answer)?.let { SwitchFailure(it, QmiForcing.refused(answer)) }
     }
 
@@ -472,25 +488,39 @@ class QualcommSource(
         read
     }
 
+    /** Steps of [restartModem], reported via its callback. */
+    enum class RestartStage { SYNCING_EFS, RELOADING_UECAP, RESTARTING, WAITING_MODEM, REATTACHING }
+
+    /** Outcome of [flushEfs]: whether EFS was already clean, final sync state (null if unreported), and wait time. */
+    data class EfsFlushResult(val alreadyClean: Boolean, val synced: Boolean?, val elapsedMs: Long)
+
     /**
      * Restarts only the modem (MPSS): syncs EFS, goes offline and injects an error over DIAG, so the kernel restarts
      * the crashed modem (subsystem restart). Only where the kernel says it restarts the modem alone
-     * ([ModemRestartLevel]); otherwise the whole phone could go down. On an X52: about 45 s without service (Wi-Fi
-     * drops briefly), the phone and helpers stay up, the SIM returns by itself; DMS offline + reset rebooted the whole
-     * phone instead. Waits until the modem answers over QMI again, then toggles the radio once. Null on success, else
-     * the error.
+     * ([ModemRestartLevel]); otherwise the whole phone could go down. The error comes a second after the command and
+     * the sync can take longer, so the modem is first asked whether it is done: while it says not yet, no restart; a
+     * modem that doesn't say is restarted. On an X52: about 45 s without service (Wi-Fi drops briefly), the phone and
+     * helpers stay up, the SIM returns by itself; DMS offline + reset rebooted the whole phone instead. Waits until
+     * the modem answers over QMI again, then toggles the radio once. Null on success, else the error.
      */
-    fun restartModem(): String? = synchronized(controlLock) {
+    fun restartModem(onStage: (RestartStage) -> Unit = {}): String? = synchronized(controlLock) {
         restartRefusal()?.let { return it }
+        onStage(RestartStage.SYNCING_EFS)
+        val synced = runCatching { efsCommit() }.getOrNull()
+            ?.await(SYNC_WAIT_MS, pause = { Thread.sleep(it) }, ask = { token -> runCatching { efsSynced(token) }.getOrNull() })
+        if (synced == false) return "the modem is still writing its settings to flash and a restart now could lose them; try again in a moment"
+        onStage(RestartStage.RESTARTING)
         diag.ensure()
         val reply = diag.request(JSONObject().put("cmd", "modem_restart"))
         if (!reply.optBoolean("ok")) return reply.optString("error", "the modem refused the restart")
+        onStage(RestartStage.WAITING_MODEM)
         // The crash comes a second after the reply; the modem is then gone for a while.
         Thread.sleep(RESTART_GONE_MS)
         val until = System.currentTimeMillis() + RESTART_WAIT_MS
         while (System.currentTimeMillis() < until) {
             val back = runCatching { qmiRead(listOf("02:002D")).firstOrNull()?.ok == true }.getOrDefault(false)
             if (back) {
+                onStage(RestartStage.REATTACHING)
                 // It may also have forgotten the DIAG helper's log subscriptions (seen on an SM8550); the helper
                 // also resubscribes by itself after a few seconds of silence.
                 runCatching {
@@ -512,8 +542,35 @@ class QualcommSource(
         "the modem did not answer within ${RESTART_WAIT_MS / 1000} s"
     }
 
+    /** Cycles the radio via DIAG low power (mode 5) and back online (mode 4); safe regardless of restart level. */
+    fun cycleRadio(): String? = synchronized(controlLock) {
+        var failure: String? = null
+        try {
+            modemMode(lowPower = true)
+            Thread.sleep(1_500)
+        } catch (error: Exception) {
+            failure = error.message ?: error.javaClass.simpleName
+        } finally {
+            runCatching { modemMode(lowPower = false) }.onFailure { failure = failure ?: (it.message ?: "online failed") }
+        }
+        failure
+    }
+
+    /** Starts an EFS flash sync and polls until complete or [waitMs] elapses. */
+    fun flushEfs(waitMs: Long = SYNC_WAIT_MS): EfsFlushResult = synchronized(controlLock) {
+        val commit = efsCommit()
+        if (commit.done) return@synchronized EfsFlushResult(alreadyClean = true, synced = true, elapsedMs = 0L)
+        val started = System.nanoTime()
+        val synced = commit.await(waitMs, pause = { Thread.sleep(it) }, ask = { token -> runCatching { efsSynced(token) }.getOrNull() })
+        EfsFlushResult(alreadyClean = false, synced = synced, elapsedMs = (System.nanoTime() - started) / 1_000_000)
+    }
+
+    /** Reads the kernel's modem recovery mode and whether it allows restarting the modem alone. */
+    internal fun restartCheck(): ModemRestartLevel.Check =
+        ModemRestartLevel.check(RootShell.run(ModemRestartLevel.PROBE)?.takeIf { it.code == 0 }?.out)
+
     /** Why the kernel would not restart the modem alone ([ModemRestartLevel]); null when it would. */
-    fun restartRefusal(): String? = ModemRestartLevel.refusal(RootShell.run(ModemRestartLevel.PROBE)?.takeIf { it.code == 0 }?.out)
+    fun restartRefusal(): String? = restartCheck().refusal
 
     /** The helper's ID of the running network scan; 0 when none. */
     private var scan = 0
@@ -832,6 +889,7 @@ class QualcommSource(
     private fun signalling() {
         val listener = onLogs ?: return
         if (System.currentTimeMillis() < diagRetryAt) return
+        if (diagNoLogs && !diagSipCap) return
         try {
             diag.ensure()
             val drained = SignallingDrain.drain(signallingSince) { since -> diag.request(JSONObject().put("cmd", "l3").put("since", since)) } ?: return
@@ -841,9 +899,11 @@ class QualcommSource(
             if (drained.overwritten > 0) com.efira.app.modem.ModemJournal.add("Signalling: ${drained.overwritten} logs written over in the DIAG helper before they were read")
             for (log in fresh) remember(log)
             if (fresh.isNotEmpty()) listener(fresh)
-            combos(listener)
-            val level = rawDiag()
-            rawStream.pull(diag, level > 0, all = level >= 2, sink = onDiag)
+            if (!diagNoLogs) {
+                combos(listener)
+                val level = rawDiag()
+                rawStream.pull(diag, level > 0, all = level >= 2, sink = onDiag)
+            }
         } catch (_: Exception) {
             // The statistics request reports helper problems; this one just waits for the next round.
         }
@@ -883,7 +943,7 @@ class QualcommSource(
     /** The DIAG helper's reply for a SIM (1 or 2) as is; null if unreadable, without failing the round. */
     private fun stats(sim: Int): String? {
         val now = System.currentTimeMillis()
-        if (now < diagRetryAt) return null
+        if (now < diagRetryAt || now < diagStatsAt) return null
         return try {
             diag.ensure()
             val line = diag.requestLine(JSONObject().put("cmd", "stats").put("sim", sim))
@@ -893,6 +953,9 @@ class QualcommSource(
                 commandsOnly(reply, why, now)
                 return null
             }
+            diagNoLogs = false
+            diagSipCap = reply.optBoolean("sip_cap", false)
+            diagStatsAt = 0L
             logsRetry.reset()
             DiagStats.parse(reply)
             diagQuiet = if (reply.has("quiet")) reply.optLong("quiet") else null
@@ -929,6 +992,9 @@ class QualcommSource(
             if (problem != diagProblem) com.efira.app.modem.ModemJournal.add("DIAG lost: $problem (no signalling, levels from QMI); tried again every ${DIAG_RETRY_MS / 1000} s")
             diagProblem = problem
             diagRetryAt = now + DIAG_RETRY_MS
+            diagStatsAt = 0L
+            diagNoLogs = false
+            diagSipCap = false
             diagQuiet = null
             diagAbsent = false
             null
@@ -937,23 +1003,34 @@ class QualcommSource(
 
     /**
      * The helper got no DCI client (no DIAG device in the kernel, or no libdiag) and serves modem commands alone over
-     * QRTR (modemd/diag_qrtr.h): file system, settings and locks work; [diagProblem] says why logs are missing. It is
-     * pinged every few seconds to keep it alive (idle, it exits, and each start needs root again). In case a fresh
-     * helper would get logs after all, it is restarted at growing intervals ([LogsRetry]).
+     * QRTR (modemd/diag_qrtr.h) and/or userspace IMS SIP capture (modemd/sip_cap.h): [diagProblem] says why logs are
+     * missing. It is pinged every few seconds to keep it alive (idle, it exits, and each start needs root again). In
+     * case a fresh helper would get logs after all, it is restarted at growing intervals ([LogsRetry]).
      */
     private fun commandsOnly(reply: JSONObject, why: String, now: Long) {
-        val problem = "no logs on this phone ($why); the modem's files and settings work, over QRTR"
+        val qrtr = reply.optJSONObject("qrtr")
+        val qrtrFound = qrtr?.optBoolean("found", false) == true
+        val sipOn = reply.optJSONObject("sip_cap")?.optBoolean("on", false) == true
+        val active = ArrayList<String>(2)
+        if (qrtrFound) active += "the modem's files and settings work, over QRTR"
+        if (sipOn) active += "IMS SIP capture is active"
+        val problem = if (active.isNotEmpty()) "no logs on this phone ($why); ${active.joinToString("; ")}" else "no logs on this phone ($why)"
         if (problem != diagProblem) {
-            val way = reply.optJSONObject("qrtr")?.let { " — QRTR node ${it.optInt("node")}, port ${it.optInt("port")}, DIAG instances ${it.optJSONArray("instances")?.join(" ").orEmpty()}" }.orEmpty()
+            val way = qrtr?.takeIf { qrtrFound }?.let { " — QRTR node ${it.optInt("node")}, port ${it.optInt("port")}, DIAG instances ${it.optJSONArray("instances")?.join(" ").orEmpty()}" }.orEmpty()
             com.efira.app.modem.ModemJournal.add("DIAG: $problem$way")
         }
         diagProblem = problem
-        diagRetryAt = now + COMMANDS_ONLY_ASK_MS
+        diagNoLogs = true
+        diagSipCap = sipOn
+        diagStatsAt = now + COMMANDS_ONLY_ASK_MS
         diagQuiet = null
         diagAbsent = false
         if (logsRetry.due(android.os.SystemClock.elapsedRealtime(), reply.optBoolean("retry", true))) {
             com.efira.app.modem.ModemJournal.add("DIAG reads no logs: the helper is started again to try for them")
             diag.stop()
+            diagNoLogs = false
+            diagSipCap = false
+            diagStatsAt = 0L
         }
     }
 
@@ -1014,7 +1091,7 @@ class QualcommSource(
 
     private companion object {
         /** modemd/efira-diagd.c HELPER_VERSION, bumped on every change; a running helper with another is replaced. */
-        const val DIAG_HELPER_VERSION = "efira-88"
+        const val DIAG_HELPER_VERSION = "efira-125"
 
         /** [diagProblem] while the modem is missing from the kernel's DIAG driver. */
         const val MODEM_OFF_DIAG = "the modem is not connected to the phone's DIAG driver, so no app can read its logs on this system; levels come from QMI"
@@ -1050,7 +1127,7 @@ class QualcommSource(
         /** The UIM client that holds a logical channel to the card for one GET IDENTITY. */
         val SUCI_CLIENT = QmiPipe.Client(4)
 
-        /** Switches the modem keeps per SIM (set with the radio on), and modem-wide ones it takes only in low power. */
+        /** Switches the modem keeps per SIM, set with the radio on, and ones it takes only in low power. */
         val SIM_SWITCHES = setOf(0x00E7, 0x010B, 0x0118)
         val LOW_POWER_SWITCHES = setOf(0x00B0, 0x0158, 0x014B)
 
@@ -1075,6 +1152,9 @@ class QualcommSource(
 
         /** Low power lasts this long before the lock; sooner, the modem may refuse. */
         const val LPM_SETTLE_MS = 1_200L
+
+        /** The longest wait for the flash sync before a modem restart (an X52 needs over 1.5 s for 40 KiB). */
+        const val SYNC_WAIT_MS = 15_000L
 
         /** After a restart the modem isn't asked for this long, then asked until it answers. */
         const val RESTART_GONE_MS = 8_000L
@@ -1149,7 +1229,27 @@ class EfsFailure(val what: String, val errno: Int) : IOException(
  * The modem's reply on the flash sync a commit started: [done] if nothing was left to sync, else a [token] to poll it
  * with (null if the modem or an older helper gives none).
  */
-class EfsSync(val done: Boolean, val token: Long?)
+class EfsSync(val done: Boolean, val token: Long?) {
+    /**
+     * Whether it reached flash, polling the modem with [ask] for up to [waitMs] ([now] and [pause] in ms): true once it
+     * has, false while the modem says not yet, null when it doesn't say (no token, or no answer to [ask]).
+     */
+    internal inline fun await(
+        waitMs: Long, pause: (Long) -> Unit, ask: (Long) -> Boolean?, now: () -> Long = { System.nanoTime() / 1_000_000 },
+    ): Boolean? {
+        if (done) return true
+        val token = token ?: return null
+        val until = now() + waitMs
+        var said: Boolean? = null
+        while (true) {
+            val synced = ask(token)
+            if (synced == true) return true
+            if (synced == false) said = false
+            if (now() >= until) return said
+            pause(400)
+        }
+    }
+}
 
 /** A DIAG command the modem rejected, by its reply's first byte: 0x42 means locked until the SPC is sent. */
 class DiagRefusal(val code: Int) : IOException(

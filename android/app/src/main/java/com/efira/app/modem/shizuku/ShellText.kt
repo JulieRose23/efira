@@ -17,7 +17,7 @@ import com.efira.app.modem.ordered
 
 /**
  * One carrier of a SIM's connection as the radio reports it (a PhysicalChannelConfig). Null fields are ones the radio
- * HAL doesn't carry: before 1.6 there is no band or channel, only width and PCI.
+ * HAL doesn't carry: before 1.6 there is no band or channel, only width and PCI. Some radios send zeros for those.
  */
 data class ShellCarrier(val primary: Boolean, val rat: Rat?, val pci: Int?, val arfcn: Int?, val band: Int?, val bandwidthKhz: Int?)
 
@@ -247,40 +247,57 @@ object RegistryDump {
     /** Android's LinkCapacityEstimate.INVALID: a side the modem does not estimate. */
     private const val INVALID = -1
 
-    private val CARRIER_BREAK = Regex("""\},\s*\{""")
+    private val BRACED = Regex("""\{[^{}]*\}""")
+    private val FIELD_PAIR = Regex("""([A-Za-z][A-Za-z0-9]*)=([^,\[\]{}]*)""")
+    private val LEADING_M = Regex("""^m(?=[A-Z])""")
 
     /** Parses a PhysicalChannelConfig list: `[{mConnectionStatus=PrimaryServing,…}, {…}]` (RIL logs the same). */
     fun carriers(list: String): List<ShellCarrier> {
-        val body = list.trim().removePrefix("[").removeSuffix("]").trim()
-        if (!body.startsWith("{")) return emptyList()
-        return body.removePrefix("{").removeSuffix("}").split(CARRIER_BREAK).mapNotNull(::carrier)
+        val entries = BRACED.findAll(list).map { it.value }.toList()
+        if (entries.isEmpty()) {
+            val trimmed = list.trim()
+            return if (trimmed.contains("connectionStatus", ignoreCase = true)) listOfNotNull(carrier(trimmed)) else emptyList()
+        }
+        return entries.mapNotNull(::carrier)
     }
 
     private fun carrier(entry: String): ShellCarrier? {
-        fun field(name: String) = Regex("""\b$name=([^,\[\]{}]*)""").find(entry)?.groupValues?.get(1)?.trim()
-        fun number(name: String) = field(name)?.toIntOrNull()?.takeIf { it != Int.MAX_VALUE }
-        val primary = when (field("mConnectionStatus")) {
-            "PrimaryServing" -> true
-            "SecondaryServing" -> false
+        val fields = HashMap<String, String>()
+        for (match in FIELD_PAIR.findAll(entry)) {
+            val key = LEADING_M.replaceFirst(match.groupValues[1], "").lowercase()
+            fields.putIfAbsent(key, match.groupValues[2].trim())
+        }
+        fun number(vararg names: String): Int? =
+            names.firstNotNullOfOrNull { fields[it]?.toIntOrNull()?.takeIf { n -> n != Int.MAX_VALUE } }
+        val primary = when (fields["connectionstatus"]) {
+            "PrimaryServing", "1" -> true
+            "SecondaryServing", "2" -> false
             else -> return null
         }
-        // Android 11 names the RAT mRat and the channel mChannelNumber.
-        val rat = when ((field("mNetworkType") ?: field("mRat"))?.uppercase()) {
-            "LTE", "LTE_CA" -> Rat.LTE
-            "NR" -> Rat.NR
+        val rawRat = (fields["networktype"] ?: fields["rat"])?.uppercase()
+        val rat = when (rawRat) {
+            "LTE", "LTE_CA", "13" -> Rat.LTE
+            "NR", "NR_SA", "20" -> Rat.NR
             // No RAT given: the caller uses the serving one.
             null, "", "UNKNOWN" -> null
             // 2G and 3G have no carriers to aggregate.
             else -> return null
         }
+        val arfcn = number("downlinkchannelnumber", "channelnumber", "earfcn", "nrarfcn", "downlinkearfcn")?.takeIf { it > 0 }
+        val band = number("band")?.takeIf { it in 1..261 }
+        val rawBw = number("cellbandwidthdownlinkkhz", "cellbandwidthdownlink", "bandwidthdownlinkkhz", "bandwidth")?.takeIf { it > 0 }
+        val bandwidthKhz = rawBw?.let { if (it < 1_000) it * 1_000 else it }?.takeIf { it in 1_400..400_000 }
+        // A radio that knows none of a carrier's fields sends zeros (SM8550 on Android 15: the NR leg in NSA). PCI 0
+        // beside no width, channel and band is that blank, not cell 0.
+        val blank = arfcn == null && band == null && bandwidthKhz == null
+        val pci = number("physicalcellid", "pci")?.takeIf { it in 0..(if (rat == Rat.LTE) 503 else 1007) && !(it == 0 && blank) }
         return ShellCarrier(
             primary = primary,
             rat = rat,
-            pci = number("mPhysicalCellId")?.takeIf { it in 0..1007 },
-            // Some radios report channel 0 for unknown (a band edge, never a carrier centre).
-            arfcn = (number("mDownlinkChannelNumber") ?: number("mChannelNumber"))?.takeIf { it > 0 },
-            band = number("mBand")?.takeIf { it > 0 },
-            bandwidthKhz = number("mCellBandwidthDownlinkKhz")?.takeIf { it > 0 },
+            pci = pci,
+            arfcn = arfcn,
+            band = band,
+            bandwidthKhz = bandwidthKhz,
         )
     }
 
@@ -359,6 +376,34 @@ object RegistryDump {
         1 to "GPRS", 2 to "EDGE", 3 to "UMTS", 8 to "HSDPA", 9 to "HSUPA", 10 to "HSPA", 13 to "LTE", 15 to "HSPA+", 16 to "GSM", 18 to "IWLAN",
         19 to "LTE_CA", 20 to "NR",
     )
+}
+
+/**
+ * Fallback PhysicalChannelConfig reader from `dumpsys phone`: on Android 11 and some OEM builds where
+ * `dumpsys telephony.registry` omits `mPhysicalChannelConfigs`, the phone service still prints each phone's carriers.
+ */
+object PhoneDump {
+    const val COMMAND = "dumpsys phone | grep -E 'Phone [0-9]+:|Phone Id=|mPhoneId=|PhysicalChannel|physicalChannel|^ *[Ll]ocal [Ll]ogs'"
+
+    private val PHONE_HEADER = Regex("""Phone\s+(\d+)\s*:""")
+    private val PHONE_ID = Regex("""(?i)(?:^|[^A-Za-z])m?phone\s*id\s*[=:]\s*(\d+)""")
+
+    /** First PhysicalChannelConfig list per phone ID before `Local Logs:` (historical dumps below that line are ignored). */
+    fun parseCarriers(text: String): Map<Int, List<ShellCarrier>> {
+        val out = LinkedHashMap<Int, List<ShellCarrier>>()
+        var phone = -1
+        for (raw in text.lineSequence()) {
+            val trimmed = raw.trimStart()
+            if (trimmed.startsWith("local logs", ignoreCase = true)) break
+            PHONE_HEADER.find(raw)?.groupValues?.get(1)?.toIntOrNull()?.let { phone = it }
+            PHONE_ID.find(raw)?.groupValues?.get(1)?.toIntOrNull()?.let { phone = it }
+            if (phone < 0 || phone in out) continue
+            if (raw.contains("mPhysicalChannel", ignoreCase = true) || raw.contains("physicalChannelConfig", ignoreCase = true)) {
+                out[phone] = RegistryDump.carriers(raw.substringAfter('=', raw))
+            }
+        }
+        return out
+    }
 }
 
 /**

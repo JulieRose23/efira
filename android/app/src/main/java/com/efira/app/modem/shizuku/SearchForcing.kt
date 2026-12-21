@@ -384,6 +384,7 @@ internal class SearchForcing(
             Rat.NR -> nrBandsForArfcn(channel.toLong())
             Rat.WCDMA -> wcdmaBandsForUarfcn(channel)
             Rat.GSM -> gsmBandsForArfcn(channel)
+            Rat.CDMA, Rat.EVDO -> listOfNotNull(cell.band)
         }
     }
 

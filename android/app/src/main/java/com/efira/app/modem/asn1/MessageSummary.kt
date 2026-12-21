@@ -36,8 +36,84 @@ class MessageSummary(val inside: String?, val detail: String?) {
             L3Layer.NR_RRC -> if (message.name in NR_RRC) decode(message)?.let { rrc(message.name, it, nr = true) } else null
             L3Layer.LTE_EMM, L3Layer.LTE_ESM -> decode(message)?.let { lteNas(it.children) }?.let { MessageSummary(it.inside, it.cause) }
             L3Layer.NR_MM, L3Layer.NR_SM -> nrNas(message.pdu)?.let { MessageSummary(it.inside, it.cause) }
+            L3Layer.CDMA_1X -> cdma1x(message, decode)
+            L3Layer.EVDO -> evdo(message, decode)
+            L3Layer.LPP -> decode(message)?.let(::lppSummary)
+            L3Layer.ULP -> if (message.name == "SUPL POS") decode(message)?.let(::ulpSummary) else null
+            L3Layer.PC5_RRC -> if (message.name.contains("MIB") || message.name.contains("Master Information Block")) decode(message)?.let(::pc5Summary) else null
             else -> null
         }?.takeIf { it.inside != null || it.detail != null }
+
+        private fun cdma1x(message: L3Message, decode: (L3Message) -> AsnNode?): MessageSummary? {
+            if (message.name !in setOf("Sync Channel Message", "System Parameters", "Order", "Origination", "Page Response")) return null
+            val tree = decode(message) ?: return null
+            val detail = when (message.name) {
+                "Sync Channel Message", "System Parameters" -> {
+                    val sid = tree.find("sid")?.value
+                    val nid = tree.find("nid")?.value
+                    if (sid != null && nid != null) "SID $sid / NID $nid" else null
+                }
+                "Order" -> tree.find("order")?.value
+                "Origination", "Page Response" -> tree.find("serviceOption")?.value?.let { "SO $it" }
+                else -> null
+            }
+            return MessageSummary(null, detail)
+        }
+
+        private fun lppSummary(tree: AsnNode): MessageSummary? {
+            val body = tree.find("c1")?.children?.firstOrNull() ?: return null
+            val ieRoot = body.find("c1")?.children?.firstOrNull() ?: body
+            val methods = ieRoot.children.mapNotNull { child ->
+                LPP_METHODS.firstOrNull { child.name.startsWith(it.first) }?.second
+            }.distinct()
+            return MessageSummary(null, methods.joined())
+        }
+
+        private fun ulpSummary(tree: AsnNode): MessageSummary? {
+            val list = tree.find("lPPPayload")?.children.orEmpty()
+            val names = list.mapNotNull { item ->
+                item.find("c1")?.children?.firstOrNull()?.name?.let { LPP_CHOICE_NAMES[it] ?: it }
+            }
+            return MessageSummary(names.joined(";"), null)
+        }
+
+        private fun pc5Summary(tree: AsnNode): MessageSummary? {
+            val cov = tree.find("inCoverage-r12")?.value ?: tree.find("inCoverage-r14")?.value ?: tree.find("inCoverage-r16")?.value
+            val dfn = tree.find("directFrameNumber-r12")?.value ?: tree.find("directFrameNumber-r14")?.value ?: tree.find("directFrameNumber-r16")?.value
+            val parts = listOfNotNull(cov?.let { if (it == "true") "in coverage" else "out of coverage" }, dfn?.let { "DFN $it" })
+            return MessageSummary(null, parts.joined(", "))
+        }
+
+        private val LPP_METHODS = listOf(
+            "a-gnss-" to "A-GNSS", "otdoa-" to "OTDOA", "ecid-" to "ECID", "sensor-" to "Sensor",
+            "tbs-" to "TBS", "wlan-" to "WLAN", "bt-" to "BT",
+            "nr-ECID-" to "NR-ECID", "nr-Multi-RTT-" to "NR-Multi-RTT",
+            "nr-DL-AoD-" to "NR-DL-AoD", "nr-DL-TDOA-" to "NR-DL-TDOA",
+            "nr-UL-" to "NR-UL", "nr-DL-AIML-" to "NR-DL-AIML",
+        )
+
+        private val LPP_CHOICE_NAMES = mapOf(
+            "requestCapabilities" to "Request Capabilities",
+            "provideCapabilities" to "Provide Capabilities",
+            "requestAssistanceData" to "Request Assistance Data",
+            "provideAssistanceData" to "Provide Assistance Data",
+            "requestLocationInformation" to "Request Location Information",
+            "provideLocationInformation" to "Provide Location Information",
+            "abort" to "Abort",
+            "error" to "Error",
+        )
+
+        private fun evdo(message: L3Message, decode: (L3Message) -> AsnNode?): MessageSummary? {
+            if (message.name !in setOf("QuickConfig", "UATIAssignment", "ConnectionClose", "SessionClose")) return null
+            val tree = decode(message) ?: return null
+            val extra = when (message.name) {
+                "QuickConfig" -> tree.find("colorCode")?.value?.let { "CC $it" }
+                "UATIAssignment" -> tree.find("uati24")?.value?.let { "UATI $it" }
+                "ConnectionClose", "SessionClose" -> tree.find("closeReason")?.value
+                else -> null
+            }
+            return extra?.let { MessageSummary(null, it) }
+        }
 
         private fun rrc(name: String, tree: AsnNode, nr: Boolean): MessageSummary {
             val inside = ArrayList<String>()
@@ -112,6 +188,8 @@ class MessageSummary(val inside: String?, val detail: String?) {
                 else -> L3.LTE_EMM[type] ?: "EMM message"
             }
             val nested = parts.firstOrNull { it.name == "esmMessageContainer" }?.takeIf { it.children.isNotEmpty() }?.let { lteNas(it.children) }
+                ?: parts.firstOrNull { it.name == "genericMessageContainer" }?.takeIf { it.children.isNotEmpty() }?.find("c1")?.children?.firstOrNull()?.name
+                    ?.let { NasLine(LPP_CHOICE_NAMES[it] ?: it, null, null) }
                 ?: parts.firstOrNull { it.name == "nasMessageContainer" }?.children?.firstOrNull { it.name == "messageType" }?.value
                     ?.substringBefore(' ')?.removePrefix("0x")?.toIntOrNull(16)?.let { NasLine(L3.SMS_TYPES[it] ?: "SMS message", null, null) }
             val cause = (value("emmCause") ?: value("esmCause"))?.let(::causeText) ?: nested?.cause
@@ -160,6 +238,8 @@ class MessageSummary(val inside: String?, val detail: String?) {
                                 1 -> if (whole) nrNas(message.copyOfRange(6, 6 + length)) else null
                                 // SMS: discriminator 9 with the transaction ID, then the CP message type.
                                 2 -> if (whole && length >= 2 && (u8(6) ?: 0) and 0x0F == 9) NasLine(L3.SMS_TYPES[u8(7) ?: 0] ?: "SMS message", null, null) else null
+                                // LPP (TS 37.355).
+                                3 -> if (whole) NasLine(L3.lppMessageName(message.copyOfRange(6, 6 + length)), null, null) else null
                                 else -> null
                             }
                             NasLine(name, inner?.line, inner?.cause)

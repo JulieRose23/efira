@@ -23,6 +23,8 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.TraversableNode
+import androidx.compose.ui.node.traverseAncestors
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
 import androidx.compose.ui.platform.LocalView
@@ -186,7 +188,7 @@ fun Text(
         shown = if (dashes) remember(marked) { marked.dashed() } else marked.text
         if (!dashes) {
             val place = remember { TextPlace() }
-            over = modifier then IdSpotsElement(place, marked, coverColor())
+            over = modifier then IdSpotsElement(place, marked, coverColor(), appColors.background)
             laidOut = { layout ->
                 place.layout = layout
                 onTextLayout(layout)
@@ -211,13 +213,38 @@ internal class TextPlace {
     var layout: TextLayoutResult? = null
 }
 
-private data class IdSpotsElement(val place: TextPlace, val marked: MarkedText, val color: Color) : ModifierNodeElement<IdSpotsNode>() {
-    override fun create() = IdSpotsNode(place, marked, color)
+/**
+ * Says that the content fades with [opacity], so the bars over its identities fade too. Goes with the graphicsLayer that
+ * does the fading.
+ */
+internal fun Modifier.coversFade(opacity: () -> Float): Modifier = this then CoversFadeElement(opacity)
+
+private data class CoversFadeElement(val opacity: () -> Float) : ModifierNodeElement<CoversFadeNode>() {
+    override fun create() = CoversFadeNode(opacity)
+
+    override fun update(node: CoversFadeNode) {
+        node.opacity = opacity
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "coversFade"
+    }
+}
+
+private class CoversFadeNode(var opacity: () -> Float) : Modifier.Node(), TraversableNode {
+    override val traverseKey: Any get() = CoversFadeKey
+}
+
+private object CoversFadeKey
+
+private data class IdSpotsElement(val place: TextPlace, val marked: MarkedText, val color: Color, val background: Color) : ModifierNodeElement<IdSpotsNode>() {
+    override fun create() = IdSpotsNode(place, marked, color, background)
 
     override fun update(node: IdSpotsNode) {
         node.place = place
         node.marked = marked
         node.color = color
+        node.background = background
     }
 
     override fun InspectorInfo.inspectableProperties() {
@@ -226,7 +253,7 @@ private data class IdSpotsElement(val place: TextPlace, val marked: MarkedText, 
 }
 
 /** Tracks where a text's identities are on screen; they are drawn only once [CoveredIds.covered]. */
-internal class IdSpotsNode(var place: TextPlace, var marked: MarkedText, var color: Color) :
+internal class IdSpotsNode(var place: TextPlace, var marked: MarkedText, var color: Color, var background: Color) :
     Modifier.Node(), GlobalPositionAwareModifierNode, DrawModifierNode {
     var coordinates: LayoutCoordinates? = null
         private set
@@ -244,6 +271,16 @@ internal class IdSpotsNode(var place: TextPlace, var marked: MarkedText, var col
 
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
         this.coordinates = coordinates
+    }
+
+    /** Opacity of the content the text stands in ([coversFade]). */
+    fun opacity(): Float {
+        var share = 1f
+        traverseAncestors(CoversFadeKey) {
+            share *= (it as CoversFadeNode).opacity()
+            true
+        }
+        return share.coerceIn(0f, 1f)
     }
 
     override fun ContentDrawScope.draw() {

@@ -1320,6 +1320,8 @@ private fun cellMode(cell: TestCell, bands: List<String>): String {
         }
         Rat.WCDMA -> "WCDMA"
         Rat.GSM -> "GSM"
+        Rat.CDMA -> "CDMA"
+        Rat.EVDO -> "1xEV"
     }
 }
 
@@ -1327,6 +1329,8 @@ internal fun cellIdentity(cell: TestCell): String {
     val channel = when (cell.rat) {
         Rat.LTE -> "EARFCN"
         Rat.NR -> "ARFCN"
+        Rat.WCDMA -> "UARFCN"
+        Rat.CDMA, Rat.EVDO -> "CH"
         else -> "ARFCN"
     }
     val id = when {

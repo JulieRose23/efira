@@ -1,18 +1,17 @@
 /* The raw stream ("diag"): every log and event the modem sends, as it came, for the app's modem log while the app
  * requests it (off by default). Part of efira-diagd.c.
  *
- * While the stream is on, the modem is asked for more than the helper reads itself. Level 1: the log codes and events
- * drive-test apps usually record, beside CODES and EVENT_IDS (412 codes, 452 events, including all 11 of EVENT_IDS
- * and 73 of CODES; not the second GSM stack's twins, nor some GPRS logs this helper asks for). Level 2: every log code
- * the modem says it has (0x73 operation 1, "retrieve ID ranges") and every event it has a bit for (0x81, the event
- * mask's size). Over DCI the extra codes are added to the client's subscription (and removed again); a modem read in
- * memory-device mode gets them in its log masks instead (diag_md.h, via stream_shared), and its DCI stays unchanged.
- * When the stream goes off (the app says so, or has not asked for STREAM_IDLE_MS), the subscription returns to CODES
- * and EVENT_IDS and the ring is freed. Over DCI the stream can bring a modem down: a Snapdragon 750G's modem
- * restarted ("diagbuf.c:2346:Assertion 0 failed") under level 2 as a download started on an NR leg, and under level 1 at
- * about 400 Mbit/s, while two diag-router phones (SM8850, SM8975) never did, and a memory-device session held on the
- * 750G; so the route stays the one the helper was started with (-md). A modem that restarts under level 2 gets level 1
- * for the rest of the helper's run (stream_down).
+ * While the stream is on, the modem is asked for more than the helper reads itself. Level 1: a fixed extra set of log
+ * codes and events (412 codes and 452 events, as diag_stream_test checks), beside CODES and EVENT_IDS, which it partly
+ * overlaps. Level 2: every log code the modem says it has (0x73 operation 1, "retrieve ID ranges") and
+ * every event it has a bit for (0x81, the event mask's size). Over DCI the extra codes are added to the client's
+ * subscription (and removed again); a modem read in memory-device mode gets them in its log masks instead (diag_md.h,
+ * via stream_shared), and its DCI stays unchanged. When the stream goes off (the app says so, or has not asked for
+ * STREAM_IDLE_MS), the subscription returns to CODES and EVENT_IDS and the ring is freed. Over DCI the stream can bring
+ * a modem down: a Snapdragon 750G's modem restarted ("diagbuf.c:2346:Assertion 0 failed") under level 2 as a download
+ * started on an NR leg, and under level 1 at about 400 Mbit/s, while two diag-router phones (SM8850, SM8975) never did,
+ * and a memory-device session held on the 750G; so the route stays the one the helper was started with (-md). A modem
+ * that restarts under level 2 gets level 1 for the rest of the helper's run (stream_down).
  *
  * The stream is a ring of entries (stream_ring.h, shared with the Shannon helper), little-endian: [u8 kind][u8 SIM]
  * [i64 wall-clock ms][u32 length][the bytes]; kind 0x10 a log from its length field, as DCI hands it ([u16 length]
@@ -365,7 +364,7 @@ static int write_stream(int fd, const char *in) {
         stream_set(0);
         return say(fd, "{\"ok\":true,\"level\":0}\n");
     }
-    if (qrtr.on) return say(fd, "{\"ok\":false,\"error\":\"no logs are read\"}\n");
+    if (qrtr.on || sip_only) return say(fd, "{\"ok\":false,\"error\":\"no logs are read\"}\n");
     int wanted = strstr(in, "\"all\":true") ? 2 : 1, level = wanted < stream_most ? wanted : stream_most;
     /* After a restart under level 2, stream_tick or stream_silent changes the subscription when it is safe. */
     if (stream_level == 2 && stream_most < 2) level = 2;

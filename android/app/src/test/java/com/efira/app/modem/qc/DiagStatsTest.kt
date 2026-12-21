@@ -164,9 +164,72 @@ class DiagStatsTest {
         // 3G transmit power survives replay too.
         val wcdma = DiagStats(
             windowMs = 1000, carriers = emptyList(),
-            wcdma = DiagWcdma(txPower = -12.0, sir = 6.5, bler = 33.25, tpcDown = 93.75, rachMaxPreambles = 32, rachPowerOffset = -2, rachTxPower = 7.0, rachMaxTxPower = 24),
+            wcdma = DiagWcdma(
+                txPower = -12.0, sir = 6.5, bler = 33.25, tpcDown = 93.75, rachMaxPreambles = 32, rachPowerOffset = -2, rachTxPower = 7.0, rachMaxTxPower = 24,
+                powerControlAlgorithm = 1, tpcStepDb = 1,
+            ),
         )
         assertEquals(wcdma, DiagStats.parse(JSONObject(wcdma.toJson().toString())))
+    }
+
+    @Test
+    fun wcdmaHspaDcAndAnonymization() {
+        val line = """{"ms":1000,"carriers":[],"wcdma":{"tx":-12.5,"sir":10.4,"bler":1.5,"tpc_dl":48.0,"tpc_ul":51.2,""" +
+            """"rrc":"CELL_DCH","rssi":-85.8,"rssi_rx":[-85.8,-95.0],"rssi_c1":-83.1,""" +
+            """"rach_max":20,"rach_offset":2,"rach_max_tx":24,"rach_tx":14,"rach_preambles":2,"rach_len":20,"rach_aich":1,""" +
+            """"cell":{"dl":10687,"ul":9737,"psc":34,"cid":1048577,"lac":4098,"rac":3,"mcc":"424","mnc":"03"},""" +
+            """"cells":[[10687,34,-91.2,-7.3,0],[10662,34,-86.4,-5.7,1],[10687,227,-110.0,-25.8,2]],""" +
+            """"hsdpa":{"mbps":18.4,"mbps_sched":20.1,"bler":8.5,"ibler":11.2,"cqi":23.4,"codes":12.5,"mod":"64QAM","mods":[10,20,70],"cat":24,"qam64":true,"dc":true,"ack":82.0,"nack":8.0,"dtx":10.0,""" +
+            """"cc":[{"i":0,"tb":50,"mbps":9.1,"mbps_sched":10.0,"bler":9.0,"cqi":23.0,"codes":12.0,"mod":"64QAM","mods":[5,10,35]},{"i":1,"tb":50,"mbps":9.3,"mbps_sched":10.1,"bler":8.0,"cqi":23.8,"codes":13.0,"mod":"64QAM","mods":[5,10,35]}]},""" +
+            """"hsupa":{"mbps":2.4,"mbps_phy":2.65,"tti":2,"retx":9.5,"dtx":12.0,"etfci":42.5,"sg":22.0,"happy":88.0,"dpcch":-2.5,"ack":91.0,"nack":9.0,"sf":"2xSF2+2xSF4","mod":"16QAM"},""" +
+            """"rlc_dl":17.9,"rlc_dl_err":0.4,"rlc_ul":2.2,"rlc_ul_retx":3.1}}"""
+        val parsed = DiagStats.parse(JSONObject(line))
+        val w = parsed.wcdma!!
+        assertEquals("CELL_DCH", w.rrcState)
+        assertEquals(-12.5, w.txPower!!, 1e-9)
+        assertEquals(51.2, w.tpcUp!!, 1e-9)
+        assertEquals(-85.8, w.rssi!!, 1e-9)
+        assertEquals(listOf(-85.8, -95.0), w.rssiRx)
+        assertEquals(-83.1, w.rssiSecondary!!, 1e-9)
+        assertEquals(2, w.rachPreambles)
+        assertEquals(20, w.rachMessageLength)
+        assertEquals(1, w.rachAichStatus)
+        assertEquals(1048577L, w.cell!!.cellId)
+        assertEquals(3, w.cells.size)
+        assertEquals(true, w.hsdpa!!.dualCarrier)
+        assertEquals(true, w.hsdpa!!.qam64)
+        assertEquals(24, w.hsdpa!!.category)
+        assertEquals(2, w.hsdpa!!.carriers.size)
+        assertEquals(18.4, w.hsdpa!!.mbps!!, 1e-9)
+        assertEquals(10.1, w.hsdpa!!.carriers[1].mbpsScheduled!!, 1e-9)
+        assertEquals("2xSF2+2xSF4", w.hsupa!!.spreadingFactor)
+        assertEquals("16QAM", w.hsupa!!.modulation)
+        assertEquals(17.9, w.rlcDownMbps!!, 1e-9)
+        // Anonymized JSON masks PSCs in cells and strips serving cellId/LAC/RAC.
+        val maskedJson = parsed.toJson { _, psc -> psc + 100 }
+        val back = DiagStats.parse(JSONObject(maskedJson.toString()))
+        assertEquals(null, back.wcdma!!.cell)
+        assertEquals(listOf(134, 134, 327), back.wcdma!!.cells.map { it.psc })
+        assertEquals(w.hsdpa, back.wcdma!!.hsdpa)
+        assertEquals(w.hsupa, back.wcdma!!.hsupa)
+    }
+
+    @Test
+    fun hsdpaWithoutRatesIsNoZero() {
+        // A modem that says only that DC-HSDPA is on: no rate is read as 0.
+        val stats = DiagStats.parse(JSONObject("""{"ms":1000,"carriers":[],"wcdma":{"hsdpa":{"dc":true,"cc":[{"i":0}]}}}"""))
+        val h = stats.wcdma!!.hsdpa!!
+        assertEquals(true, h.dualCarrier)
+        assertNull(h.mbps)
+        assertNull(h.mbpsScheduled)
+        assertNull(h.carriers.single().mbps)
+        assertNull(h.carriers.single().mbpsScheduled)
+        // Written to a log and read back, still none.
+        assertEquals(h, DiagStats.parse(JSONObject(stats.toJson().toString())).wcdma!!.hsdpa)
+        // A rate without a scheduled one stands for both.
+        val one = DiagStats.parse(JSONObject("""{"ms":1000,"carriers":[],"wcdma":{"hsdpa":{"mbps":18.4,"cc":[{"i":0,"mbps":9.1}]}}}""")).wcdma!!.hsdpa!!
+        assertEquals(18.4, one.mbpsScheduled!!, 1e-9)
+        assertEquals(9.1, one.carriers.single().mbpsScheduled!!, 1e-9)
     }
 
     @Test
@@ -229,7 +292,8 @@ class DiagStatsTest {
                 """"chans":[[74,4,-76.9,29.3],[74,5,-77.1,null]],"speech":{"ch":27,"dl":10,"ul":0,"acs":[7,7],"q":0}}}""",
         ))
         val gsm = stats.gsm!!
-        assertEquals(null, gsm.ci)
+        // No "ci" from a helper before efira-95 in packet transfer: the timeslots' C/I.
+        assertEquals(29.3, gsm.ci!!, 0.001)
         assertEquals(null, gsm.dedicated)
         assertEquals(GsmReselection(74, 24, 20, 20), gsm.reselection.first())
         assertEquals(3, gsm.reselection.size)
@@ -238,6 +302,46 @@ class DiagStatsTest {
         assertEquals(GsmSpeech(27, 10, 0, 7, 7, 0), gsm.speech)
         assertEquals(12, stats.gprs!!.dlCodingScheme)
         assertEquals(176.4, stats.gprs!!.dlRlcKbps!!, 0.001)
+    }
+
+    @Test
+    fun gsmCiInPacketTransfer() {
+        // From an SM8250 on an EDGE network (efira-85): 0x506C stopped, the TBF's timeslots carry C/I; TS 2 was silent
+        // in the window and stays out of the mean.
+        fun ci(gsm: String) = DiagStats.parse(JSONObject("""{"carriers":[],"gsm":$gsm}""")).gsm!!.ci
+        assertEquals(17.567, ci("""{"v":1,"chans":[[96,1,-77.8,17.3],[96,2,-104.7,-0.1],[96,3,-74.8,17.8],[26,4,-75.1,17.6]]}""")!!, 0.001)
+        assertEquals(19.2, ci("""{"v":1,"ci":19.2,"chans":[[92,0,-79.9,19.2],[26,3,-76.2,17.9]]}""")!!, 0.001)
+        assertEquals(null, ci("""{"v":1,"chans":[[26,3,-76.2,null]]}"""))
+        assertEquals(null, ci("""{"v":1,"resel":[[92,30,27,27]]}"""))
+    }
+
+    @Test
+    fun gsmHoppingTimeslots() {
+        // EDGE hopping over 26 and 96 (efira-96): the hopping rows carry their frequencies, the others none.
+        val stats = DiagStats.parse(JSONObject(
+            """{"carriers":[],"gsm":{"v":1,"ci":19.8,"chans":[[26,4,-84.2,19.8],[96,5,-83.5,19.8],[26,6,-83.3,19.7]],""" +
+                """"chan_hops":[[26,96],null,[26,96]]}}""",
+        ))
+        val channels = stats.gsm!!.channels
+        assertEquals(listOf(listOf(26, 96), null, listOf(26, 96)), channels.map { it.hopping })
+        assertEquals(GsmTimeslotChannel(96, 5, -83.5, 19.8), channels[1])
+        assertEquals(stats, DiagStats.parse(JSONObject(stats.toJson().toString())))
+        // Without "chan_hops" (helpers before efira-96) no row hops.
+        val plain = DiagStats.parse(JSONObject("""{"carriers":[],"gsm":{"v":1,"chans":[[26,4,-84.2,19.8]]}}"""))
+        assertEquals(null, plain.gsm!!.channels.single().hopping)
+        assertEquals(false, plain.toJson().getJSONObject("gsm").has("chan_hops"))
+    }
+
+    @Test
+    fun gsmFrequenciesOfAHoppingChannel() {
+        // efira-97 on the EDGE packets: 26 and 96 on TS 6 and 7 (mask 192), TS 5 silent and left out.
+        val stats = DiagStats.parse(JSONObject(
+            """{"carriers":[],"gsm":{"v":1,"ci":19.1,"chans":[[26,6,-73.8,18.7],[26,7,-73.7,19.5]],"chan_hops":[[26,96],[26,96]],""" +
+                """"freqs":[[26,192,-72.2,18.5],[96,192,-74.5,null]]}}""",
+        ))
+        assertEquals(listOf(GsmFrequency(26, 192, -72.2, 18.5), GsmFrequency(96, 192, -74.5, null)), stats.gsm!!.frequencies)
+        assertEquals(stats, DiagStats.parse(JSONObject(stats.toJson().toString())))
+        assertEquals(emptyList<GsmFrequency>(), DiagStats.parse(JSONObject("""{"carriers":[],"gsm":{"v":1,"ci":19.1}}""")).gsm!!.frequencies)
     }
 
     @Test
@@ -254,6 +358,10 @@ class DiagStatsTest {
         val pcell = nr(0, true, ulPower = 17.0, phy = 154.16, grants = 397.0, rbs = 203.0, dlRbs = 200.0, dlGrants = 1000.0)
         val scell = nr(1, false, ulPower = 12.3, phy = 38.13, grants = 531.0, rbs = 37.0, dlRbs = 50.0, dlGrants = 600.0)
         assertEquals(9.0, pcell.ulPowerHeadroom!!, 1e-9)
+        // FR2's limits are radiated power: none from PUSCH power, only the phone's own report.
+        val fr2 = scell.copy(band = 257, ulPowerLimit = 3.0)
+        assertNull(fr2.ulPowerHeadroom)
+        assertEquals(5.0, fr2.copy(ulHeadroom = 5.0).ulPowerHeadroom!!, 1e-9)
         assertEquals(1912.87, pcell.ulTpPrb!!, 0.01)
         assertEquals(1940.75, scell.ulTpPrb!!, 0.01)
         assertEquals(108.02, nrGrantRbs(listOf(pcell, scell), uplink = true)!!, 0.01)
@@ -323,5 +431,20 @@ class DiagStatsTest {
         assertEquals(com.efira.app.modem.ImsVoice.NR, DiagStats.parse(JSONObject("""{"carriers":[],"rtp_rat":3}""")).callLink?.access)
         // A number the modem does not use names nothing.
         assertNull(DiagStats.parse(JSONObject("""{"carriers":[],"rtp_rat":7}""")).callLink)
+    }
+
+    /** 5G-A 6Rx NR carrier (efira-112, 0xB97F 3.3 + 0xB887): six receiver chains survive parsing and log round trip. */
+    @Test
+    fun sixReceiveChainsOnNrComeBack() {
+        val stats = DiagStats.parse(JSONObject(
+            """{"ok":true,"ms":1000,"carriers":[],"nr":[{"cc":0,"pcell":true,"pci":651,"arfcn":641760,"band":78,"bw":90,"scs":30,""" +
+                """"rsrp":-103.50,"sinr":12.50,"rsrp_rx":[-106.50,-107.50,-108.50,-109.50,null,-111.50],""" +
+                """"sinr_rx":[7.50,8.50,9.50,10.50,null,12.50],"rx":6}]}""",
+        ))
+        val nr = stats.nr.single()
+        assertEquals(6, nr.rxAntennas)
+        assertEquals(listOf(-106.5, -107.5, -108.5, -109.5, null, -111.5), nr.rsrpRx)
+        assertEquals(listOf(7.5, 8.5, 9.5, 10.5, null, 12.5), nr.sinrRx)
+        assertEquals(stats, DiagStats.parse(JSONObject(stats.toJson().toString())))
     }
 }

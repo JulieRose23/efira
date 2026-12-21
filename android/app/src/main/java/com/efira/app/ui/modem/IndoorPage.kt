@@ -409,6 +409,7 @@ internal fun rememberIndoorUi(
     metric: TrackMetric,
     legends: Legends,
     nsaLeg: Boolean,
+    nrOnly: Boolean = false,
 ): IndoorUi {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -429,7 +430,7 @@ internal fun rememberIndoorUi(
         if (live && indoor.plan == null) (ui.current ?: ui.walks.lastOrNull())?.plan?.let { indoor.plan = it }
     }
     val walk = ui.walk
-    LaunchedEffect(session, walk, slot, metric, legends, nsaLeg, noData, if (live) revision else 0L) {
+    LaunchedEffect(session, walk, slot, metric, legends, nsaLeg, nrOnly, noData, if (live) revision else 0L) {
         val source = session
         if (walk == null || source == null || walk.pins.size < 2) {
             ui.dots = emptyList()
@@ -452,7 +453,8 @@ internal fun rememberIndoorUi(
                 val key = LegendKey.of(levelOf(metric), rat)
                 return legends.of(key).color(value, betterUp = !key.level.worseUp).toArgb()
             }
-            walk.dots(samples, ::colorOf) to order.keys.toList()
+            // Cells are ordered over every reading, so their colours stay put when NR-only hides some dots.
+            walk.dots(if (nrOnly) samples.filter(ModemTrack::hasNr) else samples, ::colorOf) to order.keys.toList()
         }
         ui.dots = found
         ui.walkCells = cells

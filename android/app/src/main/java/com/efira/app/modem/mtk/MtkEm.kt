@@ -9,7 +9,7 @@ import org.json.JSONObject
  * - EM_EL1_STATUS_IND, L1's report per LTE carrier: band, PCI, EARFCN, bandwidth (100 kHz steps), CRS ports and
  *   transmission mode in cell_info[k]; levels per RX, CQI per codeword, rank, MCS, RBs, blocks, BLER (%), modulation
  *   (1 QPSK, 2 16QAM, 3 64QAM, 5 256QAM), PMI and rates in dl_info[k]; uplink powers (dBm), MCS, RBs, BLER,
- *   modulation, rate and TX antenna in ul_info[k]. About once a second, for the SIM whose radio is on.
+ *   modulation and rate in ul_info[k]. About once a second, for the SIM whose radio is on.
  * - EM_ERRC_MOB_MEAS_INTRARAT_INFO_IND, RRC measurements: the serving cell and LTE neighbours on its own and other
  *   EARFCNs, RSRP / RSRQ / SNR in 0.25 dB. Every 5 s or so.
  * - EM_ERRC_SERVING_INFO_IND: cell identity (ECI), tracking area, uplink EARFCN; on change.
@@ -85,7 +85,7 @@ object MtkEm {
         val bytes: Long?, val mcs: Int?, val rbs: Int?, val bler: Int?, val modulation: String?,
         /** Mean PUSCH, PUCCH, SRS and PRACH transmit power, dBm. */
         val pusch: Int?, val pucch: Int?, val srs: Int?, val prach: Int?,
-        val antenna: Int?, val hopping: Int?, val powerHeadroom: Int?,
+        val hopping: Int?, val powerHeadroom: Int?,
     )
 
     /** An LTE cell RRC measured beside the serving one; levels in dB(m). */
@@ -176,7 +176,6 @@ object MtkEm {
             pucch = power("$ul.pucch_tx_power_ave"),
             srs = power("$ul.srs_tx_power_ave"),
             prach = power("$ul.prach_tx_power_ave"),
-            antenna = short("$ul.tx_ant", 0..7),
             hopping = layout.unsigned(bytes, "$ul.hop_en")?.toInt()?.takeIf { it in 0..1 },
             powerHeadroom = short("$ul.phr", -23..40),
         )
@@ -436,7 +435,6 @@ object MtkEm {
                 up.pucch?.let { o.put("ul_pucch", it.toDouble()) }
                 up.bler?.let { o.put("ul_bler", it.toDouble()) }
                 up.hopping?.let { o.put("ul_hop", it) }
-                up.antenna?.let { o.put("ul_ant", it) }
             }
             list.put(o)
         }

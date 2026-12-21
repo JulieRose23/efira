@@ -278,6 +278,91 @@ class QmiForcingTest {
     }
 
     @Test
+    fun noTdScdmaIsReadOrWritten() {
+        // A capability reply with TD-SCDMA bands (0x11): nothing of them is read, and opening all bands asks for none.
+        val withTds = QmiHardware.of(answer(0x0045, done + value(0x01, "8001e80e00000200") + value(0x10, "0500000000000000") + value(0x11, "2100000000000000")))!!
+        assertEquals(setOf(BandFamily.GSM, BandFamily.WCDMA, BandFamily.LTE), BandFamily.entries.filterTo(HashSet()) { withTds.bands(it).isNotEmpty() })
+        val all = QmiForcing.allBands(withTds, null).map { it.wire }
+        assertEquals(2, all.size)
+        assertTrue(all.none { it.startsWith("0033:170100011d") })
+        // A technology write carries no TD-SCDMA bit (0x20).
+        assertEquals("0033:170100011102001000", QmiForcing.technologies(setOf(Rat.LTE)).wire)
+    }
+
+    @Test
+    fun cdmaBandClassesAreTheServicesBits() {
+        // Bit 15 is BC11, 18 GSM 750 (no CDMA band), 29 BC14, 31 BC15.
+        assertEquals(setOf(11, 14, 15), LegacyBands.bands(BandFamily.CDMA, (1L shl 15) or (1L shl 18) or (1L shl 29) or (1L shl 31)))
+        assertEquals(setOf(2, 8, 9, 12, 16, 17, 18, 19), LegacyBands.bands(BandFamily.CDMA, (1L shl 3) or (0xFL shl 56) or (1L shl 12) or (1L shl 13) or (1L shl 28)))
+        // BC0, GSM 900 (two bits each) and WCDMA B1: BC15 replaces BC0, the GSM and WCDMA bits stay.
+        val word = 0x3L or 0x300L or (1L shl 22)
+        assertEquals(0x300L or (1L shl 22) or (1L shl 31), LegacyBands.with(BandFamily.CDMA, word, setOf(15)))
+    }
+
+    @Test
+    fun cdmaChoicesOnlyWhereTheModemHasThem() {
+        fun forcing(technologies: String, legacy: Long, nr: Set<Int> = emptySet()): com.efira.app.modem.Forcing {
+            val word = (0 until 8).joinToString("") { "%02x".format((legacy ushr (8 * it)) and 0xFF) }
+            val selection = answer(0x0034, done + value(0x11, technologies) + value(0x12, word) + value(0x15, "0500000000000000"))
+            return QmiHeld(QmiSelection.of(selection), QmiHardware(legacy, setOf(1, 3), nr), emptyList(), null, null).forcing()!!
+        }
+        val gsmWcdma = 0x300L or (1L shl 22)
+        // CDMA bands listed, CDMA not among the technologies: neither the chips nor the band row.
+        val off = forcing("1c00", gsmWcdma or 0x3L)
+        assertEquals(setOf(Rat.GSM, Rat.WCDMA, Rat.LTE), off.available)
+        assertFalse(BandFamily.CDMA in off.families)
+        // CDMA among them: both chips and the row.
+        val on = forcing("1f00", gsmWcdma or 0x3L)
+        assertEquals(setOf(Rat.CDMA, Rat.EVDO, Rat.GSM, Rat.WCDMA, Rat.LTE), on.available)
+        assertTrue(BandFamily.CDMA in on.families)
+        assertEquals(on.technologies, on.shownTechnologies)
+        // CDMA bits in the preference of a modem without CDMA bands: not listed, as no chip offers them.
+        val none = forcing("1f00", gsmWcdma)
+        assertEquals(setOf(Rat.CDMA, Rat.EVDO, Rat.GSM, Rat.WCDMA, Rat.LTE), none.technologies)
+        assertEquals(setOf(Rat.GSM, Rat.WCDMA, Rat.LTE), none.shownTechnologies)
+        assertFalse(BandFamily.CDMA in none.families)
+        // The same preference on a modem with NR bands holds NR off: the summary names the rest, not CDMA or 1xEV.
+        val nrOff = forcing("1f00", gsmWcdma, nr = setOf(78))
+        assertTrue(nrOff.technologiesForced)
+        assertEquals("GSM, UMTS, LTE", nrOff.summary().substringBefore(" · "))
+    }
+
+    @Test
+    fun requestsAreNamed() {
+        fun name(request: QmiRequest) = QmiForcing.name(request)
+        assertEquals("Network type", name(QmiForcing.technologies(setOf(Rat.LTE, Rat.NR))))
+        assertEquals("GSM/WCDMA bands", name(QmiForcing.legacyBands(hardware.legacy)))
+        assertEquals("LTE bands", name(QmiForcing.lteBands(setOf(3, 7))))
+        assertEquals("LTE bands", name(QmiForcing.lteBands(setOf(3, 66))))
+        assertEquals("NR bands", name(QmiForcing.nrBands(BandFamily.NR, setOf(78))))
+        assertEquals("NR SA bands", name(QmiForcing.nrBands(BandFamily.NR_SA, setOf(78))))
+        assertEquals("NR NSA bands", name(QmiForcing.nrBands(BandFamily.NR_NSA, setOf(78))))
+        assertEquals("NR mode", name(QmiForcing.mode(NrMode.SA)))
+        assertEquals("PLMN lock", name(QmiForcing.network(null)))
+        assertEquals("PLMN lock", name(QmiForcing.network(ForcingCommand.LockPlmn(310, 30, 3))))
+        assertEquals("Usage setting", name(QmiForcing.usage(UsageSetting.DATA)))
+        // A value this list does not know, or none past the duration.
+        assertEquals("Selection preference", name(qmiRequest(0x0033) { value(0x17) { u8(1) }; value(0x99) { u8(0) } }))
+        assertEquals("Selection preference", name(qmiRequest(0x0033) { value(0x17) { u8(1) } }))
+        assertEquals("LTE cell lock", name(QmiForcing.lteLock(0, emptyList())))
+        assertEquals("NR cell lock", name(QmiForcing.NR_RELEASE))
+        assertEquals("NAS 0x00DE", name(QmiForcing.barNr(262, 1, false, 30_000)))
+    }
+
+    @Test
+    fun whatIsRefusedForGood() {
+        fun refusal(error: Int) = QmiPipe.Answer(hexToBytes("020100330007000204000100" + "%02x00".format(error)), null, null)
+        for (error in listOf(1, 17, 25, 48, 58, 71, 94)) assertTrue("$error", QmiForcing.refusedForGood(refusal(error)))
+        // Busy, no effect, the radio on: not for good.
+        for (error in listOf(3, QMI_NO_EFFECT, QMI_INCOMPATIBLE_STATE)) assertFalse("$error", QmiForcing.refusedForGood(refusal(error)))
+        assertFalse(QmiForcing.refusedForGood(QmiPipe.Answer(hexToBytes("0201003300070002040000000000"), null, null)))
+        assertFalse(QmiForcing.refusedForGood(QmiPipe.Answer(null, null, "timeout")))
+        // Only a lasting answer about the NR lists is saved, and that stays the modem's "no such list" (17) alone.
+        assertTrue(QmiForcing.lasting(refusal(17)))
+        assertFalse(QmiForcing.lasting(refusal(58)))
+    }
+
+    @Test
     fun clearingWritesOnlyWhatIsHeld() {
         val free = held().forcing()!!
         assertTrue(wires(ForcingCommand.ClearAll(free)).isEmpty())
@@ -459,5 +544,58 @@ class QmiForcingTest {
         assertEquals("no answer from the modem (timeout)", QmiForcing.failure(silent))
         assertFalse(QmiForcing.refused(silent))
         assertFalse(QmiForcing.noEffect(silent))
+    }
+
+    // ── Changes heard in a recorded exchange ──
+
+    /** One message as the log keeps it: control byte, transaction, message, values. */
+    private fun message(control: Int, transaction: Int, message: Int, values: String): ByteArray {
+        val body = hexToBytes(values)
+        return byteArrayOf(control.toByte(), transaction.toByte(), 0, message.toByte(), (message shr 8).toByte(), body.size.toByte(), (body.size shr 8).toByte()) + body
+    }
+
+    /** A selection answer's values: the LTE bands and both NR lists of [reply], in the order the modem sends them. */
+    private fun values(reply: QmiReply) = reply.values.entries.joinToString("") { (type, bytes) -> value(type, bytes.toHex()) }
+
+    private fun QmiChanges.asks(values: String, answer: String = done): List<String> {
+        assertEquals(emptyList<String>(), heard(QmiService.NAS, message(0, 9, 0x0033, value(0x17, "01") + values)))
+        return heard(QmiService.NAS, message(2, 9, 0x0033, answer))
+    }
+
+    @Test
+    fun aRecordedChangeIsTheCommandThatMadeIt() {
+        val changes = QmiChanges()
+        changes.heard(QmiService.DMS, message(2, 1, 0x0045, values(capability)))
+        changes.heard(QmiService.NAS, message(2, 2, 0x0034, values(selection1)))
+        // Requests a recorder sent, byte for byte.
+        assertEquals(listOf("LTE bands 20"), changes.asks(value(0x15, "0000080000000000")))
+        assertEquals(listOf("LTE bands 1, 20"), changes.asks(value(0x15, "0100080000000000")))
+        assertEquals(listOf("Network type NR"), changes.asks(value(0x11, "4000")))
+        assertEquals(listOf("Network type LTE + NR"), changes.asks(value(0x11, "5000")))
+        assertEquals(listOf("GSM bands none", "WCDMA bands all"), changes.asks(value(0x12, "0000c00e00000210")))
+        assertEquals(listOf("GSM bands none", "WCDMA bands 8, 19"), changes.asks(value(0x12, "0000000000000210")))
+        assertEquals(listOf("NR SA"), changes.asks(value(0x2E, "02000000")))
+        assertNull(changes.sim)
+        changes.heard(QmiService.NAS, message(0, 3, 0x0045, value(0x01, "01")))
+        assertEquals(1, changes.sim)
+    }
+
+    @Test
+    fun aRecordedChangeSaysOnlyWhatChanged() {
+        val changes = QmiChanges()
+        changes.heard(QmiService.DMS, message(2, 1, 0x0045, values(capability)))
+        changes.heard(QmiService.NAS, message(2, 2, 0x0034, values(selection1)))
+        val lte = value(0x24, selection1.value(0x23)!!.toHex())
+        val nr = value(0x2B, "93000809a0810000021400" + "00".repeat(53))
+        assertEquals(emptyList<String>(), changes.asks(lte))
+        assertEquals(listOf("NR bands 1, 2, 5, 8, 20, 25, 28, 38, 40, 41, 48, 66, 75, 77"), changes.asks(lte + nr))
+        // Every band the modem has, whatever else is named with them.
+        changes.heard(QmiService.NAS, message(2, 2, 0x0034, values(selection2)))
+        assertEquals(listOf("LTE bands all"), changes.asks(lte))
+        assertEquals(listOf("LTE bands 7 — the modem refused (QMI error 57)"), changes.asks(value(0x15, "4000000000000000"), "02040001003900"))
+        // An answer to a request not heard, a message cut short, another service's.
+        assertEquals(emptyList<String>(), changes.heard(QmiService.NAS, message(2, 77, 0x0033, done)))
+        assertEquals(emptyList<String>(), changes.heard(QmiService.NAS, byteArrayOf(0, 1)))
+        assertEquals(emptyList<String>(), changes.heard(QmiService.DMS, message(2, 9, 0x0033, done)))
     }
 }

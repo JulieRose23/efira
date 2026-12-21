@@ -6,6 +6,8 @@ import com.efira.app.modem.mtk.MtkRach
 import com.efira.app.modem.mtk.MtkSignal
 import com.efira.app.modem.qc.DiagEvent
 import com.efira.app.modem.qc.DiagEvents
+import com.efira.app.modem.qc.ImsCallLogs
+import com.efira.app.modem.qc.ImsCallState
 import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
@@ -41,6 +43,7 @@ internal class SignalMask(private val decoder: MessageDecoder, private val known
             if (ShellLogs.isShell(raw.code)) return null
             val whole = if (ownCode(raw.code)) raw else stream.next(raw) ?: return null
             val log = runCatching { QcDecode.log(whole, shannon = shannon) }.getOrNull() ?: return null
+            if (log is L3Message && stream.twin(log)) return null
             return Heard(whole, log)
         }
     }
@@ -48,7 +51,7 @@ internal class SignalMask(private val decoder: MessageDecoder, private val known
     /** Adds the identities [heard] names to [known]. */
     fun learn(heard: Heard) {
         val message = heard.log as? L3Message ?: return
-        if (message.asnType == L3.MIB_LOG_TYPE) return
+        if (message.asnType == L3.MIB_LOG_TYPE || message.asnType == MtkSignal.PAGING_EVENT) return
         if (message.layer == L3Layer.SIP) return SipMask.learn(String(message.pdu, Charsets.UTF_8), known)
         // Pagings name other phones too (thousands in a drive): masked like the phone's own, but not searched for.
         val paging = message.uplink == false && message.name.startsWith("Paging")
@@ -61,6 +64,8 @@ internal class SignalMask(private val decoder: MessageDecoder, private val known
         val out = when (val log = heard.log) {
             is RachLog -> AccessMask.rach(raw, log, mask)
             is DiagEvent -> AccessMask.event(raw, log, mask)
+            // States, causes and the Reason text: no identities.
+            is ImsCallState -> raw
             is L3Message -> message(raw, log, mask)?.let { QcLogRaw(raw.number, raw.at, raw.sim, raw.code, it) }
             else -> null
         }
@@ -68,12 +73,16 @@ internal class SignalMask(private val decoder: MessageDecoder, private val known
     }
 
     private fun message(raw: QcLogRaw, message: L3Message, mask: IdMask): ByteArray? {
+        // The modem's own word of a paging: whether and by which kind of identity. Only the bytes laid out are kept.
+        if (message.asnType == MtkSignal.PAGING_EVENT) return MtkSignal.barePaging(raw.payload)
         if (message.asnType == L3.MIB_LOG_TYPE) return L3.bareMib(raw.payload) { mask.code(Rat.LTE, it) }
         if (message.layer == L3Layer.SIP) return sip(raw, SipMask.masked(String(message.pdu, Charsets.UTF_8), mask) ?: return null, mask)
         val nas = NasMask.kind(message.layer)
         val body = message.pdu.copyOf(if (nas != null) NasMask.length(message.pdu, nas, message.uplink) else message.pdu.size)
         if (!walk(message, Masking(body, mask))) return null
-        return head(raw, message, body.size, mask)?.plus(body)
+        // The security header the message was logged under, its MAC and sequence number zeroed as in an integrity-only one.
+        val security = message.security?.let { it.copyOf().apply { fill(0, size - 5, size) } } ?: ByteArray(0)
+        return head(raw, message, security.size + body.size, mask)?.plus(security)?.plus(body)
     }
 
     private fun walk(message: L3Message, work: Work): Boolean = when (message.layer) {
@@ -92,8 +101,8 @@ internal class SignalMask(private val decoder: MessageDecoder, private val known
         return when {
             code == L3.LTE_RRC || code == L3.NR_RRC -> L3.bareHeader(code, p) { mask.code(if (code == L3.LTE_RRC) Rat.LTE else Rat.NR, it) }
             // Log version and the modem's protocol release.
-            code in L3.LTE_ESM_IN..L3.LTE_ESM_OUT || code in L3.LTE_EMM_IN..L3.LTE_EMM_OUT -> p.copyOf(L3.LTE_NAS_HEAD)
-            code in L3.NR_SM_IN..L3.NR_SM_OUT || code in L3.NR_MM_IN..L3.NR_MM_OUT -> p.copyOf(L3.NR_NAS_HEAD)
+            code in L3.LTE_ESM_PROT_IN..L3.LTE_ESM_OUT || code in L3.LTE_EMM_PROT_IN..L3.LTE_EMM_OUT -> p.copyOf(L3.LTE_NAS_HEAD)
+            code in L3.NR_SM_IN..L3.NR_SM_OUT || code in L3.NR_MM_PROT_IN..L3.NR_MM_OUT -> p.copyOf(L3.NR_NAS_HEAD)
             code == L3.GSM_RR_LOG || code == L3.GPRS_MAC_LOG -> byteArrayOf(p[0], p[1], length.toByte())
             code == L3.GPRS_NAS_LOG -> byteArrayOf(p[0], p[1], length.toByte(), (length shr 8).toByte())
             code == L3.UMTS_NAS_LOG -> byteArrayOf(p[0], length.toByte(), (length shr 8).toByte(), 0, 0)
@@ -154,11 +163,11 @@ internal class SignalMask(private val decoder: MessageDecoder, private val known
         val heard = Hearing().of(raw) ?: return "signalling of another kind"
         when (val log = heard.log) {
             is RachLog -> if (raw.code in RachLogs.NR_MAC_TRIGGER..RachLogs.NR_MAC_ATTEMPT || raw.code in LTE_RACH) return "the modem's own random access"
-            is DiagEvent -> Unit
+            is DiagEvent, is ImsCallState -> Unit
             is L3Message -> {
                 if (log.layer == L3Layer.SIP) {
                     SipMask.leak(String(log.pdu, Charsets.UTF_8))?.let { return it }
-                } else if (log.asnType != L3.MIB_LOG_TYPE) {
+                } else if (log.asnType != L3.MIB_LOG_TYPE && log.asnType != MtkSignal.PAGING_EVENT) {
                     val looking = Looking(log.pdu, known)
                     if (!walk(log, looking)) return "a message that does not decode"
                     looking.found?.let { return it }
@@ -170,10 +179,14 @@ internal class SignalMask(private val decoder: MessageDecoder, private val known
     }
 
     companion object {
-        private val LTE_RACH = setOf(RachLogs.MAC_TRIGGER, RachLogs.MAC_ATTEMPT, RachLogs.ML1_MSG1, RachLogs.ML1_MSG2, RachLogs.ML1_MSG3, RachLogs.ML1_MSG4)
+        private val LTE_RACH = setOf(
+            RachLogs.MAC_TRIGGER, RachLogs.MAC_ATTEMPT, RachLogs.ML1_MSG1, RachLogs.ML1_MSG2, RachLogs.ML1_MSG3, RachLogs.ML1_MSG4,
+            RachLogs.NB_ML1_MSG1, RachLogs.NB_ML1_MSG2, RachLogs.NB_ML1_MSG3, RachLogs.NB_ML1_MSG4,
+        )
 
         /** A log under one of the app's own codes, decoded on its own (QcDecode.log). */
-        private fun ownCode(code: Int) = MtkRach.isRach(code) || MtkSignal.isSignal(code) || code == DiagEvents.CODE || code != L3.UMTS_NAS_LOG && SdmRaw.isSignal(code)
+        private fun ownCode(code: Int) = MtkRach.isRach(code) || MtkSignal.isSignal(code) || code == DiagEvents.CODE ||
+            code == ImsCallLogs.CODE || code != L3.UMTS_NAS_LOG && SdmRaw.isSignal(code)
     }
 }
 

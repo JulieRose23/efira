@@ -1,6 +1,10 @@
 package com.efira.app.ui.modem
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -9,22 +13,31 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
@@ -32,10 +45,13 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextMeasurer
@@ -47,8 +63,12 @@ import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.efira.app.R
+import com.efira.app.ui.components.AppIcon
+import com.efira.app.ui.components.pressable
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 import kotlin.math.roundToInt
@@ -62,9 +82,10 @@ private const val MATCHES_MAX = 5000
 
 /**
  * A line of message text: fields or bytes in monospace, or a section heading (the bytes). [flat]: a line without
- * nesting (SIP: one header per line), which wraps whenever it is wider than the window.
+ * nesting (SIP: one header per line), which wraps whenever it is wider than the window. [folds]: a heading that folds
+ * every line below it.
  */
-internal class DocLine(val text: String, val heading: Boolean = false, val flat: Boolean = false)
+internal class DocLine(val text: String, val heading: Boolean = false, val flat: Boolean = false, val folds: Boolean = false)
 
 /** A match of the query: the line and the character range within it. */
 internal class TextMatch(val line: Int, val start: Int, val end: Int)
@@ -94,6 +115,33 @@ private val BASE_LINE = 16.sp
  * a fraction.
  */
 private fun Density.lineHeight(zoom: Float): Int = (BASE_LINE * zoom).roundToPx().coerceAtLeast(1)
+
+/** Rows a folding heading takes: 48 dp at default zoom, a full touch target. */
+private const val FOLD_ROWS = 3
+/** Rows a non-folding heading takes: 32 dp at default zoom, for long-press hit area and press tint insets. */
+private const val HEADING_ROWS = 2
+private const val FOLD_MS = 240
+
+/**
+ * The lines below a folding heading. While they move, only the [span] px of them that fit the window are laid out,
+ * uncovered from the top; the rest come and go out of view.
+ */
+@Stable
+private class Fold(open: Boolean) {
+    val shown = Animatable(if (open) 1f else 0f)
+    var span by mutableIntStateOf(0)
+
+    /** How many of the [all] lines are in the list. */
+    fun count(all: Int, lineHeight: Int): Int = when {
+        shown.value >= 1f -> all
+        shown.value <= 0f -> 0
+        else -> ((span + lineHeight - 1) / lineHeight).coerceIn(0, all)
+    }
+
+    /** Height of line [nth], px. */
+    fun height(nth: Int, lineHeight: Int): Int =
+        if (shown.value >= 1f) lineHeight else ((span * shown.value).roundToInt() - nth * lineHeight).coerceIn(0, lineHeight)
+}
 
 /** The monospace style for fields and bytes at [zoom]. */
 private fun monoAt(zoom: Float): TextStyle = AppType.monoSm.copy(fontWeight = FontWeight(400), fontSize = BASE_SIZE * zoom, lineHeight = BASE_LINE * zoom)
@@ -129,7 +177,10 @@ private fun Density.wrapStyle(style: TextStyle, lineHeight: Int): TextStyle = st
     lineBreak = LineBreak.Simple,
 )
 
-/** Each line's first row from the top: one row per line, more for wrapped ones ([before] null: nothing wraps). */
+/**
+ * Each line's first row from the top: one row per line, more for wrapped ones and a folding heading ([before] null: one
+ * each).
+ */
 private class Rows(private val before: IntArray?, private val count: Int) {
     fun start(index: Int): Int = before?.get(index.coerceIn(0, count)) ?: index.coerceIn(0, count)
     fun rows(index: Int): Int = start(index + 1) - start(index)
@@ -155,15 +206,17 @@ private class Rows(private val before: IntArray?, private val count: Int) {
  */
 private class RowCounter(private val lines: List<DocLine>, private val width: Int, private val measurer: TextMeasurer, private val density: Density) {
     private val wrapped = lines.indices.filter { wraps(lines[it]) }
+    private val headings = lines.indices.filter { lines[it].heading }
     private val known = LinkedHashMap<Float, Rows>()
 
     fun wraps(index: Int): Boolean = wrapped.isNotEmpty() && wrapped.binarySearch(index) >= 0
 
     fun at(zoom: Float): Rows {
-        if (wrapped.isEmpty()) return Rows(null, lines.size)
+        if (wrapped.isEmpty() && headings.isEmpty()) return Rows(null, lines.size)
         known[zoom]?.let { return it }
         val wrapStyle = density.wrapStyle(monoAt(zoom), density.lineHeight(zoom))
         val counts = HashMap<Int, Int>()
+        for (index in headings) counts[index] = if (lines[index].folds) FOLD_ROWS else HEADING_ROWS
         for (index in wrapped) counts[index] = measure(lines[index].text, wrapStyle).lineCount
         val before = IntArray(lines.size + 1)
         for (index in lines.indices) before[index + 1] = before[index] + (counts[index] ?: 1)
@@ -191,6 +244,9 @@ private fun Rows.place(target: Float, lineHeight: Int): Pair<Int, Int> {
  * Lines with long values ([wraps]) wrap at the window width, the value continuing from the left edge, and stay put on
  * sideways scroll; copied, they come out without the breaks. SIP lines ([DocLine.flat]) all wrap where they don't fit,
  * so SIP text never scrolls sideways (its bytes may).
+ *
+ * The lines under a folding heading ([DocLine.folds]) are in the list only while [open]; a tap on it asks [onOpen].
+ * Holding a heading ([DocLine.heading]) invokes [onHoldHeading]. [matches] must then be of the shown lines.
  */
 @Composable
 internal fun MessageText(
@@ -200,6 +256,9 @@ internal fun MessageText(
     matches: List<TextMatch>,
     current: Int,
     reveal: Int,
+    open: Boolean,
+    onOpen: (Boolean) -> Unit,
+    onHoldHeading: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = appColors
@@ -217,27 +276,47 @@ internal fun MessageText(
     val lineHeight = density.lineHeight(live)
     val wrapStyle = density.wrapStyle(style, lineHeight)
     val pad = with(density) { PAD.roundToPx() }
+    val foldAt = remember(lines) { lines.indexOfFirst { it.folds } }
+    val fold = remember { Fold(open) }
     // Text width from the longest lines, measured (monospace, but non-Latin glyphs may differ); wrapped lines take the
-    // window width.
-    val longest = remember(lines) { lines.filter { !it.heading && !wraps(it) }.sortedByDescending { it.text.length }.take(3).map { it.text } }
-    val textWidth = remember(longest, style) { longest.maxOfOrNull { measurer.measure(it, style, softWrap = false, maxLines = 1).size.width } ?: 0 }
+    // window width. Apart for the lines that always show and those that fold.
+    val longest = remember(lines) {
+        val kept = if (foldAt < 0) lines.size else foldAt
+        listOf(lines.subList(0, kept), lines.subList(kept, lines.size)).map { part ->
+            part.filter { !it.heading && !wraps(it) }.sortedByDescending { it.text.length }.take(3).map { it.text }
+        }
+    }
+    val (keptWidth, foldWidth) = remember(longest, style) {
+        longest.map { part -> part.maxOfOrNull { measurer.measure(it, style, softWrap = false, maxLines = 1).size.width } ?: 0 }
+    }
     val byLine = remember(matches) { matches.indices.groupBy { matches[it].line } }
     val other = SpanStyle(background = colors.amber.copy(alpha = if (colors.isDark) 0.38f else 0.32f))
     val chosen = SpanStyle(background = colors.amber, color = Color.Black)
 
     BoxWithConstraints(modifier.fillMaxWidth().clipToBounds().background(colors.foreground.copy(alpha = 0.05f), RoundedCornerShape(10.dp))) {
         val viewport = constraints.maxWidth
+        val tallest = if (constraints.hasBoundedHeight) constraints.maxHeight else Int.MAX_VALUE / 2
         val wrapWidth = (viewport - 2 * pad).coerceAtLeast(1)
         // Lines change once the fields are decoded (bytes come first), so gestures and drawing read them fresh.
         val rowCounter by rememberUpdatedState(remember(lines, wrapWidth, measurer, density) { RowCounter(lines, wrapWidth, measurer, density) })
         val rows = rowCounter.at(live)
-        val maxScrollX = (textWidth + 2 * pad - viewport).coerceAtLeast(0).toFloat()
-        val maxX by rememberUpdatedState(maxScrollX)
-        val widthAtOne by rememberUpdatedState(if (live > 0f) textWidth / live else 0f)
-        LaunchedEffect(maxScrollX) { if (scrollX > maxScrollX) scrollX = maxScrollX }
+        val fullWidth = maxOf(keptWidth, foldWidth)
+        val foldedMaxX by rememberUpdatedState((keptWidth + 2 * pad - viewport).coerceAtLeast(0).toFloat())
+        val openMaxX by rememberUpdatedState((fullWidth + 2 * pad - viewport).coerceAtLeast(0).toFloat())
+        // Moves with the fold, so text scrolled sideways for the long folding lines slides back instead of jumping.
+        fun maxX(): Float = foldedMaxX + (openMaxX - foldedMaxX) * fold.shown.value
+        val widthAtOne by rememberUpdatedState(if (live > 0f) (if (open) fullWidth else keptWidth) / live else 0f)
+        LaunchedEffect(foldedMaxX, openMaxX) { if (scrollX > maxX()) scrollX = maxX() }
+        val foldLine by rememberUpdatedState(foldAt)
+        // Rows shown, folding lines by how far they are open, so the scrollbar's thumb changes length smoothly.
+        fun shownRows(of: Rows): Float {
+            if (foldLine < 0) return of.total.toFloat()
+            val kept = of.start(foldLine + 1)
+            return kept + (of.total - kept) * fold.shown.value
+        }
         val horizontal = rememberScrollableState { delta ->
             val before = scrollX
-            scrollX = (before - delta).coerceIn(0f, maxX)
+            scrollX = (before - delta).coerceIn(0f, maxX())
             before - scrollX
         }
 
@@ -253,7 +332,7 @@ internal fun MessageText(
             val newRows = rowCounter.at(new)
             val scrolled = oldRows.start(list.firstVisibleItemIndex) * oldLine + list.firstVisibleItemScrollOffset
             val at = (scrolled + centroid.y - pad) / oldLine
-            val inside = at.coerceIn(0f, oldRows.total.toFloat())
+            val inside = at.coerceIn(0f, shownRows(oldRows))
             val line = oldRows.lineAt(inside.toInt())
             val into = ((inside - oldRows.start(line)) / oldRows.rows(line).coerceAtLeast(1)).coerceIn(0f, 1f)
             val newAt = newRows.start(line) + into * newRows.rows(line) + (at - inside)
@@ -281,13 +360,13 @@ internal fun MessageText(
         }
         fun downThumb(height: Float): Thumb? {
             val line = density.lineHeight(live)
-            val across = maxX > 0f
+            val across = maxX() > 0f
             val now = rowCounter.at(live)
-            return thumb(height, now.total * line + 2f * pad, (now.start(list.firstVisibleItemIndex) * line + list.firstVisibleItemScrollOffset).toFloat(), height - inset - if (across) corner else 0f)
+            return thumb(height, shownRows(now) * line + 2f * pad, (now.start(list.firstVisibleItemIndex) * line + list.firstVisibleItemScrollOffset).toFloat(), height - inset - if (across) corner else 0f)
         }
         fun acrossThumb(width: Float, height: Float): Thumb? {
-            val down = rowCounter.at(live).total * density.lineHeight(live) + 2f * pad > height
-            return thumb(width, maxX + width, scrollX, width - inset - if (down) corner else 0f)
+            val down = shownRows(rowCounter.at(live)) * density.lineHeight(live) + 2f * pad > height
+            return thumb(width, maxX() + width, scrollX, width - inset - if (down) corner else 0f)
         }
 
         val gestures = Modifier
@@ -362,12 +441,63 @@ internal fun MessageText(
                 }
             }
 
+        LaunchedEffect(open) {
+            val goal = if (open) 1f else 0f
+            if (foldAt < 0 || fold.shown.value == goal) {
+                fold.shown.snapTo(goal)
+                return@LaunchedEffect
+            }
+            val line = density.lineHeight(live)
+            val at = rowCounter.at(live)
+            val top = pad + at.start(foldAt) * line
+            val end = pad + at.start(foldAt + 1) * line
+            val all = (at.total - at.start(foldAt + 1)) * line
+            fun scrolled(): Int = at.start(list.firstVisibleItemIndex) * line + list.firstVisibleItemScrollOffset
+            // Opening near the window's bottom scrolls the lines into view as they are uncovered, with the heading going
+            // no higher than the window's middle.
+            fun follow(height: Int): Int = minOf(end + height + pad - tallest, top - tallest / 2)
+            // Turned back halfway, it goes on with the same lines.
+            if (fold.shown.value == 0f || fold.shown.value == 1f) {
+                val room = if (open) tallest - (end - maxOf(scrolled(), follow(all))) else list.layoutInfo.viewportSize.height - (end - scrolled())
+                fold.span = room.coerceIn(0, all)
+            }
+            fold.shown.animateTo(goal, tween(FOLD_MS, easing = FastOutSlowInEasing)) {
+                if (!open) return@animateTo
+                val target = follow((fold.span * value).roundToInt())
+                if (target > scrolled()) {
+                    val (index, offset) = at.place(target.toFloat(), line)
+                    list.requestScrollToItem(index, offset)
+                }
+            }
+            if (scrollX > maxX()) scrollX = maxX()
+        }
+        val count by remember(lines, foldAt, lineHeight) {
+            derivedStateOf { if (foldAt < 0) lines.size else foldAt + 1 + fold.count(lines.size - foldAt - 1, lineHeight) }
+        }
+
         // Long press selects (handles extend it across lines). Copied lines keep their breaks; a wrapped line is one
         // text, so it comes out without its visual breaks.
         SelectionContainer {
             LazyColumn(gestures.fillMaxWidth(), state = list, contentPadding = PaddingValues(vertical = PAD)) {
-                items(lines.size) { index ->
+                items(count) { index ->
                     val line = lines[index]
+                    if (line.heading) {
+                        // Excluded from SelectionContainer so long-pressing runs onHoldHeading instead of text selection.
+                        DisableSelection {
+                            SectionHeading(
+                                line.text,
+                                folds = line.folds,
+                                open = open,
+                                zoom = live,
+                                style = headingStyle,
+                                height = with(density) { (rows.rows(index) * lineHeight).toDp() },
+                                onClick = if (line.folds) ({ onOpen(!open) }) else null,
+                                onLongClick = onHoldHeading,
+                            )
+                        }
+                        return@items
+                    }
+                    val folding = foldAt in 0 until index
                     val wrapped = rowCounter.wraps(index)
                     val marks = byLine[index]
                     val text = if (marks == null) AnnotatedString(line.text) else buildAnnotatedString {
@@ -376,15 +506,14 @@ internal fun MessageText(
                     }
                     Text(
                         text,
-                        style = when {
-                            line.heading -> headingStyle
-                            wrapped -> wrapStyle
-                            else -> style
-                        },
-                        color = if (line.heading) colors.mutedForeground else colors.foreground,
+                        style = if (wrapped) wrapStyle else style,
+                        color = colors.foreground,
                         softWrap = wrapped,
                         maxLines = if (wrapped) Int.MAX_VALUE else 1,
-                        modifier = Modifier.layout { measurable, constraints ->
+                        modifier = (if (!folding) Modifier else Modifier.graphicsLayer {
+                            alpha = fold.shown.value
+                            clip = fold.shown.value < 1f
+                        }).layout { measurable, constraints ->
                             if (wrapped) {
                                 // Window-wide, one line height per row; doesn't move sideways.
                                 val placeable = measurable.measure(Constraints(maxWidth = wrapWidth, maxHeight = constraints.maxHeight))
@@ -393,9 +522,8 @@ internal fun MessageText(
                             } else {
                                 // Line-wide; drawn shifted by the horizontal scroll (read here: no recomposition).
                                 val placeable = measurable.measure(Constraints(maxHeight = constraints.maxHeight))
-                                layout(constraints.maxWidth, lineHeight) {
-                                    val shift = if (line.heading) 0 else scrollX.coerceIn(0f, maxX).roundToInt()
-                                    placeable.place(pad - shift, (lineHeight - placeable.height) / 2)
+                                layout(constraints.maxWidth, if (folding) fold.height(index - foldAt - 1, lineHeight) else lineHeight) {
+                                    placeable.place(pad - scrollX.coerceIn(0f, maxX()).roundToInt(), (lineHeight - placeable.height) / 2)
                                 }
                             }
                         },
@@ -409,8 +537,10 @@ internal fun MessageText(
         val currentStyle by rememberUpdatedState(style)
         val currentWrap by rememberUpdatedState(wrapStyle)
         val currentLine by rememberUpdatedState(lineHeight)
-        LaunchedEffect(matches, current, reveal) {
-            val match = matches.getOrNull(current) ?: return@LaunchedEffect
+        val match = matches.getOrNull(current)
+        // Keyed by the match's place, not the list: folding lines change the list and must not scroll back to it.
+        LaunchedEffect(match?.line, match?.start, match?.end, reveal) {
+            if (match == null) return@LaunchedEffect
             val text = lines.getOrNull(match.line)?.text ?: return@LaunchedEffect
             val counter = rowCounter
             val wrapped = counter.wraps(match.line)
@@ -427,9 +557,46 @@ internal fun MessageText(
             val from = measurer.measure(text.substring(0, match.start), currentStyle, softWrap = false, maxLines = 1).size.width.toFloat()
             val to = measurer.measure(text.substring(0, match.end), currentStyle, softWrap = false, maxLines = 1).size.width.toFloat()
             if (from < scrollX || to > scrollX + viewport - 2 * pad) {
-                val goal = (from - viewport / 4f).coerceIn(0f, maxX)
+                val goal = (from - viewport / 4f).coerceIn(0f, maxX())
                 animate(scrollX, goal) { value, _ -> scrollX = value }
             }
+        }
+    }
+}
+
+/** Section heading scaled with the rest of the text; folds its lines when [folds] and runs [onLongClick] on hold. */
+@Composable
+private fun SectionHeading(
+    text: String,
+    folds: Boolean,
+    open: Boolean,
+    zoom: Float,
+    style: TextStyle,
+    height: Dp,
+    onClick: (() -> Unit)?,
+    onLongClick: (() -> Unit)?,
+) {
+    val colors = appColors
+    val interactive = onClick != null || onLongClick != null
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(height)
+            .then(
+                if (interactive) Modifier.pressable(onClick ?: {}, shape = RectangleShape, pressedScale = 1f, onLongClick = onLongClick)
+                else Modifier,
+            )
+            .padding(horizontal = PAD),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp * zoom),
+    ) {
+        Text(text, style = style, color = colors.mutedForeground, maxLines = 1)
+        if (folds) {
+            val turn by animateFloatAsState(if (open) 180f else 90f, tween(FOLD_MS, easing = FastOutSlowInEasing), label = "fold")
+            AppIcon(
+                R.drawable.ic_chevron_up, Modifier.graphicsLayer { rotationZ = turn }, tint = colors.mutedForeground, size = 14.dp * zoom,
+                description = stringResource(if (open) R.string.speed_collapse else R.string.speed_expand),
+            )
         }
     }
 }

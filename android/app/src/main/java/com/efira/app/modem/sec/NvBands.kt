@@ -55,7 +55,7 @@ internal class NvBands(private val nv: ShannonNv) {
         val got = HashMap<String, NvValue>()
         for (name in names.all) got[name] = values.getValue(name)!!
         for (name in names.optional) values[name]?.let { got[name] = it }
-        // Empty on some firmware (g5300i-260604): the caller takes the menu's list then.
+        // Optional: without it the caller takes the menu's list.
         val supported = values[SUPPORTED]?.elements?.let(::u16s).orEmpty().filter { it > 0 }.toSet()
         names.optional.filter { values[it] == null }.takeIf { it.isNotEmpty() }?.let { ModemJournal.add("Bands through NV: no ${it.joinToString(", ")}", slot) }
         val hasWcdma = names.wcdmaItems.all { it in got }
@@ -166,10 +166,10 @@ internal class NvBands(private val nv: ShannonNv) {
             return u16s(list).takeWhile { it > 0 }.toSet().ifEmpty { null }
         }
 
-        /** An NR band as a menu line names it ("NR_78", "NR 78", "N78"); null for another technology's line. */
+        /** An NR band as a menu line names it ("NR_SA_78", "NR_78", "N78"); null for another technology's line. */
         fun nrBand(label: String): Int? = NR_LINE.matchEntire(label.trim())?.groupValues?.get(1)?.toIntOrNull()
 
-        private val NR_LINE = Regex("NR?[_ ]?(\\d{1,3})", RegexOption.IGNORE_CASE)
+        private val NR_LINE = Regex("NR?(?:[_ ]N?SA)?[_ ]?(\\d{1,3})", RegexOption.IGNORE_CASE)
 
         /** GSM bands of the first byte's bits; empty: GSM off. */
         fun gsmBands(config: List<ByteArray>): Set<Int> {

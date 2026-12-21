@@ -63,7 +63,7 @@ class MtkLayout(
 
     companion object {
         /** The engineering messages whose fields the app reads (MSG_INFO has hundreds of thousands more lines). */
-        val WANTED = MtkEm.STATE + MtkEm.EVENTS + MtkSignal.SIP_MESSAGE + MtkDebug.Ims.MESSAGES + MtkCall.SPEECH + MtkGsm.MESSAGES + MtkWcdma.MESSAGES
+        val WANTED = MtkEm.STATE + MtkEm.EVENTS + MtkSignal.SIP_MESSAGE + MtkDebug.Ims.MESSAGES + MtkCall.SPEECH + MtkPlaces.MESSAGE + MtkGsm.MESSAGES + MtkWcdma.MESSAGES + MtkCdma.MESSAGES
         private const val CHANNEL = "PROTOCOL_SECTION__"
 
         fun parse(lines: Sequence<String>, wanted: Set<String> = WANTED): MtkLayout {

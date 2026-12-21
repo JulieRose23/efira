@@ -143,23 +143,26 @@ internal object WidgetKit {
     fun level(views: RemoteViews, bar: Int, text: Int, legends: Legends, level: Level, rat: Rat, value: Double?, old: Boolean) =
         bar(views, bar, text, number(value), color(legends, level, rat, value), ratio(legends, level, rat, value), old)
 
-    /** The level metric of a technology: RSRP, RSCP, RxLev. */
+    /** The level metric of a technology: RSRP, RSCP, RSSI, RxLev. */
     fun levelOf(rat: Rat): Level = when (rat) {
         Rat.LTE, Rat.NR -> Level.RSRP
         Rat.WCDMA -> Level.RSCP
+        Rat.CDMA, Rat.EVDO -> Level.RSSI
         Rat.GSM -> Level.RXLEV
     }
 
     fun levelName(rat: Rat): String = when (rat) {
         Rat.LTE, Rat.NR -> "RSRP"
         Rat.WCDMA -> "RSCP"
+        Rat.CDMA, Rat.EVDO -> "RSSI"
         Rat.GSM -> "RxLev"
     }
 
-    /** Name of the code that tells cells apart on one channel: PCI, PSC, BSIC. */
+    /** Name of the code that tells cells apart on one channel: PCI, PSC, PN, BSIC. */
     fun codeName(rat: Rat): String = when (rat) {
         Rat.LTE, Rat.NR -> "PCI"
         Rat.WCDMA -> "PSC"
+        Rat.CDMA, Rat.EVDO -> "PN"
         Rat.GSM -> "BSIC"
     }
 
@@ -167,16 +170,22 @@ internal object WidgetKit {
         Rat.LTE -> "EARFCN"
         Rat.NR -> "ARFCN"
         Rat.WCDMA -> "UARFCN"
+        Rat.CDMA, Rat.EVDO -> "CH"
         Rat.GSM -> "ARFCN"
     }
 
     fun identityName(rat: Rat): String = when (rat) {
         Rat.LTE -> "eNB"
         Rat.NR -> "NCI"
+        Rat.CDMA, Rat.EVDO -> "BID"
         else -> "CID"
     }
 
-    fun areaName(rat: Rat): String = if (rat == Rat.LTE || rat == Rat.NR) "TAC" else "LAC"
+    fun areaName(rat: Rat): String = when (rat) {
+        Rat.LTE, Rat.NR -> "TAC"
+        Rat.CDMA, Rat.EVDO -> "NID"
+        else -> "LAC"
+    }
 
     /** A level or ratio in whole units, with a true minus: "−94", "12". */
     fun number(value: Double?): String? = value?.takeIf { it.isFinite() }?.let {
@@ -184,7 +193,8 @@ internal object WidgetKit {
     }
 
     /** A distance: "850 m", "1.2 km", "14 km". */
-    fun distance(metres: Double): String = when {
+    /** [about]: to a site whose place is approximate. */
+    fun distance(metres: Double, about: Boolean): String = (if (about) "~" else "") + when {
         metres < 1_000 -> String.format(Locale.ROOT, "%.0f m", metres)
         metres < 10_000 -> String.format(Locale.ROOT, "%.1f km", metres / 1_000)
         else -> String.format(Locale.ROOT, "%.0f km", metres / 1_000)

@@ -36,7 +36,7 @@ class SiteWidget : AppWidgetProvider() {
     /**
      * Site widget data: the file's site and cell ([exact]: matched by cell identity, else by channel and code),
      * distance and [bearing] from the phone (degrees from north), the sector [azimuth] and the phone's angle off its
-     * axis ([off]); otherwise the cell itself ([band], [pci], [identity]) or why there is none.
+     * axis ([off]), and whether the site's place is approximate ([about]); otherwise the cell itself ([band], [pci], [identity]) or why there is none.
      */
     internal class SiteView(
         val at: Long,
@@ -53,10 +53,11 @@ class SiteWidget : AppWidgetProvider() {
         val band: String?,
         val pci: Int?,
         val identity: String?,
+        val about: Boolean = false,
     ) {
         /** What a redraw would show (distance rounded to 10 m, angles to 5°); an equal value needs no redraw. */
         fun drawn(): String = listOf(
-            none, hasFiles, site, cell, exact, distanceM?.let { (it / 10).roundToInt() }, bearing?.let { it / 5 }, azimuth, off?.let { it / 5 }, rat, band, pci, identity,
+            none, hasFiles, site, cell, exact, distanceM?.let { (it / 10).roundToInt() }, about, bearing?.let { it / 5 }, azimuth, off?.let { it / 5 }, rat, band, pci, identity,
         ).joinToString("|")
 
         fun toJson(): JSONObject = JSONObject().apply {
@@ -67,6 +68,7 @@ class SiteWidget : AppWidgetProvider() {
             putOpt("cell", cell)
             put("exact", exact)
             putOpt("distanceM", distanceM?.takeIf { it.isFinite() })
+            if (about) put("about", true)
             putOpt("bearing", bearing)
             putOpt("azimuth", azimuth)
             putOpt("off", off)
@@ -91,7 +93,7 @@ class SiteWidget : AppWidgetProvider() {
                 return SiteView(
                     at = serving.at, none = serving.none, hasFiles = hasFiles,
                     site = site?.name?.ifBlank { null }, cell = match?.cell?.name?.ifBlank { null }, exact = match?.exact ?: false,
-                    distanceM = distance, bearing = bearing, azimuth = azimuth, off = off,
+                    distanceM = distance, about = site?.approximate == true, bearing = bearing, azimuth = azimuth, off = off,
                     rat = serving.rat, band = serving.band, pci = serving.pci, identity = serving.identity,
                 )
             }
@@ -105,6 +107,7 @@ class SiteWidget : AppWidgetProvider() {
                     hasFiles = json.optBoolean("hasFiles"),
                     site = text("site"), cell = text("cell"), exact = json.optBoolean("exact"),
                     distanceM = if (json.has("distanceM")) json.optDouble("distanceM").takeIf { it.isFinite() } else null,
+                    about = json.optBoolean("about"),
                     bearing = int("bearing"), azimuth = int("azimuth"), off = int("off"),
                     rat = text("rat")?.let { runCatching { Rat.valueOf(it) }.getOrNull() },
                     band = text("band"), pci = int("pci"), identity = text("identity"),
@@ -168,8 +171,8 @@ class SiteWidget : AppWidgetProvider() {
             views.setImageViewBitmap(R.id.site_compass, compass((52 * density).roundToInt(), shown.bearing, !live))
             views.setTextViewText(R.id.site_name, shown.site)
             views.setTextViewText(R.id.site_where, when {
-                shown.bearing != null && shown.distanceM != null -> "${WidgetKit.distance(shown.distanceM)} · ${POINTS[((shown.bearing + 22) % 360) / 45]}"
-                shown.distanceM != null -> WidgetKit.distance(shown.distanceM)
+                shown.bearing != null && shown.distanceM != null -> "${WidgetKit.distance(shown.distanceM, shown.about)} · ${POINTS[((shown.bearing + 22) % 360) / 45]}"
+                shown.distanceM != null -> WidgetKit.distance(shown.distanceM, shown.about)
                 else -> context.getString(R.string.widget_site_no_place)
             })
             views.setTextViewText(R.id.site_cell, listOfNotNull(

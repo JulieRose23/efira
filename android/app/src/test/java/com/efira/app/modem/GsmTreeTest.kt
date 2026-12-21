@@ -187,6 +187,23 @@ class GsmTreeTest {
         assertEquals("0x7f", tree.at("randomAccess"))
     }
 
+    /** The 11-bit request's kinds (TS 44.060 §11.2.5a), high octet first; an acknowledgement as an access burst. */
+    @Test
+    fun aPacketChannelRequest() {
+        fun asked(bits: String) = rr("%04x".format(bits.replace(" ", "").toInt(2)), "RACH", uplink = true)!!
+        val signalling = asked("110011 10010")
+        assertEquals("EGPRS Packet Channel Request", signalling.at("messageType"))
+        assertEquals("0x672 Signalling null", "${signalling.at("randomAccess")} ${signalling.at("establishmentCause")} ${signalling.at("multislotClass")}")
+        val transfer = asked("0 01010 01 011")
+        assertEquals("One Phase Packet Access 10", "${transfer.at("establishmentCause")} ${transfer.at("multislotClass")}")
+        assertEquals(
+            listOf("Two Phase Packet Access", "One Phase Packet Access", "Dedicated Channel", "Emergency Call", "Two Phase Packet Access", "Signalling", "Reserved"),
+            listOf("110000 01 000", "101 001 01 000", "110110 00000", "110111 00000", "111000 00 000", "111001 00000", "100 001 01 000").map { asked(it).at("establishmentCause") },
+        )
+        val burst = rmac("7f", uplink = true)!!
+        assertEquals("Packet Control Acknowledgement 3", "${burst.at("messageType")} ${burst.at("ctrlAck")}")
+    }
+
     @Test
     fun theTransfersControlMessages() {
         // The network acknowledges uplink TFI 23 and commands MCS-6.

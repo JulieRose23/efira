@@ -85,6 +85,26 @@ static const char *B139_V162_X85 =
     "20908c0055006400000000000000000000000000000000000000000000000000641800000000000000002400000000000000000000000000"
     "0000000000000000000000000000000000000000000000000000000000000000e5cdcc4c51aa5005";
 
+/* Real MSM8998 logs: B179 v4 (PCell B7 2850/139 + SCell B1 101/180 under RRC index 2), B126 v122 (carrier
+ * 1 at bit 406:4, PCI 180 on two distinct subframes), and B173 v32 (carrier 0 + carrier 1). */
+static const char *OP5_B179_PCELL = "0400000000000000220b00008b00ce21bc06bc065c015c01020000008c00a505a5056d006d0000008a0096059605350035000000";
+static const char *OP5_B179_SCELL2 = "040000000200000065000000b400992212071207410141010300000041005d065d06970097000000b50068066806800080000000d9011b061b06d100d1000000";
+static const char *OP5_B126_CC1_A = "7ab4126cfa477011f8ffffffff1f03000000000000000000f8ffffffff1f03000000000000000000c0000004885ca816885c4800050000000000000000000000";
+static const char *OP5_B126_CC1_B = "7ab4206cfa477011ffffffffffff03000000000000000000ffffffffffff03000000000000000000c00000047063a81670634800050000000000000000000000";
+static const char *OP5_B173_CC1 = "20080000803b32020201c000610d18320600c010710c173206000000803b60020200c700f90b0e600400c710f90b0e6004000000813b32020201c700d90d193206008710610d183206000000813b600202008600f90b0e6004008610f90b0e6004000000823b32020201c600d90d193206008610610d183206000000823b64020200c500710c0e6404008510710c0e6404000000833b320202018500d90d19320600c510610d183206000000833b64020200c400710c0e640400c410710c0e6404000000";
+/* Real swap from the same log: RRC index 1 is B7 2850/294 (carrier 2, 100 RBs) and RRC index 2 is B1 101/436
+ * (carrier 1, 50 RBs); plus a real MSM8998 duplicate-subframe DSP race (carrier 1 stamped with PCI 336 twice in SFN 286.1). */
+static const char *OP5_SW_B179_0 = "0400000000000000090700008501a7198b058b050e010e0105000000f10150055005c000c00000006c014e054e05b900b9000000830140054005ce00ce0000006f001c051c056b006b0000005f010a050a05690069000000";
+static const char *OP5_SW_B179_1 = "0400000001000000220b00002601f019310531052c012c01010000002701c204c204d900d9000000";
+static const char *OP5_SW_B179_2 = "040000000200000065000000b40183190e050e051301130107000000d401240524052f012f0100004400ee04ee04070107010000b301aa04aa04b900b9000000ec008204820486008600000043007d047d04910091000000d501630463048400840000008d017d047d046f006f000000";
+static const char *OP5_SW_B126_C1_A = "7ab48950a8d07041ffffffffffff03000000000000000000ffffffffffff03000000000000000000800000043822a41600004400050000000000000000000000";
+static const char *OP5_SW_B126_C1_B = "7ab48b50a8d07041f0ffffffffffffffffffffff0f000000f0ffffffffffffff0000000000000000800000048856a41600004400050000000000000000000000";
+static const char *OP5_SW_B126_C2_A = "7a268950a8d07041ffffffffffffffffffffffff0f000000ffffffffffffffffffffffff0f00000080000004884da41600008400010000000000000000000000";
+static const char *OP5_SW_B126_C2_B = "7a268b50a8d0704100ffffffffffffffffffffff0000000000ffffffffffffffffffffff0000000080000004a044a41600008400010000000000000000000000";
+static const char *OP5_B126_RACE = "7a50c323b8697041ffffe3ffffff03000000000000000000ffffe3ffffff0300000000000000000080000004a047a81600004800050000000000000000000000";
+/* B179 v4 placing PCI 336 (0x0150) at RRC index 3 to verify a single-subframe duplicate race does not steal carrier 1. */
+static const char *OP5_B179_RRC3_336 = "04000000030000009c180000500183190e050e051301130100000000";
+
 static void feed(uint16_t code, const char *hex) {
     uint8_t f[2048];
     int n = (int)strlen(hex) / 2;
@@ -273,6 +293,43 @@ static void x85_pusch_carrier(void) {
     check("not the first SCell", !has(1, "\"ul_rbs\"") && !has(1, "\"ul_mbps\""));
 }
 
+/* Single-record B126 v122 (MSM8998): carrier index at bit 406 puts rank/antennas on slot 1 (not PCell) and, after
+ * two distinct subframes matching B179's PCI, pairs RRC index 2 (101/180) with carrier 1 where B173 carries its data. */
+static void b126_v122_pairs(void) {
+    feed(0xB179, OP5_B179_PCELL);
+    feed(0xB179, OP5_B179_SCELL2);
+    feed(0xB126, OP5_B126_CC1_A);
+    feed(0xB126, OP5_B126_CC1_B);
+    feed(0xB179, OP5_B179_SCELL2);
+    feed(0xB173, OP5_B173_CC1);
+    stats();
+    check("PCell has no SCell demaps", has(0, "\"earfcn\":2850,\"pci\":139") && !has(0, "\"rank\":"));
+    check("SCell paired to carrier 1", has(1, "\"earfcn\":101,\"pci\":180"));
+    check("SCell has rank and antennas", has(1, "\"rank\":2,") && has(1, "\"tx\":2,\"rx\":2"));
+    check("SCell has its B173 data", has(1, "\"tb\":8,"));
+    check("no duplicate slot 2", !carrier(2));
+}
+
+/* Swapped SCells paired by B126 v122, and immunity to a same-subframe DSP buffer race. */
+static void b126_v122_swap_and_race(void) {
+    feed(0xB179, OP5_SW_B179_0);
+    feed(0xB179, OP5_SW_B179_1);
+    feed(0xB179, OP5_SW_B179_2);
+    feed(0xB126, OP5_SW_B126_C1_A);
+    feed(0xB126, OP5_SW_B126_C1_B);
+    feed(0xB126, OP5_SW_B126_C2_A);
+    feed(0xB126, OP5_SW_B126_C2_B);
+    /* Duplicate-subframe race on carrier 1 with PCI 336 (present under RRC index 3) must not re-pair carrier 1. */
+    feed(0xB179, OP5_B179_RRC3_336);
+    feed(0xB126, OP5_B126_RACE);
+    feed(0xB126, OP5_B126_RACE);
+    feed(0xB179, OP5_SW_B179_1);
+    feed(0xB179, OP5_SW_B179_2);
+    stats();
+    check("carrier 1 is B1 101/436", has(1, "\"earfcn\":101,\"pci\":436"));
+    check("carrier 2 is B7 2850/294", has(2, "\"earfcn\":2850,\"pci\":294"));
+}
+
 static void run(const char *name, void (*test)(void)) {
     fflush(stdout);
     pid_t pid = fork();
@@ -296,5 +353,7 @@ int main(void) {
     run("the Sony's B184 v50", sony_v50);
     run("the X85's B184 v50", x85_v50);
     run("the X85's PUSCH on its uplink SCell", x85_pusch_carrier);
+    run("B126 v122 carrier index and SCell pairing", b126_v122_pairs);
+    run("B126 v122 SCell swap and DSP race debounce", b126_v122_swap_and_race);
     return failed;
 }

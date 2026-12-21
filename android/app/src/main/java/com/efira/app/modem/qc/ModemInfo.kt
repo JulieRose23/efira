@@ -139,7 +139,7 @@ data class DmsInfo(
             )
         }
 
-        private val RADIOS = mapOf(1 to "CDMA 1x", 2 to "EV-DO", 4 to "GSM", 5 to "UMTS", 8 to "LTE", 9 to "TD-SCDMA", 10 to "5G NR")
+        private val RADIOS = mapOf(1 to "CDMA", 2 to "1xEV", 4 to "GSM", 5 to "UMTS", 8 to "LTE", 9 to "TD-SCDMA", 10 to "5G NR")
 
         private fun text(frame: QmiReply?): String? =
             frame?.takeIf { it.ok }?.value(0x01)?.let { clean(String(it, Charsets.ISO_8859_1)) }?.ifEmpty { null }

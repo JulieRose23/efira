@@ -77,6 +77,7 @@ object ShellLogs {
         network.vops?.let { o.put("vops", it) }
         network.emergencyBearer?.let { o.put("emc", it) }
         network.emergencyOnly?.let { o.put("eo", it) }
+        network.satellite?.let { o.put("ntn", it) }
         if (network.caBands.isNotEmpty()) o.put("ca", JSONArray(network.caBands))
         if (network.bandwidthsKhz.isNotEmpty()) o.put("bw", JSONArray(network.bandwidthsKhz))
         network.manual?.let { o.put("man", it) }
@@ -197,7 +198,7 @@ object ShellLogs {
                 AndroidNetLog(raw.number, raw.at, raw.sim, AndroidNetwork(
                     voice = registration("v"), data = registration("d"), nrState = o.optString("nr").ifEmpty { null }, nrRange = o.optString("fr").ifEmpty { null },
                     endc = flag("endc"), nrAvailable = flag("nra"), dcnrRestricted = flag("dcnr"), vops = flag("vops"), emergencyBearer = flag("emc"),
-                    emergencyOnly = flag("eo"), caBands = ints("ca"), bandwidthsKhz = ints("bw"), manual = flag("man"), icon = o.optString("icon").ifEmpty { null },
+                    emergencyOnly = flag("eo"), satellite = flag("ntn"), caBands = ints("ca"), bandwidthsKhz = ints("bw"), manual = flag("man"), icon = o.optString("icon").ifEmpty { null },
                     ims = flag("ims"), imsVoice = flag("imsv"),
                     config = o.optJSONObject("cfg")?.let { c ->
                         fun on(key: String) = if (c.has(key)) c.optBoolean(key) else null

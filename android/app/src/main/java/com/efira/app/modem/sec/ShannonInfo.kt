@@ -38,6 +38,7 @@ class ShannonModemInfo(
  * the configuration by SIM; nothing here changes it.
  */
 object ShannonInfo {
+    @Synchronized
     fun read(context: Context): ShannonModemInfo {
         val copy = File(context.cacheDir, "shannon_cfg.db")
         copy.delete()

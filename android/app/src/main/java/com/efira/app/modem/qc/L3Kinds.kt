@@ -1,7 +1,11 @@
 package com.efira.app.modem.qc
 
 /** Signalling filter groups; only protocols the app decodes. */
-enum class L3Group(val title: String) { NAS("NAS"), GERAN("RRC GERAN"), UMTS("RRC UMTS"), LTE_RRC("RRC EUTRA"), NR_RRC("RRC NR"), IMS("IMS") }
+enum class L3Group(val title: String) {
+    NAS("NAS"), GERAN("RRC GERAN"), UMTS("RRC UMTS"), CDMA("CDMA / 1xEV"),
+    LTE_RRC("RRC EUTRA"), NR_RRC("RRC NR"), IMS("IMS"),
+    POSITIONING("LPP / ULP"), PC5("PC5 / V2X"),
+}
 
 /**
  * A message kind in the signalling filter: group, then protocol (NAS), channel (RRC; [L3Kinds.PDU] for a configuration
@@ -32,12 +36,16 @@ object L3Kinds {
         L3Layer.SMS, L3Layer.SS ->
             L3Kind(L3Group.NAS, message.layer.label, message.name)
         L3Layer.UMTS_RRC -> L3Kind(L3Group.UMTS, message.channel ?: "RRC", message.name)
+        L3Layer.CDMA_1X, L3Layer.EVDO -> L3Kind(L3Group.CDMA, message.channel ?: message.layer.label, message.name)
         // GERAN is split by protocol, not channel: RR (with broadcast) and RLC/MAC.
         L3Layer.GSM_RR, L3Layer.GSM_RMAC -> L3Kind(L3Group.GERAN, message.layer.label, message.name)
         L3Layer.LTE_RRC -> L3Kind(L3Group.LTE_RRC, message.channel ?: "RRC", message.name)
         L3Layer.NR_RRC -> L3Kind(L3Group.NR_RRC, message.channel ?: PDU, message.name)
         // Responses go under the method they answer (from CSeq).
         L3Layer.SIP -> L3Kind(L3Group.IMS, "", message.detail ?: message.name)
+        L3Layer.LPP -> L3Kind(L3Group.POSITIONING, "LPP", message.name)
+        L3Layer.ULP -> L3Kind(L3Group.POSITIONING, "ULP", message.name)
+        L3Layer.PC5_RRC -> L3Kind(L3Group.PC5, message.channel ?: "PC5", message.name)
     }
 
     /**
@@ -54,18 +62,51 @@ object L3Kinds {
     fun words(query: String): List<String> = query.trim().lowercase().split(' ', '\t').filter { it.isNotEmpty() }
 
     /**
+     * Kinds of [tree] with a word starting with each of [words] (lower case) in their group, protocol or channel and
+     * name, in the tree's order: "ue ca" finds the UE capability messages of every RAT, "lte ue ca" LTE's, "pcch" every
+     * paging. Word starts, unlike [matches], so that two letters already narrow it down: "ue" skips "Request". The layer
+     * labels [matches] searches by count too ("lte", "sip").
+     */
+    fun find(tree: List<L3FilterGroup>, words: List<String>): List<L3Kind> {
+        if (words.isEmpty()) return emptyList()
+        return tree.flatMap { group ->
+            val label = when (group.group) {
+                L3Group.LTE_RRC -> L3Layer.LTE_RRC.label
+                L3Group.IMS -> L3Layer.SIP.label
+                L3Group.POSITIONING -> "lpp ulp supl"
+                L3Group.PC5 -> "pc5 v2x sidelink"
+                else -> ""
+            }
+            group.subs.flatMap { sub ->
+                val where = "${group.group.title} $label ${sub.title} ".lowercase()
+                sub.kinds.filter { kind -> (where + kind.name.lowercase()).let { text -> words.all { startsWord(text, it) } } }
+            }
+        }
+    }
+
+    /** Whether [word] occurs in [text] at the start of a word: after a space, hyphen, bracket or the text's start. */
+    private fun startsWord(text: String, word: String): Boolean {
+        var at = text.indexOf(word)
+        while (at >= 0) {
+            if (at == 0 || !text[at - 1].isLetterOrDigit()) return true
+            at = text.indexOf(word, at + 1)
+        }
+        return false
+    }
+
+    /**
      * Kinds listed before any message arrives: every message name the app uses, each group's protocols or channels in
      * the order below, names alphabetical (IMS: methods in the order below).
      */
     private val CATALOGUE: Map<L3Group, List<Pair<String, List<String>>>> = mapOf(
         L3Group.NAS to listOf(
             "MM5G" to L3.NR_MM.values + listOf("5GMM message", "5GMM message (protected)"),
-            "SM5G" to L3.NR_SM.values + listOf("5GSM message"),
+            "SM5G" to L3.NR_SM.values + listOf("5GSM message", "5GSM message (protected)"),
             "CC" to L3.GSM_CC_TYPES.values + listOf("CC message"),
             "MM" to L3.GSM_MM_TYPES.values + listOf("MM message"),
             "GMM" to L3.GMM.values + listOf("GMM message"),
             "EMM" to L3.LTE_EMM.values + listOf("Service Request", "EMM message", "EMM message (protected)"),
-            "ESM" to L3.LTE_ESM.values + listOf("ESM message"),
+            "ESM" to L3.LTE_ESM.values + listOf("ESM message", "ESM message (protected)"),
             "SMS" to L3.SMS_TYPES.values + listOf("SMS message"),
             "SM" to L3.GSM_SM_TYPES.values.distinct() + listOf("SM message"),
             "SS" to L3.SS_TYPES.values + listOf("SS message"),
@@ -79,8 +120,20 @@ object L3Kinds {
             "BCCH-BCH" to L3.UMTS_BROADCAST,
             "BCCH-FACH" to L3.UMTS_BCCH_FACH,
         ),
+        L3Group.CDMA to listOf(
+            "R-ACH" to L3.CDMA_ACCESS_TYPES.values.toList(),
+            "R-TC" to L3.CDMA_REV_TC_TYPES.values.toList(),
+            "F-SYNC" to listOf("Sync Channel Message"),
+            "F-PCH" to L3.CDMA_PAGING_TYPES.values.toList(),
+            "F-TC" to L3.CDMA_FWD_TC_TYPES.values.toList(),
+            "1xEV-CC" to listOf("Page", "ConnectionDeny", "TrafficChannelAssignment", "UATIAssignment", "ConnectionClose", "SessionClose"),
+            "1xEV-CC-BC" to listOf("Sync", "QuickConfig", "SectorParameters", "AccessParameters", "BroadcastOverhead"),
+            "1xEV-AC" to listOf("ConnectionRequest", "RouteUpdate", "UATIRequest", "HardwareIDResponse"),
+            "1xEV-FTC" to listOf("TrafficChannelAssignment", "ConnectionClose", "SessionClose", "ConfigurationRequest", "AttributeUpdateRequest"),
+            "1xEV-RTC" to listOf("RouteUpdate", "TrafficChannelComplete", "ConnectionClose", "SessionClose", "ConfigurationResponse"),
+        ),
         L3Group.GERAN to listOf(
-            "RR" to L3.GSM_RR.values + listOf("Channel Request"),
+            "RR" to L3.GSM_RR.values + listOf(L3.CHANNEL_REQUEST, L3.PACKET_CHANNEL_REQUEST),
             "RMAC" to L3.GPRS_DL.values + L3.GPRS_UL.values + listOf("Unknown DL RLC/MAC Message", "Unknown UL RLC/MAC Message"),
         ),
         L3Group.LTE_RRC to listOf(
@@ -93,6 +146,14 @@ object L3Kinds {
             "DL-DCCH" to L3.LTE_DL_DCCH,
             "UL-CCCH" to L3.LTE_UL_CCCH + L3.LTE_UL_CCCH_LATER,
             "UL-DCCH" to L3.LTE_UL_DCCH + L3.LTE_UL_DCCH_LATER,
+            "BCCH-BCH-NB" to listOf("Master Information Block-NB"),
+            "BCCH-DL-SCH-NB" to listOf("System Information Block Type 1-NB", "System Information-NB"),
+            "PCCH-NB" to listOf("Paging-NB"),
+            "SC-MCCH-NB" to listOf("SCPTM Configuration-NB"),
+            "DL-CCCH-NB" to L3.LTE_NB_DL_CCCH,
+            "DL-DCCH-NB" to L3.LTE_NB_DL_DCCH,
+            "UL-CCCH-NB" to L3.LTE_NB_UL_CCCH,
+            "UL-DCCH-NB" to L3.LTE_NB_UL_DCCH,
         ),
         L3Group.NR_RRC to listOf(
             "BCCH-BCH" to listOf("MIB"),
@@ -109,10 +170,25 @@ object L3Kinds {
         L3Group.IMS to listOf(
             "" to listOf("REGISTER", "INVITE", "PRACK", "CANCEL", "ACK", "BYE", "SUBSCRIBE", "NOTIFY", "UPDATE", "REFER", "MESSAGE", "INFO", "PUBLISH", "OPTIONS"),
         ),
+        L3Group.POSITIONING to listOf(
+            "LPP" to L3.LPP_MESSAGES + listOf("LPP Acknowledgement"),
+            "ULP" to L3.ULP_ROOT_MESSAGES + L3.ULP_EXT_MESSAGES,
+        ),
+        L3Group.PC5 to listOf(
+            "SBCCH-SL-BCH" to listOf("Master Information Block-SL"),
+            "SBCCH-SL-BCH-V2X" to listOf("Master Information Block-SL-V2X"),
+            "SBCCH-SL-BCH-NR" to listOf("MIB Sidelink"),
+            "SCCH-NR" to L3.NR_SCCH_C1 + L3.NR_SCCH_C2,
+        ),
     )
 
-    /** The filter tree: the catalogue plus any [seen] kinds missing from it (sorted in; new channels last). */
-    fun tree(seen: Collection<L3Kind>): List<L3FilterGroup> = L3Group.entries.map { group ->
+    /**
+     * The filter tree: the catalogue plus any [seen] kinds missing from it (sorted in; new channels last). CDMA / 1xEV
+     * only once [seen] has a message of it: hardly any network still runs it.
+     */
+    fun tree(seen: Collection<L3Kind>): List<L3FilterGroup> = L3Group.entries.filter { group ->
+        group != L3Group.CDMA || seen.any { it.group == group }
+    }.map { group ->
         val known = CATALOGUE[group].orEmpty()
         val extra = seen.filter { it.group == group }.groupBy { it.sub }
         val subs = known.map { it.first } + extra.keys.filter { sub -> known.none { it.first == sub } }
@@ -132,6 +208,29 @@ object L3Kinds {
  */
 class L3Filter(val hidden: Set<String>) {
     val active: Boolean get() = hidden.isNotEmpty()
+
+    /** Whether the kinds of [tree] shown are exactly [kinds]. */
+    fun showsOnly(tree: List<L3FilterGroup>, kinds: Collection<L3Kind>): Boolean {
+        val wanted = kinds.toHashSet()
+        return tree.all { group -> group.kinds.all { (it in wanted) != hides(it) } }
+    }
+
+    /** [kinds] shown, the rest as it was; [tree] holds their groups and channels. */
+    fun showing(tree: List<L3FilterGroup>, kinds: Collection<L3Kind>): L3Filter = kinds.fold(this) { filter, kind ->
+        if (!filter.hides(kind)) return@fold filter
+        val group = tree.firstOrNull { it.group == kind.group } ?: return@fold filter
+        val sub = group.subs.firstOrNull { it.title == kind.sub } ?: return@fold filter
+        filter.toggle(group, sub, kind)
+    }
+
+    /** [kinds] hidden, the rest as it was; a channel or group left with nothing shown becomes its wildcard. */
+    fun hiding(tree: List<L3FilterGroup>, kinds: Collection<L3Kind>): L3Filter {
+        val shown = kinds.filterNot(::hides)
+        if (shown.isEmpty()) return this
+        var next = L3Filter(hidden + shown.map { it.id })
+        for (group in tree) if (shown.any { it.group == group.group }) next = next.collapsed(group)
+        return next
+    }
 
     fun hides(kind: L3Kind): Boolean =
         kind.id in hidden || "${kind.group.name}|${kind.sub}|*" in hidden || "${kind.group.name}|*" in hidden
@@ -181,6 +280,14 @@ class L3Filter(val hidden: Set<String>) {
             next = next.filterNotTo(HashSet()) { it.startsWith("${group.group.name}|") } + group.wildcard
         }
         return L3Filter(next)
+    }
+
+    companion object {
+        /** Every group hidden, kinds first seen later too. */
+        val NONE = L3Filter(L3Group.entries.mapTo(HashSet()) { "${it.name}|*" })
+
+        /** Nothing but [kinds] shown. */
+        fun only(tree: List<L3FilterGroup>, kinds: Collection<L3Kind>): L3Filter = NONE.showing(tree, kinds)
     }
 }
 

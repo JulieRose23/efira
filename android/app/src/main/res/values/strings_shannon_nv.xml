@@ -5,6 +5,8 @@
     <string name="nv_search">Search</string>
     <string name="nv_changed">Changed (%1$d)</string>
     <string name="nv_switches_note">Written for both SIMs. Off restores the value from before (see «Changed»). Applies after a modem restart.</string>
+    <string name="nv_switches_warn">Can leave a SIM without service. Changes stay after a reboot: to undo, use «Put back» in «Changed» and restart the modem. HPUE switches raise the transmit power class.</string>
+    <string name="nv_not_tested">Not tested</string>
     <string name="nv_reading_switches">Reading the switches\' NV…</string>
     <string name="nv_names_reading">Reading NV names from the firmware…</string>
     <string name="nv_names_none">No NV names found in the firmware — type the whole name.</string>
@@ -84,6 +86,36 @@
     <string name="nv_tw_nr_rel17_note">NR capabilities as Rel-17.</string>
     <string name="nv_tw_logged_meas">Logged measurements (MDT)</string>
     <string name="nv_tw_logged_meas_note">Logged measurements on network request.</string>
+    <string name="nv_tw_lte_laa">LTE LAA downlink (B46)</string>
+    <string name="nv_tw_lte_laa_note">Rel-13 unlicensed 5 GHz downlink carrier aggregation.</string>
+    <string name="nv_tw_tbs_r12">Alt-TBS indices (Rel-12)</string>
+    <string name="nv_tw_tbs_r12_note">Alternative transport block size table for 256QAM (LTE).</string>
+    <string name="nv_tw_lte_ul_64qam">LTE UL 64QAM (Rel-12)</string>
+    <string name="nv_tw_lte_ul_64qam_note">Per-band uplink 64QAM capability in LTE.</string>
+    <string name="nv_tw_lte_dl_256qam">LTE DL 256QAM (Rel-12)</string>
+    <string name="nv_tw_lte_dl_256qam_note">Per-band downlink 256QAM capability in LTE.</string>
+    <string name="nv_tw_lte_4layer_tm3_tm4">LTE 4-layer TM3/TM4</string>
+    <string name="nv_tw_lte_4layer_tm3_tm4_note">Four downlink spatial layers in TM3 and TM4.</string>
+    <string name="nv_tw_lte_hpue">LTE HPUE (B38/B41)</string>
+    <string name="nv_tw_lte_hpue_note">Adds B38 and B41 to the LTE HPUE table for both SIMs.</string>
+    <string name="nv_tw_overheating_ind">No overheating assistance</string>
+    <string name="nv_tw_overheating_ind_note">Disables Rel-14 overheating indication to the network.</string>
+    <string name="nv_tw_sim_band_filter">No SIM NR band filter</string>
+    <string name="nv_tw_sim_band_filter_note">Disables !NRRRC.SIM_BASED_BAND_LIST_SUPPORT.</string>
+    <string name="nv_tw_omc_plmn_filter">No OMC PLMN filters</string>
+    <string name="nv_tw_omc_plmn_filter_note">Disables carrier PLMN filtering for NR, VoNR and DSS.</string>
+    <string name="nv_tw_vonr">VoNR capability</string>
+    <string name="nv_tw_vonr_note">Enables Voice over NR in NR/IMS capability NVs.</string>
+    <string name="nv_tw_nr_hpue_pc2">HPUE PC2 on n38/n40/n41/n77/n78</string>
+    <string name="nv_tw_nr_hpue_pc2_note">Power class 2 for NR and EN-DC across both SIMs.</string>
+    <string name="nv_tw_nr_quick_rb">NR quick rollback</string>
+    <string name="nv_tw_nr_quick_rb_note">Faster return from LTE to NR after fallback.</string>
+    <string name="nv_tw_nr_bcs5">NR Rel-17 BCS5</string>
+    <string name="nv_tw_nr_bcs5_note">Bandwidth combination set 5 signalling.</string>
+    <string name="nv_tw_nr_ext_n77">Extended n77 (Rel-17)</string>
+    <string name="nv_tw_nr_ext_n77_note">Extended n77 band range support.</string>
+    <string name="nv_tw_opti_combo_off">No aggressive combo pruning</string>
+    <string name="nv_tw_opti_combo_off_note">Sets OEM_GFEATURE_OPTI_COMBO_LEVEL to 0 (off restores 2).</string>
 
     <!-- Shannon combination file editing (CapsUeCapEdit). -->
     <string name="uecap_edit">Change the combination files</string>
@@ -187,4 +219,19 @@
     <string name="shannon_prefs_no_files">This modem has no combination files to change.</string>
     <string name="shannon_prefs_how_ca_only">a single carrier keeps four layers</string>
     <string name="shannon_prefs_apply_note">«Apply» restarts the modem: about 10 s without service on both SIMs.</string>
+    <string name="shannon_band_limits_title">NR limits by band</string>
+    <string name="shannon_band_limits_hint">Caps DL/UL layers and max channel bandwidth (MHz) per NR band via feature sets; leaves other bands unchanged.</string>
+    <string name="shannon_band_limits_global_note">Global NR MIMO is switched off and overrides higher layers here.</string>
+    <string name="shannon_band_limits_bw">BW (MHz)</string>
+    <string name="shannon_profile_group">UE capability profile</string>
+    <string name="shannon_profile_title">Active carrier profile</string>
+    <string name="shannon_profile_by_app">app override</string>
+    <string name="shannon_profile_hint">Patches ap_plmn_mapping.binarypb so the modem loads the selected carrier profile for your SIM PLMN or all networks.</string>
+    <string name="shannon_profile_warn">An incompatible profile can leave the SIM without service. The override stays after a reboot until you tap «Restore original».</string>
+    <string name="shannon_profile_all_networks">All networks (PLATFORM)</string>
+    <string name="shannon_profile_search">Search profiles, e.g. EU_COMMON</string>
+    <string name="shannon_profile_owner">Overrides module: %1$s. «Restore original» enables it again.</string>
+    <string name="shannon_profile_disabled">Off while the app holds ap_plmn_mapping.binarypb: %1$s. «Restore original» enables them again.</string>
+    <string name="shannon_profile_apply">Apply profile</string>
+    <string name="shannon_profile_restore">Restore original</string>
 </resources>

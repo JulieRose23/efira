@@ -21,8 +21,10 @@
  *     read at all. No rate is better than one read from the wrong bytes.
  *
  * Left out on purpose: 0xB087 v48 and 0xB84D 0.2 (no byte counter), 0xB842 0.1 and 0.2 (a fixed array no rate is
- * taken from), 0xB0A4 v56–60 (its fields there are the uplink's, unused), 0xB0A4 v1 with subpacket v40 (records of
- * two lengths, told apart by a byte of each).
+ * taken from), 0xB0A4 v56–60 (its fields there are the uplink's, unused).
+ *
+ * 0xB0A4 v1 with subpacket 0xC4 v40 has records of two lengths (107 bytes, or 163 when record byte 6 is 1, carrying a
+ * second counter at offset 43 for split bearers; both counters are summed).
  */
 #ifndef LAYER_STATS_H
 #define LAYER_STATS_H
@@ -67,6 +69,7 @@ static const struct layer_shape LAYER_SHAPES[] = {
     /* LTE PDCP DL Statistics: "Num Data PDU Rx Bytes" in the subpacket layout, "Data PDU Bytes Received" later */
     { 0xB0A4, 1, 1, LAYER_LTE_PDCP_DL, 4, 8, 9, 167, 8, 15, 0xC4, 0 },
     { 0xB0A4, 1, 2, LAYER_LTE_PDCP_DL, 4, 8, 17, 167, 8, 15, 0xC4, 0 },
+    { 0xB0A4, 1, 40, LAYER_LTE_PDCP_DL, 4, 8, 29, 107, 8, 11, 0xC4, 0 },
     { 0xB0A4, 1, 41, LAYER_LTE_PDCP_DL, 4, 8, 29, 175, 8, 15, 0xC4, 0 },
     { 0xB0A4, 49, LAYER_PLAIN, LAYER_LTE_PDCP_DL, 4, 8, 18, 84, 8, 20, 0, 0 },
     { 0xB0A4, 50, LAYER_PLAIN, LAYER_LTE_PDCP_DL, 4, 8, 18, 116, 8, 20, 0, 0 },
@@ -113,7 +116,7 @@ static const struct layer_shape LAYER_SHAPES[] = {
     { 0xB868, 0x40004, LAYER_PLAIN, LAYER_NR_RLC_UL, 5, 5, 36, 160, 6, 56, 0, 0 },
     { 0xB868, 0x60000, LAYER_PLAIN, LAYER_NR_RLC_UL, 5, 5, 36, 160, 6, 56, 0, 0 },
     /* NR5G PDCP UL Stats: "Total Num RX Bytes", what PDCP took from above (the RB ID from the record's bit 6).
-     * Left out: 0.1 (no byte counter), 3.18 and 5.3 (a nested list in each record makes record lengths vary). */
+     * Left out: 0.1 (no byte counter). */
     { 0xB860, 0x00002, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 84, 64, 6, 24, 0, 6 },
     { 0xB860, 0x00003, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 96, 88, 6, 24, 0, 6 },
     { 0xB860, 0x00004, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 100, 88, 6, 24, 0, 6 },
@@ -145,6 +148,7 @@ static const struct layer_shape LAYER_SHAPES[] = {
     { 0xB860, 0x3000F, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 216, 6, 104, 0, 6 },
     { 0xB860, 0x30010, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 232, 6, 112, 0, 6 },
     { 0xB860, 0x30011, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 232, 6, 112, 0, 6 },
+    { 0xB860, 0x30012, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 248, 6, 120, 0, 6 },
     { 0xB860, 0x40000, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 112, 6, 40, 0, 6 },
     { 0xB860, 0x40001, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 152, 6, 56, 0, 6 },
     { 0xB860, 0x40002, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 192, 6, 96, 0, 6 },
@@ -154,6 +158,7 @@ static const struct layer_shape LAYER_SHAPES[] = {
     { 0xB860, 0x50000, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 232, 6, 112, 0, 6 },
     { 0xB860, 0x50001, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 240, 6, 120, 0, 6 },
     { 0xB860, 0x50002, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 248, 6, 120, 0, 6 },
+    { 0xB860, 0x50003, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 248, 6, 120, 0, 6 },
     { 0xB860, 0x60000, LAYER_PLAIN, LAYER_NR_PDCP_UL, 5, 5, 76, 200, 6, 96, 0, 6 },
 };
 
@@ -185,17 +190,32 @@ static int layer_records(const struct layer_shape *s, const uint8_t *p, int n, l
     if (n <= s->count_at) return 0;
     int count = p[s->count_at] & ((1 << s->count_bits) - 1);
     int start = s->start == LAYER_TAIL ? n - count * s->size : s->start;
-    int left = n - start - count * s->size;
-    if (start <= s->count_at || left < 0 || left > 3) return 0;
-    const uint8_t *records = p + start;
+    if (start <= s->count_at) return 0;
+    const uint8_t *records[256];
+    int at = start;
+    const int b0a4_v40 = s->code == 0xB0A4 && s->sub == 40;
+    for (int i = 0; i < count; i++) {
+        if (at + s->size > n) return 0;
+        records[i] = p + at;
+        int step = s->size;
+        if (b0a4_v40 && p[at + 6] == 1) step = 163;
+        else if (b0a4_v40 && p[at + 6] != 0) return 0;
+        if (at + step > n) return 0;
+        at += step;
+    }
+    if (at > n || n - at > 3) return 0;
     int given = 0;
     for (int i = 0; i < count; i++) {
-        int id = layer_id(s, records + i * s->size), seen = 0;
-        for (int k = 0; k < i && !seen; k++) seen = layer_id(s, records + k * s->size) == id;
+        int id = layer_id(s, records[i]), seen = 0;
+        for (int k = 0; k < i && !seen; k++) seen = layer_id(s, records[k]) == id;
         if (seen) continue;
         uint32_t value = 0;
-        for (int k = i; k < count; k++)
-            if (layer_id(s, records + k * s->size) == id) value += layer_le32(records + k * s->size + s->bytes_at);
+        for (int k = i; k < count; k++) {
+            if (layer_id(s, records[k]) == id) {
+                value += layer_le32(records[k] + s->bytes_at);
+                if (b0a4_v40 && records[k][6] == 1) value += layer_le32(records[k] + 43);
+            }
+        }
         sink(s->layer, id, value);
         given++;
     }

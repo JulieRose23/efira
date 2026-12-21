@@ -11,6 +11,7 @@ import com.efira.app.modem.qc.QcLogRaw
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -68,6 +69,67 @@ class SdmDecodeTest {
             ),
         ),
     )
+
+    @Test
+    fun nrServingCellsTacIsBigEndianEvenOnInterface702() {
+        // Real Exynos 5300 (g5300g-220908, ICD 7.02) n41 SA metric 43 + metric 31, NCI and TAC replaced: the TAC is
+        // bytes 24..26 big-endian, as in the cell's over-the-air SIB1; that firmware's Android RIL byte-swapped it.
+        fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        val m43 = hex("2b0000000100000053020000ae0d080029000301000206001300100000000000123456530200004ed707002900ffffffffffffffffffffffffffffffffff")
+        val m31 = hex("1f00000029000000ae0d080001000000530200009ee6ffffbefbffffa306000036f2ffff03b2e7ffffcbe7ffff18ddffff50b0ffff50b0ffffbefbffffbefbffff50b0ffff50b0ffff9e060000a806000050b0ffff50b0ffff36f2ffff83e7ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff50b0ffff")
+        val parsed = SdmDecode.nrServing(SdmDecode.Bytes(m43)).single()
+        assertEquals(595, parsed.pci)
+        assertEquals(527790, parsed.arfcn)
+        assertEquals(41, parsed.band)
+        assertEquals("310", parsed.mcc)
+        assertEquals("260", parsed.mnc)
+        assertEquals(0x123456, parsed.tac)
+
+        val raw702 = SdmRaw(
+            at = 1_000L, icd = 702,
+            sims = listOf(
+                SdmSimRaw(
+                    slot = 1, subscriptionId = 2, carrier = "T-Mobile", known = true,
+                    items = mapOf(
+                        SdmRaw.key(0x01, 0x00) to item(basic(0x21)),
+                        SdmRaw.key(0x81, 31) to item(m31),
+                        SdmRaw.key(0x81, 43) to item(m43),
+                    ),
+                ),
+            ),
+        )
+        val sim = (SdmDecode.reading(raw702, SdmState()) as Reading.Cells).snapshot.sims.single()
+        assertEquals(0x123456, sim.primary!!.tac)
+    }
+
+    @Test
+    fun dualSimPeerScellsWithZeroMeasurementsAreDropped() {
+        // Real Exynos 5300 DSDS round: SIM 0 (Verizon) has B13 PCell + 4 measured B48 SCells; SIM 1
+        // (T-Mobile) has B2 PCell and the modem copied SIM 0's 4 B48 SCells into SIM 1's CA_INFO with activated=0 and
+        // an all-zero measurement block.
+        fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        val ci0 = hex("b8c00400000000006e1400008c01000014ec2c016c2000007805000003006e14000098010000ec13c42200006c0700000000006e1400009a010000ec13282300006c0700000000006e140000df010000ec138c2300009808")
+        val ca0 = hex("000400000000000000008c016e140000030dbe5a0000030d04adfff2ffcdff03000107000000000000000001008c0187da00000530000000000000007bfff0ff9fff0000000000000000000000000001008c014ddb00000530000000000000007afff0ff9fff0000000000000000000000000001008c0130d8000005300000000000000079ffefffa0ff0000000000000000000000000001008c01f6d800000530000000000000007afff0ff9fff")
+        val ci1 = hex("f4bb0400000000006d03000000010000bce9840398210000200300000300fb040100d900000000193c28000008070000000006ae0d080053020000a81634210000e80300000000064ed70700530200007017fc210000e803")
+        val ca1 = hex("0004000000000000000000016d0300000402bd490000040204aafff8ffc7ff0900010b000000000000000001008c0187da00000530000000000000000000000000000000000000000000000000000001008c014ddb00000530000000000000000000000000000000000000000000000000000001008c0130d800000530000000000000000000000000000000000000000000000000000001008c01f6d800000530")
+
+        // All-zero measurement block on an unmeasured SCell never reports a 0 dB SINR.
+        val rawSim1Carriers = SdmDecode.caInfo(SdmDecode.Bytes(ca1))!!
+        assertEquals(5, rawSim1Carriers.size)
+        assertTrue(rawSim1Carriers.drop(1).all { it.rsrp == null && it.rsrq == null && it.rssi == null && it.sinr == null })
+
+        val sim0Raw = SdmSimRaw(0, 1, "Verizon", true, mapOf(SdmRaw.key(0x01, 0x00) to item(basic(0x17)), SdmRaw.key(0x02, 0x02) to item(ci0), SdmRaw.key(0x02, 0x19) to item(ca0)))
+        val sim1Raw = SdmSimRaw(1, 2, "T-Mobile", true, mapOf(SdmRaw.key(0x01, 0x00) to item(basic(0x17)), SdmRaw.key(0x02, 0x02) to item(ci1), SdmRaw.key(0x02, 0x19) to item(ca1)))
+        val dual = (SdmDecode.reading(SdmRaw(1_000L, 702, listOf(sim0Raw, sim1Raw)), SdmState()) as Reading.Cells).snapshot.sims
+        assertEquals(listOf(55943, 56141, 55344, 55542), dual[0].secondary.map { it.arfcn })
+        assertEquals(5, dual[0].diag!!.carriers.size)
+        assertTrue(dual[1].secondary.isEmpty())
+        assertEquals(1, dual[1].diag!!.carriers.size)
+
+        // Single-SIM: without a peer measuring those SCells, an unmeasured configured SCell stays.
+        val alone = (SdmDecode.reading(SdmRaw(1_000L, 702, listOf(sim1Raw)), SdmState()) as Reading.Cells).snapshot.sims.single()
+        assertEquals(4, alone.secondary.size)
+    }
 
     @Test
     fun servingCellAggregationAndNeighbours() {
@@ -243,6 +305,25 @@ class SdmDecodeTest {
     private fun nrNeighbours(): ByteArray = Out().u32(32).u32(1)
         .u8(0).u32(641760).u32(1).u32(401).u32(-12466).u32(-1640).u32(-325).u32(-9342).u8(6)
         .u32(-12466).u32(-20400).u32(-20400).u32(-20400).u32(-20400).u32(78).bytes()
+
+    /** Metric 32 of an Exynos 5300 (interface 7.03): records of 50 bytes, without the band at the end. */
+    @Test
+    fun nrNeighboursWithoutBand() {
+        val measured = unspaced(
+            "20000000030000000060b40900010000003b0100008dd4ffffb2f8ffff54fdffff25e2ffff048dd4ffff50b0ffff50b0ffff50b0ffff50b0ffff" +
+                "0060b4090001000000890100005fd4ffff5ef9ffff37feffff3ee2ffff045fd4ffff50b0ffff50b0ffff50b0ffff50b0ffff" +
+                "0060b40900010000007a01000089d0ffff7ff9ffff63feffff7cdeffff01b2cfffff50b0ffff50b0ffff50b0ffff50b0ffff",
+        )
+        val sim = (SdmDecode.reading(raw(0x20, SdmRaw.key(0x81, 35) to item(scg()), SdmRaw.key(0x81, 32) to item(measured)), sdm) as Reading.Cells).snapshot.sims.single()
+        val nr = sim.neighbours.filter { it.rat == Rat.NR && it.arfcn == 636000 }
+        assertEquals(listOf(315, 393, 378), nr.map { it.pci })
+        assertEquals(listOf(-111.23, -111.69, -121.51), nr.map { it.rsrp })
+        assertEquals(listOf(-18.7, -16.98, -16.65), nr.map { it.rsrq })
+        assertEquals(listOf(-6.84, -4.57, -4.13), nr.map { it.sinr })
+        assertEquals(listOf(4, 4, 1), nr.map { it.beam })
+        assertEquals(listOf(null, null, null), nr.map { it.band })
+        assertTrue(sim.neighbours.none { it.rat == Rat.NR && it.arfcn!! < 1000 })
+    }
 
     /** 35 without 43 (helper started while the group was up): its carriers are the SCells, the PSCell unknown. */
     @Test
@@ -1028,6 +1109,14 @@ class SdmDecodeTest {
         assertEquals(4.75, lte[0]!!.bler!!, 0.001)
         assertEquals(11.75, lte[2]!!.bler!!, 0.001)
         assertNull(lte[4])
+        // Uninitialized memory past SCell count 0 ("SKYWORKS_SKY53738_11_MSEL0") is ignored rather than read as SCell 0.
+        val garbage = SdmDecode.lteDownlink(packed(
+            "b00400001a0000000303000200000007000100000000000000000000000000000000000000000000000000" +
+                "00000000" +
+                "0002534b59574f524b535f534b5935333733385f31315f4d53454c30000000000000000000000000000000",
+        ))
+        assertEquals(3.0, garbage[0]!!.rbs!!, 0.0)
+        assertNull(garbage[1])
         assertEquals(listOf(0 to 24, 1 to 25), lte[0]!!.codewords.map { it.index to it.mcs })
         // Its codewords by transport block size: the PCell's MCS 24/25 on the table to 64QAM (TBS index 22/23).
         val pcell = SdmDecode.codewordShares(lte[0]!!.codewords, rank = 2)!!
@@ -1307,6 +1396,138 @@ class SdmDecodeTest {
         assertEquals(18_200.0 / 610, before.nr[0].ulRbs!!, 1e-9)
         assertNull(before.nr[1].ulRbs)
         assertEquals(50.0, before.nrPhyUp!!, 1e-9)
+    }
+
+    /**
+     * Interface 7.03 (Exynos 5300). Its 0xF2 28 is another record, so the slot records belong to the SIM whose MAC (13)
+     * counts. Helpers before v43 took the third receiver's SINR (6 dB) for the rank (7) and before v44 misread the
+     * CSI-RS SINR, so those are not read without the helper's marks (word 44 of the power item, word 36 of the SINR's).
+     * Its RRC state is 0xF2 66; 52, a measurement there, must not name one. Interface 9.00 needs no marks.
+     */
+    @Test
+    fun interface703() {
+        val carriers = { rank: Int -> Out().u32(1_000).u32(100).u32(4_600).u32(1_600).u32(0).u32(0).u32(100).u32(0).u32(0)
+            .u32(100).u32(200).u32(0).u32(50_000).u32(rank).bytes() }
+        fun power(rank: Int, layout: Int, cqi: Int) = Out().u32(1_000).u32(1).u32(24).u32(24).u32(0).u32(0).u32(0).u32(0).u32(0).u32(0)
+            .u32(rank).u32(layout).u32(cqi).bytes()
+        fun csi(mark: Int) = Out().u32(1_000).u32(0).u32(0).u32(0).u32(0).u32(0).u32(0).u32(10).u32(90).u32(mark).bytes()
+        val mac = Out().u32(13).u32(1_000).u32(50_000).u32(1_000).u32(50_000).bytes()
+        val other28 = unspaced("1c0000000000000000000000040000000100000088ff0000010000000000fc000000")
+        val other52 = unspaced("34000000010074d5f2d69ad816d72c0158022c0158020a000000")
+        // The fixture's primary cell alone (43's cell count 1): the CSI-RS SINR is told only for a single carrier.
+        val fixture = sa().sims.single().items
+        val cells = fixture.getValue(SdmRaw.key(0x81, 43)).bytes.copyOf().also { it[4] = 1 }
+        val base = fixture.filterKeys { it != SdmRaw.key(0x81, 35) && it != SdmRaw.key(0x82, 52) } + (SdmRaw.key(0x81, 43) to item(cells))
+        fun diag(icd: Int, vararg extra: Pair<Int, SdmItem>) = (SdmDecode.reading(SdmRaw(1_000L, icd, listOf(
+            SdmSimRaw(0, 3, "Test", true, base + extra),
+        )), sdm) as Reading.Cells).snapshot.sims.single().diag!!
+
+        // As helpers before v43 stored it: the rates and the scheduler's figures, but no rank, CSI-SINR or RRC state.
+        val before = diag(
+            703, SdmRaw.key(0x82, 28) to item(other28), SdmRaw.key(0x82, 52) to item(other52), SdmRaw.key(0x81, 13) to item(mac),
+            SdmRaw.key(0x83, 8) to item(carriers(7)), SdmRaw.key(0x83, 6) to item(power(7, 0, 0)), SdmRaw.key(0x83, 9) to item(csi(0)),
+        )
+        val pcell = before.nr.single()
+        assertNull(pcell.ri)
+        assertNull(pcell.cqi)
+        assertNull(pcell.csiSinr)
+        assertNull(before.nrRrcState)
+        assertEquals(46.0, pcell.rbs!!, 1e-9)
+        assertEquals(2.0, pcell.layers!!, 1e-9)
+
+        val now = diag(
+            703, SdmRaw.key(0x82, 66) to item(unspaced("420000000401")), SdmRaw.key(0x81, 13) to item(mac),
+            SdmRaw.key(0x83, 8) to item(carriers(2)), SdmRaw.key(0x83, 6) to item(power(2, 2, 14)), SdmRaw.key(0x83, 9) to item(csi(1)),
+        )
+        assertEquals("CONNECTED", now.nrRrcState)
+        assertEquals(2, now.nr.single().ri)
+        assertEquals(14, now.nr.single().cqi)
+        assertEquals(9.0, now.nr.single().csiSinr!!, 1e-9)
+        assertEquals(24.0, now.nr.single().ulPower!!, 1e-9)
+        // The other SIM's MAC does not count: the records are not its.
+        assertNull(diag(703, SdmRaw.key(0x83, 8) to item(carriers(2)), SdmRaw.key(0x83, 6) to item(power(2, 2, 14))).nr.single().rbs)
+
+        val newer = diag(
+            900, SdmRaw.key(0x82, 28) to item(hex(pscellDownlink)), SdmRaw.key(0x82, 52) to item(unspaced("340000000401")),
+            SdmRaw.key(0x83, 8) to item(carriers(4)), SdmRaw.key(0x83, 9) to item(csi(0)),
+        )
+        assertEquals(4, newer.nr.single().ri)
+        assertEquals(9.0, newer.nr.single().csiSinr!!, 1e-9)
+        assertEquals("CONNECTED", newer.nrRrcState)
+    }
+
+    /**
+     * A log recorded with a message mask that leaves 0xF2 out: no 28 names the SIM of the slot records, so they belong
+     * to the SIM whose NR MAC (13) counts. The CQI is then the carrier's own from 0xF1 1 (helper v46), the SCell's too.
+     * With any 28 in the log, the SIM it names decides as before.
+     */
+    @Test
+    fun slotRecordsWithoutTheRecordThatNamesTheirSim() {
+        fun carrier(rbs: Int, rank: Int) = Out().u32(100).u32(100 * rbs).u32(1_600).u32(0).u32(0).u32(100).u32(0).u32(0)
+            .u32(100).u32(200).u32(10).u32(50_000).u32(rank).bytes()
+        val byCarrier = Out().u32(1_000).bytes() + carrier(46, 2) + carrier(100, 1) + ByteArray(2 * 52) + Out().u32(9).u32(14).bytes()
+        val mac = Out().u32(13).u32(1_000).u32(50_000).u32(1_000).u32(50_000).bytes()
+        fun nr(vararg extra: Pair<Int, SdmItem>) = (SdmDecode.reading(SdmRaw(1_000L, 900, listOf(
+            SdmSimRaw(0, 3, "Test", true, sa().sims.single().items - SdmRaw.key(0x82, 28) + (SdmRaw.key(0x83, 8) to item(byCarrier)) + extra),
+        )), SdmState()) as Reading.Cells).snapshot.sims.single().diag!!.nr
+
+        val (pcell, scell) = nr(SdmRaw.key(0x81, 13) to item(mac))
+        assertEquals(46.0, pcell.rbs!!, 1e-9)
+        assertEquals(16.0, pcell.mcs!!, 1e-9)
+        assertEquals("64QAM", pcell.modulation)
+        assertEquals(10.0, pcell.bler!!, 1e-9)
+        assertEquals(2.0, pcell.layers!!, 1e-9)
+        assertEquals(2 to 9, pcell.ri to pcell.cqi)
+        assertEquals(100.0, scell.rbs!!, 1e-9)
+        assertEquals(1 to 14, scell.ri to scell.cqi)
+
+        // The other SIM: its MAC does not count.
+        assertTrue(nr().all { it.rbs == null && it.ri == null && it.cqi == null })
+        // A 28, however old, that names the other SIM (byte 6).
+        val others = hex(pscellDownlink).also { it[6] = 1 }
+        assertTrue(nr(SdmRaw.key(0x81, 13) to item(mac), SdmRaw.key(0x82, 28) to item(others, age = 60_000)).all { it.rbs == null })
+        // 28's own CQI comes first: 12, the one it counts over its window.
+        assertEquals(12, nr(SdmRaw.key(0x82, 28) to item(hex(pscellDownlink)))[0].cqi)
+    }
+
+    /**
+     * Interface 9.00 (firmware g5400c-250605): 0xF2 28 is another record, 584 bytes, so it names no SIM and
+     * the slot records belong to the SIM whose MAC (13) counts; the RRC state is 50 (helper v48).
+     */
+    @Test
+    fun interface9OfMid2025() {
+        val other28 = ByteArray(584).also { it[0] = 28; it[580] = 1 }
+        val carriers = Out().u32(1_000).u32(100).u32(4_600).u32(1_600).u32(0).u32(0).u32(100).u32(0).u32(0).u32(100).u32(200).u32(0).u32(50_000).u32(2).bytes()
+        val mac = Out().u32(13).u32(1_000).u32(50_000).u32(1_000).u32(50_000).bytes()
+        val fixture = sa().sims.single().items
+        val base = fixture.filterKeys { it != SdmRaw.key(0x81, 35) && it != SdmRaw.key(0x82, 52) && it != SdmRaw.key(0x82, 28) } +
+            (SdmRaw.key(0x81, 43) to item(fixture.getValue(SdmRaw.key(0x81, 43)).bytes.copyOf().also { it[4] = 1 }))
+        // On the second SIM: 28 read as statistics would name the first (byte 6 is 0).
+        fun diag(vararg extra: Pair<Int, SdmItem>) = (SdmDecode.reading(
+            SdmRaw(1_000L, 900, listOf(SdmSimRaw(1, 3, "Test", true, base + extra))), SdmState(),
+        ) as Reading.Cells).snapshot.sims.single().diag!!
+        val now = diag(
+            SdmRaw.key(0x82, 28) to item(other28), SdmRaw.key(0x82, 50) to item(unspaced("320000000401")),
+            SdmRaw.key(0x81, 13) to item(mac), SdmRaw.key(0x83, 8) to item(carriers),
+        )
+        assertEquals("CONNECTED", now.nrRrcState)
+        assertEquals(46.0, now.nr.single().rbs!!, 1e-9)
+    }
+
+    /** Interface 7.03 (helper v45+) gives an SCell's width under 0xF2 183: n3 / 586, 25 MHz. Its 40 is another record. */
+    @Test
+    fun scellWidthOfInterface703() {
+        val table = SdmRaw.key(0x82, 183) to item(Out().u32(183).u32(1).u32(0).u32(3).u32(586).u32(25).u32(0).u32(1).u32(15).u32(3).u32(0).u32(373500).bytes(), age = 30_000)
+        fun width(icd: Int, vararg extra: Pair<Int, SdmItem>): Int? {
+            val items = sa().sims.single().items - SdmRaw.key(0x82, 40) + extra
+            val reading = SdmDecode.reading(SdmRaw(1_000L, icd, listOf(SdmSimRaw(0, 3, "Test", true, items))), SdmState()) as Reading.Cells
+            return reading.snapshot.sims.single().cells.single { it.role == CellRole.SECONDARY }.bandwidthKhz
+        }
+        assertNull(width(703))
+        assertEquals(25_000, width(703, table))
+        assertNull(width(703, SdmRaw.key(0x82, 40) to item(hex(saScellConfig))))
+        assertNull(width(900, table))
+        assertEquals(25_000, width(900, SdmRaw.key(0x82, 40) to item(hex(saScellConfig))))
     }
 
     /** A leg's uplink carrier: PCell 0, an SCell its downlink's; one that sent without a carrier takes a free one. */
@@ -1646,11 +1867,186 @@ class SdmDecodeTest {
         assertEquals(-2, stats.rachPowerOffset)
         assertEquals(7.0, stats.rachTxPower!!, 1e-9)
         assertEquals(24, stats.rachMaxTxPower)
-        // Transport channels while measuring the other SIM's carrier aren't this SIM's; idle there are none.
-        assertNull(read(connected, network, other, own, trch).diag?.wcdma?.bler)
+        // Transport channels while the RF item reports the other SIM's carrier: still this SIM's, the only one connected;
+        // idle there are none.
+        assertEquals(25 * 100.0 / 76, read(connected, network, other, own, trch).diag!!.wcdma!!.bler!!, 1e-9)
         assertNull(read(idle, network, rf, olpc, trch, tpc).diag?.wcdma?.sir)
         // A random access item of another layout (the modem sends one now and then) is not read.
         assertNull(read(connected, network, rf, key(0x28) to item(hex("0000800c00320200000000000000fd0100090000ff0100090000ff02"))).diag?.wcdma?.rachMaxPreambles)
+    }
+
+    /**
+     * 3G statistics as a Tensor G5 logged them (two SIMs): RRC state (0x20), HSDPA (0x15, 200 ms), HSUPA (0x35,
+     * 1 s) and the cells measured on another carrier in idle (0x1D).
+     */
+    @Test
+    fun wcdmaRrcStateHspaStatisticsAndOtherCarriers() {
+        fun hex(text: String) = ByteArray(text.length / 2) { text.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        fun key(command: Int) = SdmRaw.key(0x04, command)
+        val connected = SdmRaw.key(0x01, 0x00) to item(hex("12040100c5ee7dc0cc4d390000000000ffffffffffffff"))
+        val idle = SdmRaw.key(0x01, 0x00) to item(hex("12020100c5ee7dc0cc4d390000000000ffffffffffffff"))
+        val network = key(0x22) to item(hex("8e25442955026f"))
+        val rf = key(0x10) to item(hex("4429b7010624104c"))
+        fun read(vararg items: Pair<Int, SdmItem>) =
+            (SdmDecode.reading(SdmRaw(2_000L, 0, listOf(SdmSimRaw(0, 1, "lifecell", true, mapOf(*items)))), sdm) as Reading.Cells).snapshot.sims.single()
+
+        // RRC state: DCH (PS, HS-DSCH and E-DCH), PCH; none yet while the basic info already says connected.
+        assertEquals("CELL_DCH", read(connected, network, rf, key(0x20) to item(hex("0102010101"), age = 30_000)).diag!!.wcdma!!.rrcState)
+        assertEquals("CELL_PCH", read(idle, network, rf, key(0x20) to item(hex("0302"))).diag!!.wcdma!!.rrcState)
+        assertEquals("CONNECTING", read(connected, network, rf, key(0x20) to item(hex("000001"))).diag!!.wcdma!!.rrcState)
+        assertNull(read(idle, network, rf, key(0x20) to item(hex("0102"))).diag?.wcdma?.rrcState)
+
+        // HSDPA over 200 ms on one carrier: 1531 bytes in 8 blocks (6 QPSK, 2 16QAM) of 20536 bits, one NACKed; CQI 25
+        // in 82 TTIs and 26 in 18; codes 1, 2, 7 and 9 (×2) where scheduled.
+        val hsdpa = key(0x15) to item(hex(
+            "fb05000001ffffff060002000000640008" + "00".repeat(153) + "070000004b000000010011" +
+            "00".repeat(25) +
+            "5c0004000100000000000000000001000000020000000000000000000000000000000800000078006802400978006802" +
+            "780060206020"
+        ))
+        val down = read(connected, network, rf, hsdpa).diag!!.wcdma!!.hsdpa!!
+        assertEquals(1531 * 8 / 200.0 / 1000, down.mbps!!, 1e-9)
+        assertEquals(20536 / 200.0 / 1000, down.mbpsScheduled!!, 1e-9)
+        assertEquals(12.5, down.bler!!, 1e-9)
+        assertEquals(25.18, down.cqi!!, 1e-9)
+        assertEquals(3.875, down.codes!!, 1e-9)
+        assertEquals("QPSK", down.modulation)
+        assertEquals(listOf(6L, 2L, 0L), down.mods)
+        assertTrue(down.carriers.isEmpty())
+        assertNull(read(idle, network, rf, hsdpa).diag?.wcdma?.hsdpa)
+
+        // DC-HSDPA: two carriers, each with its block sizes after it; 84 bytes split by their bits (136 and 792).
+        val dual = key(0x15) to item(hex(
+            "5400000002ffffff010000000000640001" + "00".repeat(95) + "01001c000000000047" + "00".repeat(85) +
+            "630001" + "00".repeat(31) + "010000008800040000000000640004" + "00".repeat(97) +
+            "2000000000001000030001002e000000000002" + "00".repeat(73) + "600004" + "00".repeat(31) +
+            "040000008800b00068017800"
+        ))
+        val two = read(connected, network, rf, dual).diag!!.wcdma!!.hsdpa!!
+        assertTrue(two.dualCarrier)
+        assertEquals(listOf(1, 4), two.carriers.map { it.transportBlocks })
+        assertEquals(listOf(100.0, 25.0), two.carriers.map { it.bler })
+        assertEquals(84 * 8 * 792.0 / 928 / 200 / 1000, two.carriers[1].mbps!!, 1e-9)
+        assertEquals(792 / 200.0 / 1000, two.carriers[1].mbpsScheduled!!, 1e-9)
+
+        // HSUPA over a second: 1686 bytes, 18 blocks ACKed and 9 NACKed, every one of 500 TTIs happy, E-TFCI per block.
+        val hsupa = key(0x35) to item(hex("e803000096060000120009000000000000000000000000000000000001000000000000000000000000000000b701f40100001b001b0000000a0a0a0a0a0a0a0a0a0a0a1f0a0a3d3d3d1f3d3d3d1f3d3d3d1f1f"))
+        val up = read(connected, network, rf, hsupa).diag!!.wcdma!!.hsupa!!
+        assertEquals(1686 * 8 / 1000.0 / 1000, up.mbps!!, 1e-9)
+        assertEquals(2, up.ttiMs)
+        assertEquals(100.0 / 3, up.retx!!, 1e-9)
+        assertEquals(100.0, up.happy!!, 1e-9)
+        assertEquals(834.0 / 27, up.etfci!!, 1e-9)
+        assertEquals("QPSK", up.modulation)
+        // Receiver-wide: the only SIM with a 3G connection's, also while the RF item reports the other SIM's carrier;
+        // with both connected (a moment while one sets up), only the one whose carrier the RF item names.
+        val elsewhere = key(0x10) to item(hex("f1292c0110261b3f"))
+        assertNotNull(read(connected, network, elsewhere, hsupa).diag?.wcdma?.hsupa)
+        val both = SdmDecode.reading(
+            SdmRaw(
+                2_000L, 0,
+                listOf(
+                    SdmSimRaw(0, 1, "lifecell", true, mapOf(connected, network, elsewhere, hsupa)),
+                    SdmSimRaw(1, 2, "Vodafone", true, mapOf(connected, network, elsewhere, hsupa)),
+                ),
+            ),
+            sdm,
+        ) as Reading.Cells
+        assertNull(both.snapshot.sims.first().diag?.wcdma?.hsupa)
+
+        // Idle: a cell on another carrier (10737, PSC 300) beside the reselection cells of the serving one.
+        val reselection = key(0x1C) to item(Out().u16(1).u16(261).u16(-96 and 0xFFFF).u16(-6 and 0xFFFF).bytes())
+        val other = read(idle, network, rf, reselection, key(0x1D) to item(hex("0100f1292c01a6fff7ff"))).cells
+        assertEquals(listOf(439 to 10564, 261 to 10564, 300 to 10737), other.map { it.pci to it.arfcn })
+        assertEquals(-9.0, other[2].rsrq!!, 1e-9)
+        assertEquals(1, other[2].band)
+    }
+
+    @Test
+    fun wcdmaRlcAndPowerControl() {
+        fun hex(text: String) = ByteArray(text.length / 2) { text.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        fun key(command: Int) = SdmRaw.key(0x04, command)
+        // Records of a Tensor G5 log on one network (UARFCN 10564, PSC 439) and of the same phone's log on another.
+        val connected = SdmRaw.key(0x01, 0x00) to item(hex("12040100c5ee7dc0cc4d390000000000ffffffffffffff"))
+        val idle = SdmRaw.key(0x01, 0x00) to item(hex("12020100c5ee7dc0cc4d390000000000ffffffffffffff"))
+        val network = key(0x22) to item(hex("8e25442955026f"))
+        val rf = key(0x10) to item(hex("4429b7010624104c"))
+        var state = SdmState()
+        fun read(at: Long, vararg items: Pair<Int, SdmItem>) =
+            (SdmDecode.reading(SdmRaw(at, 0, listOf(SdmSimRaw(0, 1, "lifecell", true, mapOf(*items)))), state) as Reading.Cells)
+                .snapshot.sims.single().diag?.wcdma
+
+        // RLC bytes by bearer over a second (0x3B): the first record seen is not read, the next, 1003 ms on, is: data
+        // bearer 9 sent 3005 bytes (91 blocks, 1 again) and got 1753.
+        val first = key(0x3B) to item(hex("e8030000e80300000101ffff0902ffff4f01000000000000000000000902ffff000000000000000000000000"))
+        val next = key(0x3B) to item(hex("e8030000e80300000101ffff0902ffffbd0b00005b000000010000000902ffffd90600001f00000000000000"), age = 97)
+        assertNull(read(10_000, connected, network, rf, first)?.rlcUpMbps)
+        val second = read(11_000, connected, network, rf, next)!!
+        assertEquals(3005 * 8 / 1000.0 / 1000, second.rlcUpMbps!!, 1e-9)
+        assertEquals(1753 * 8 / 1000.0 / 1000, second.rlcDownMbps!!, 1e-9)
+        // 167 s after the record before: this one held 165 s of bearer 9 beside a call's AMR bearers, and is not read.
+        val late = key(0x3B) to item(hex(
+            "e8030000e80300000404ffff0503ffff0000000000000000000000000603ffff0000000000000000000000000703ffff00000000000000000000" +
+                "00000902ffffd21d0000cd000000030000000503ffff0000000000000000000000000603ffff0000000000000000000000000703ffff00000000" +
+                "00000000000000000902ffff880600002f00000000000000"
+        ))
+        assertNull(read(178_000, connected, network, rf, late)?.rlcUpMbps)
+
+        // The SIM's acknowledged PDUs (0x31) a second apart: data bearer 9 sent 237, 62 of them again,
+        // and got 88, none in error; signalling bearer 2 is left out. Without a 0x3B record then, no rates.
+        fun am(vararg bearers: Pair<List<Int>, List<Int>>): ByteArray {
+            val out = Out().u8(bearers.size)
+            for ((up, _) in bearers) {
+                out.u8(up[0])
+                for (k in 1..7) out.u32(up[k])
+                out.u16(up[8])
+                for (k in 9..15) out.u32(up[k])
+                for (k in 16..18) out.u16(up[k])
+            }
+            for ((_, down) in bearers) {
+                out.u8(down[0])
+                for (k in 1..6) out.u32(down[k])
+                for (k in 7..10) out.u16(down[k])
+            }
+            return out.bytes()
+        }
+        val before = am(
+            listOf(2, 0, 161, 123, 123, 8, 0, 58, 64, 0, 0, 0, 0, 0, 0, 0, 45, 45, 0) to listOf(2, 181, 85, 0, 181, 78, 0, 64, 64, 128, 0),
+            listOf(9, 0, 0, 2125, 2125, 6, 0, 12, 2047, 0, 0, 0, 0, 0, 0, 0, 1925, 1860, 0) to listOf(9, 86, 173, 0, 86, 41, 0, 32, 41, 2079, 0),
+        )
+        val after = am(
+            listOf(2, 0, 167, 126, 126, 8, 0, 60, 64, 0, 0, 0, 0, 0, 0, 0, 48, 48, 0) to listOf(2, 189, 89, 0, 189, 81, 0, 71, 71, 135, 0),
+            listOf(9, 0, 0, 2362, 2362, 68, 0, 17, 1024, 0, 0, 0, 0, 0, 0, 0, 2100, 2100, 0) to listOf(9, 174, 211, 0, 174, 49, 0, 124, 124, 2171, 0),
+        )
+        state = SdmState()
+        assertNull(read(20_000, connected, network, rf, key(0x31) to item(before, age = 128))?.rlcUpRetx)
+        val retx = read(21_004, connected, network, rf, key(0x31) to item(after, age = 125))!!
+        assertEquals(62 * 100.0 / 237, retx.rlcUpRetx!!, 1e-9)
+        assertEquals(0.0, retx.rlcDownError!!, 1e-9)
+        assertNull(retx.rlcUpMbps)
+        // A second without PDUs had no RLC traffic: rates 0 once the modem sends RLC statistics (its last record, a zero
+        // one, long ago), unknown from a helper that does not ask for them.
+        val zero = key(0x3B) to item(hex("e8030000e80300000101ffff0902ffff0000000000000000000000000902ffff"), age = 9_000)
+        val quiet = read(22_000, connected, network, rf, key(0x31) to item(after, age = 120), zero)!!
+        assertEquals(0.0, quiet.rlcUpMbps!!, 1e-9)
+        assertEquals(0.0, quiet.rlcUpRetx!!, 1e-9)
+        assertNull(read(22_500, connected, network, rf, key(0x31) to item(after, age = 620))!!.rlcUpMbps)
+        assertNull(read(23_000, idle, network, rf, key(0x31) to item(after, age = 120))?.rlcUpRetx)
+
+        // DPCCH power beside HSUPA (0x2A: transmit power −7 dBm, DPCCH −10 dBm).
+        val hsupa = key(0x35) to item(hex("e803000096060000120009000000000000000000000000000000000001000000000000000000000000000000b701f40100001b001b0000000a0a0a0a0a0a0a0a0a0a0a1f0a0a3d3d3d1f3d3d3d1f3d3d3d1f1f"))
+        val power = key(0x2A) to item(hex("0f000000000000000f0f0c0f00000000000000000000000000000000000000f9fffffff6fffffff6fffffff8fffffff8fffffff8ffffff"))
+        assertEquals(-10.0, read(30_000, connected, network, rf, hsupa, power)!!.hsupa!!.dpcchPower!!, 1e-9)
+        // Its transmit power stands in while the RF item reports the other SIM's carrier.
+        assertEquals(-7.0, read(30_500, connected, network, key(0x10) to item(hex("f1292c0110261b3f")), power)!!.txPower!!, 1e-9)
+
+        // Power control on a dedicated channel (0x29), algorithm 1 with 1 dB steps as the SIM's RRC messages set it up;
+        // not once the RRC state has left CELL_DCH.
+        val dpch = key(0x29) to item(hex("18a6ff000000000f00018488390004f7ff"), age = 900)
+        val dch = read(31_000, connected, network, rf, dpch, key(0x20) to item(hex("0102010101")))!!
+        assertEquals(1, dch.powerControlAlgorithm)
+        assertEquals(1, dch.tpcStepDb)
+        assertNull(read(32_000, idle, network, rf, dpch, key(0x20) to item(hex("0302")))?.powerControlAlgorithm)
     }
 
     /** A 2G serving cell's item (made up): 001-01, RAC 1, RxLev 22. */
@@ -1835,6 +2231,140 @@ class SdmDecodeTest {
     }
 
     @Test
+    fun lteDownUnscheduledCountsU16NackBoundsAndTally() {
+        fun hex(text: String) = ByteArray(text.length / 2) { text.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        // Real 43-byte PCell block (ICD 6.22): RB 0xFF, stale order0 2 (QPSK), ACK 25, NACK 0, RB counter 505.
+        val realUnsched = hex("00000000f9010000ffffff0200000019000000000000000000000000000000000000000000000000000000")
+        // Real 47-byte record (ICD 9.00, 0 SCells): RB 4, MCS 5/30, orders 2/4, ACK 75, NACK 321 (0x0141), BLER 8100.
+        val realWideNack = hex("a41f00008c3e000004051e020400004b00410100000000000000000000000000000000000000000000340000000000")
+        // Real 133-byte record (ICD 9.00, 2 SCells): PCell 422/45, SCell 1 stale 2571/666 (3237 > 2000), SCell 2 265/66.
+        val realStaleScell = hex(
+            "84030000df4f0000401e1e06060000a6012d00000000000000000000000000000000000000000000000200" +
+                "02000000" +
+                "84030000e8d4020064090d020400000b0a9a02000000000000000000000000000000000000000000003200" +
+                "6c070000c0360000640e140406000009014200000000000000000000000000000000000000000000000a00",
+        )
+        // Real 133-byte record (ICD 7.03, 2 SCells, 4709 ms gap): PCell 1703/215, SCell 1 2816/277 (3093 <= 2*4709, rbc 139806).
+        val realLongGap = hex(
+            "e8030000e75f010058000002020000a706d700000000000000000000000000000000000000000000000000" +
+                "02000000" +
+                "200300001e220200640a0804020000000b1501000000000000000000000000000000000000000000000000" +
+                "c409000000000000ffffffffff000000000000000000000000000000000000000000000000000000000000",
+        )
+        // Real 47-byte zero-block record (ICD 7.03, 0 SCells): RB 0xFF, ACK 0, NACK 0.
+        val realZero = hex("0000000000000000ffffff020200000000000000000000000000000000000000000000000000000000000000000000")
+
+        // Fault 1: real RB 0xFF record with stale order 2 counts ACK/NACK only, not RBs/MCS/modulation/layers.
+        val unsched = SdmDecode.lteDownlink(SdmDecode.Bytes(realUnsched), icd = 622).first()!!
+        assertEquals(25, unsched.blocks)
+        assertEquals(0.0, unsched.bler!!, 1e-9)
+        assertNull(unsched.rbs)
+        assertNull(unsched.mcs)
+        assertNull(unsched.modulation)
+        assertEquals(0, unsched.records)
+        assertNull(SdmDecode.lteLayers(unsched, 2))
+
+        val sumUnsched = Out().u32(1_000).u32(0).u32(0).u32(25).u32(0).apply { repeat(14) { u32(0) } }.bytes()
+        val sumParsed = SdmDecode.lteDownSecond(SdmDecode.Bytes(sumUnsched)).first()!!
+        assertEquals(25, sumParsed.blocks)
+        assertEquals(0.0, sumParsed.bler!!, 1e-9)
+        assertNull(sumParsed.rbs)
+        assertNull(sumParsed.mcs)
+        assertNull(sumParsed.modulation)
+        assertEquals(0, sumParsed.records)
+
+        // Fault 2: real 16-bit NACK (ACK 75, NACK 321 = 0x0141, BLER 81.06%).
+        val wideNack = SdmDecode.lteDownlink(SdmDecode.Bytes(realWideNack), icd = 900).first()!!
+        assertEquals(396, wideNack.blocks)
+        assertEquals(321 * 100.0 / 396, wideNack.bler!!, 1e-9)
+
+        // Physical 2 blocks/ms bound: stale SCell 1 (3237 blocks at 1000 ms floor) dropped; PCell and SCell 2 kept.
+        val stale = SdmDecode.lteDownlink(SdmDecode.Bytes(realStaleScell), icd = 900)
+        assertEquals(467, stale[0]!!.blocks)
+        assertNull(stale[1])
+        assertEquals(331, stale[2]!!.blocks)
+
+        // Raw-path gap bound: real 3093-block SCell 1 is dropped at 1000 ms floor, kept when the gap between raw 0x12
+        // snapshots is 4709 ms (matching the helper's gap rule).
+        assertNull(SdmDecode.lteDownlink(SdmDecode.Bytes(realLongGap), icd = 703)[1])
+        val gapState = SdmState()
+        val caTwoScells = unspaced(
+            "03020c00000008000000dd01640000000501b44600000501049dfff8ffbaff0d00020a0c000000080000000301ee01220b0000050772" +
+                "510000050700a1fff8ffbdff0e00020c0000000000000000000101ee009c180000031400000000000000a5fff4ffc3ff0b00020b",
+        )
+        SdmDecode.reading(
+            SdmRaw(
+                10_000L, 703,
+                listOf(SdmSimRaw(0, 1, "Test", true, mapOf(
+                    SdmRaw.key(0x01, 0x00) to item(Out().u8(0x17).bytes()),
+                    SdmRaw.key(0x02, 0x02) to item(Out().u32(25501).u32(0).u32(100).u16(477).u16(0).u16(-8500).u16(0).u32(8500).u32(900).u8(0).bytes()),
+                    SdmRaw.key(0x02, 0x19) to item(caTwoScells),
+                    SdmRaw.key(0x02, 0x12) to item(realZero, age = 100),
+                ))),
+            ),
+            gapState,
+        )
+        val afterGap = (SdmDecode.reading(
+            SdmRaw(
+                14_709L, 703,
+                listOf(SdmSimRaw(0, 1, "Test", true, mapOf(
+                    SdmRaw.key(0x01, 0x00) to item(Out().u8(0x17).bytes()),
+                    SdmRaw.key(0x02, 0x02) to item(Out().u32(25501).u32(0).u32(100).u16(477).u16(0).u16(-8500).u16(0).u32(8500).u32(900).u8(0).bytes()),
+                    SdmRaw.key(0x02, 0x19) to item(caTwoScells),
+                    SdmRaw.key(0x02, 0x12) to item(realLongGap, age = 100),
+                ))),
+            ),
+            gapState,
+        ) as Reading.Cells).snapshot.sims.single().diag!!
+        assertEquals(1918, afterGap.carriers[0].transportBlocks)
+        assertEquals(3093, afterGap.carriers[1].transportBlocks)
+        // Re-reading the same raw 0x12 snapshot 1 s later (within 50 ms jitter) keeps the measured gap.
+        val repeated = (SdmDecode.reading(
+            SdmRaw(
+                15_709L, 703,
+                listOf(SdmSimRaw(0, 1, "Test", true, mapOf(
+                    SdmRaw.key(0x01, 0x00) to item(Out().u8(0x17).bytes()),
+                    SdmRaw.key(0x02, 0x02) to item(Out().u32(25501).u32(0).u32(100).u16(477).u16(0).u16(-8500).u16(0).u32(8500).u32(900).u8(0).bytes()),
+                    SdmRaw.key(0x02, 0x19) to item(caTwoScells),
+                    SdmRaw.key(0x02, 0x12) to item(realLongGap, age = 1_100),
+                ))),
+            ),
+            gapState,
+        ) as Reading.Cells).snapshot.sims.single().diag!!
+        assertEquals(3093, repeated.carriers[1].transportBlocks)
+
+        // Fault 3: tally word at offset 612 distinguishes seconds with no 0x12 from seconds with zero-block 0x12,
+        // and prevents stale raw 0x12 fallback when 0x83 7 is present.
+        fun sumWithTally(tally: Long) = Out().u32(1_000).apply { repeat(8 * 18 + 8) { u32(0) }; u32(tally.toInt()) }.bytes()
+        val modsZero = Out().u32(1_000).bytes()
+        fun diagOf(vararg items: Pair<Int, SdmItem>) = (SdmDecode.reading(raw(0x17, *items), SdmState()) as Reading.Cells).snapshot.sims.single().diag!!
+
+        val noRec = diagOf(
+            SdmRaw.key(0x83, 7) to item(sumWithTally(1L), age = 100),
+            SdmRaw.key(0x83, 5) to item(modsZero, age = 100),
+            SdmRaw.key(0x02, 0x12) to item(realWideNack, age = 500),
+        )
+        assertFalse(noRec.lteDownCounted)
+        assertFalse(noRec.lteDownModsCounted)
+        assertEquals(0, noRec.carriers[0].transportBlocks)
+
+        val zeroRec = diagOf(
+            SdmRaw.key(0x83, 7) to item(sumWithTally(3L), age = 100),
+            SdmRaw.key(0x83, 5) to item(modsZero, age = 100),
+            SdmRaw.key(0x02, 0x12) to item(realWideNack, age = 500),
+        )
+        assertTrue(zeroRec.lteDownCounted)
+        assertTrue(zeroRec.lteDownModsCounted)
+        assertEquals(0, zeroRec.carriers[0].transportBlocks)
+
+        // Pre-tally legacy sums (without tally bit 0): empty sum follows raw 0x12 age; non-empty sum counts alone.
+        val emptyLegacy = Out().u32(1_000).bytes()
+        assertFalse(diagOf(SdmRaw.key(0x83, 7) to item(emptyLegacy, age = 100), SdmRaw.key(0x02, 0x12) to item(realZero, age = 1_500)).lteDownCounted)
+        assertTrue(diagOf(SdmRaw.key(0x83, 7) to item(emptyLegacy, age = 100), SdmRaw.key(0x02, 0x12) to item(realZero, age = 1_000)).lteDownCounted)
+        assertTrue(diagOf(SdmRaw.key(0x83, 7) to item(sumUnsched, age = 100)).lteDownCounted)
+    }
+
+    @Test
     fun lteBandIsTheChannelsAndAnIdentityOfAnotherBandIsAnotherCells() {
         // Pixel 9: the serving cell item named the last cell whose SIB1 the modem read (a band 1 cell) while it stayed
         // on B7 2850 / 494, giving B1 with channel 2850 for 29 s and that other cell's identity.
@@ -2010,5 +2540,280 @@ class SdmDecodeTest {
         val v41 = rtp(1_000, 50, 50 * 45, 0, 0x42c2a136, 45, 100, 4_500, 16_000, 448, 0, 45, 48, 48 * 38, 48 * 45)
         val new = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x83, 4) to item(v41)), sdm) as Reading.Cells).snapshot.sims.single().diag!!.rtpUp!!
         assertEquals(5.0, new.headerBytes!!, 1e-9)
+        assertNull(new.bandwidthHz)
+        // What the phone's IMS service said: super-wideband, 24.4 kbit/s, a round trip of 29 ms.
+        val told = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x83, 4) to item(v41), SdmDecode.imsCodecKey to item(rtp(32_000, 24_400, 29))), sdm) as Reading.Cells).snapshot.sims.single().diag!!
+        assertEquals(32_000, told.rtpUp!!.bandwidthHz)
+        assertEquals(14, told.callLink!!.latencyMs)
+    }
+
+    @Test
+    fun impossibleCaInfoCarrierThroughputSpikeIsDropped() {
+        // Real LTE 0x19 (CA_INFO) frame from a Shannon S5300 (ICD 7.03) just before SCell teardown /
+        // handover: PCell B3 20 MHz PCI 301 at 464 / 138 kbps, activated SCell B1 15 MHz PCI 448 reporting a counter
+        // spike of 12,341,859 kbps (12.34 Gbps, physically impossible on a single LTE carrier; 0x12 had 0 blocks).
+        val spike = unspaced(
+            "02013354bc008a0000002d010a07000005035a4d0000050304b5fff1ffdafffdff0309d00100008a000000" +
+                "0101c00177010000040100000000000000adffedffd5fff9ff03076352bc",
+        )
+        val carriers = SdmDecode.caInfo(SdmDecode.Bytes(spike))!!
+        assertEquals(listOf(464L, 0L), carriers.map { it.dlKbps })
+        assertEquals(listOf(138L, 0L), carriers.map { it.ulKbps })
+
+        // Layer rates sum the cleaned carrier rates rather than the bogus 12.34 Gbps spike.
+        val rlc = ByteArray(4) // 0 bearers -> 0 bytes, forces lteLayerRates to build
+        val diag = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(spike), SdmRaw.key(0x02, 0x4B) to item(rlc)), sdm) as Reading.Cells)
+            .snapshot.sims.single().diag!!
+        assertEquals(listOf(0.464, 0.0), diag.carriers.map { it.mbps })
+        assertEquals(0.464, diag.lteLayers!!.macDown, 1e-9)
+
+        // Legitimate high LTE single-carrier rates (e.g. 450 Mbps DL / 150 Mbps UL) stay intact; impossible UL drops.
+        val high = SdmDecode.Bytes(spike)
+            .withU32(35, 450_000L) // PCell dlKbps
+            .withU32(39, 150_000L) // PCell ulKbps
+            .withU32(70, 500_000L) // SCell dlKbps
+            .withU32(74, 1_000_000L) // SCell ulKbps (impossible on one LTE carrier)
+        val checked = SdmDecode.caInfo(high)!!
+        assertEquals(listOf(450_000L, 500_000L), checked.map { it.dlKbps })
+        assertEquals(listOf(150_000L, 0L), checked.map { it.ulKbps })
+    }
+
+    /** Active DL BWP from 0xF1 44 / 0xF2 40 and live per-CC override from item 12's tail (helper v52). */
+    @Test
+    fun nrActiveBwpAndPerAntennaCsiSinrRx() {
+        val best = Out().u32(31).u32(78).u32(630000).u32(1).u32(101)
+            .u32(-8500).u32(-1000).u32(2000).u32(-6200).u8(3).u32(0)
+            .u32(-8500).u32(-8600).u32(-8400).u32(-8700).bytes()
+        // 0xF1 44: 100 MHz DL/UL, active BWP = 1, SCS = 30 kHz, DL/UL ARFCN 630000.
+        val cfg44 = Out().u32(44).u32(100).u32(100).u32(1).u32(30).u32(3).u32(630000).u32(630000).bytes()
+        // Item 12 (v52): 1 carrier (PHY 0) with live active BWP = 2 (encoded as 3 in tail).
+        val cc12 = Out().u32(1_000).u32(1).u32(0)
+            .u32(50).u32(5000).u32(1000).u32(0).u32(0).u32(10).u32(40).u32(0)
+            .u32(50).u32(200).u32(2).u32(25000).u32(4).u32(13)
+            .u32(3) // tail: BWP 2 + 1
+            .bytes()
+        // Item 9 (v52): 4 chains best sum 32 (2 samples -> 16.0), per-RX counts=2 sums=(28, 30, 26, 32) -> (14, 15, 13, 16).
+        val csi9 = Out().u32(1_000)
+            .u32(0).u32(0).u32(0).u32(0).u32(0).u32(0).u32(2).u32(32)
+            .u32(1)
+            .u32(2).u32(28).u32(2).u32(30).u32(2).u32(26).u32(2).u32(32).bytes()
+        val mac = Out().u32(13).u32(1000).u32(25000).u32(1000).u32(25000).bytes()
+        val sa = (SdmDecode.reading(
+            raw(
+                0x21,
+                SdmRaw.key(0x81, 31) to item(best),
+                SdmRaw.key(0x81, 44) to item(cfg44),
+                SdmRaw.key(0x81, 13) to item(mac),
+                SdmRaw.key(0x83, 12) to item(cc12),
+                SdmRaw.key(0x83, 9) to item(csi9),
+            ),
+            sdm,
+        ) as Reading.Cells).snapshot.sims.single().diag!!.nr.single()
+        // Live DCI BWP (2) overrides static 0xF1 44 BWP (1); per-RX CSI-RS SINR is populated for single carrier.
+        assertEquals(2, sa.bwp)
+        assertEquals(16.0, sa.csiSinr!!, 1e-6)
+        assertEquals(listOf(14.0, 15.0, 13.0, 16.0), sa.csiSinrRx)
+
+        // Without item 12 (idle carrier), active BWP falls back to 0xF1 44 (1); old 40-byte item 9 keeps csiSinrRx null.
+        val csi9Old = csi9.copyOf(40)
+        val idle = (SdmDecode.reading(
+            raw(
+                0x21,
+                SdmRaw.key(0x81, 31) to item(best),
+                SdmRaw.key(0x81, 44) to item(cfg44),
+                SdmRaw.key(0x81, 13) to item(mac),
+                SdmRaw.key(0x83, 9) to item(csi9Old),
+            ),
+            sdm,
+        ) as Reading.Cells).snapshot.sims.single().diag!!.nr.single()
+        assertEquals(1, idle.bwp)
+        assertEquals(16.0, idle.csiSinr!!, 1e-6)
+        assertNull(idle.csiSinrRx)
+
+        // 0xF2 40 SCell config exposes active BWP as well.
+        val scells = SdmDecode.scellConfigs(packed("28000000020001001c0036020a00000001000f00030000000000b863020002004e0077015000000001001e00030000000000f09c0900"))
+        assertEquals(listOf(1, 1), scells.map { it.config.bwp })
+    }
+
+    /** LTE 0x75 (RX RTP Stat Info): 1/8 ms jitter fallback alongside 0x83 3, standalone fallback, and VoNR SA support. */
+    @Test
+    fun rtpStatRxJitterUnitsAndFallback() {
+        fun words(vararg v: Int) = Out().apply { v.forEach { u32(it) } }.bytes()
+        // 0x75: duration 1000 ms, 50 packets, 2250 bytes, 2 lost, 1 dropped, 3 late, mean jitter 36 (36/8 = 4.5 ms), max jitter 80, max delta 160, avg size 45.
+        val stat75 = words(1_000, 50, 2_250, 2, 1, 3, 36, 80, 160, 45)
+        // 0x83 3 with jitter = 0 falls back to 0x75's 4.5 ms.
+        val rtpZeroJitter = words(1_000, 50, 50 * 45, 0, 0x42c2a136, 45, 100, 0, 16_000, 448, 0, 45)
+        val combined = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x83, 3) to item(rtpZeroJitter), SdmRaw.key(0x02, 0x75) to item(stat75)), sdm) as Reading.Cells)
+            .snapshot.sims.single().diag!!.rtpDown!!
+        assertEquals(4.5, combined.jitterMs, 1e-9)
+        assertEquals(1L, combined.modemDropped)
+        assertEquals(3L, combined.modemLate)
+
+        // 0x83 3 with non-zero RFC 3550 jitter (3.2 ms) keeps its own jitter.
+        val rtpWithJitter = words(1_000, 50, 50 * 45, 0, 0x42c2a136, 45, 100, 3_200, 16_000, 448, 0, 45)
+        val kept = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x83, 3) to item(rtpWithJitter), SdmRaw.key(0x02, 0x75) to item(stat75)), sdm) as Reading.Cells)
+            .snapshot.sims.single().diag!!.rtpDown!!
+        assertEquals(3.2, kept.jitterMs, 1e-9)
+
+        // 0x75 alone (without 0x71 / 0x83 3) still reports received RTP stats, including on NR SA (VoNR).
+        val bestSa = Out().u32(31).u32(78).u32(630000).u32(1).u32(101).u32(-8500).u32(-1000).u32(2000).u32(-6200).u8(3).bytes()
+        val vonr = (SdmDecode.reading(raw(0x21, SdmRaw.key(0x81, 31) to item(bestSa), SdmRaw.key(0x02, 0x75) to item(stat75)), sdm) as Reading.Cells)
+            .snapshot.sims.single().diag!!.rtpDown!!
+        assertEquals(50, vonr.packets)
+        assertEquals(4.5, vonr.jitterMs, 1e-9)
+        assertEquals(1L, vonr.modemDropped)
+        assertEquals(3L, vonr.modemLate)
+        assertEquals(45, vonr.payloadBytes)
+
+        // Trimmed 0x75 (only duration and packets non-zero) still decodes; zero packets returns null.
+        assertEquals(50, SdmDecode.rtpFromModemStats(SdmDecode.Bytes(words(1_000, 50)))!!.packets)
+        assertNull(SdmDecode.rtpFromModemStats(SdmDecode.Bytes(words(1_000, 0))))
+    }
+
+    /** 2G GSM dedicated channel from EDGE 0x05 + 0x0B (guarded by channel type 1..5 so packet mode stays clean). */
+    @Test
+    fun gsmDedicatedChannelAndGuard() {
+        // EDGE 0x05 (38 bytes): ARFCN 74, BSIC 20, RxLev 35, PLMN 262-01, LAC 0x1234, CID 0x5678,
+        // DTX=1 (@18), mode=7 -> AMR Speech V3 0x41 (@25), chType=1 -> TCH/F (@26), cipher=1 (@27), txPower=29 dBm (@28), TA=7 (@29), C1=24, C2=24.
+        val scellVoice = Out().u16(74).u8(20).u8(35).u8(0).u8(0).u8(0).u8(0x62).u8(0xF2).u8(0x10)
+            .u8(0x12).u8(0x34).u8(1).u8(0x56).u8(0x78).u8(1).u8(1).u8(0)
+            .u8(1) // DTX = 1
+            .u8(0).u8(0).u8(0)
+            .u8(0).u8(0).u8(0) // chDesc
+            .u8(7) // mode enum 7 -> 0x41 (Speech V3 AMR)
+            .u8(1) // chType 1 -> TCH/F (0)
+            .u8(1) // cipher On (algorithm unspecified -> cipher stays null)
+            .u8(29) // Tx power direct dBm
+            .u8(7) // TA = 7
+            .u8(24).u8(24).u16(0).u16(0).u16(0).bytes()
+        // EDGE 0x0B: RxLevFull=40 (@6), RxQualFull=2 (@8), RxLevSub=42 (@10), RxQualSub=1 (@12), TxLev=28 dBm (@14).
+        val meas = Out().u16(0).u16(0).u16(0).u16(40).u16(2).u16(42).u16(1).u16(28).bytes()
+        val voice = (SdmDecode.reading(
+            raw(0x10, SdmRaw.key(0x03, 0x05) to item(scellVoice), SdmRaw.key(0x03, 0x0B) to item(meas)),
+            sdm,
+        ) as Reading.Cells).snapshot.sims.single().diag!!.gsm!!
+        val ded = voice.dedicated!!
+        assertEquals(0, ded.type)
+        assertEquals(0x41, ded.mode)
+        assertEquals(true, ded.dtx)
+        assertNull(ded.cipher)
+        assertNull(ded.txLevel)
+        assertEquals(7, ded.timingAdvance)
+        assertEquals(40, ded.rxLevFull)
+        assertEquals(42, ded.rxLevSub)
+        assertEquals(2, ded.rxQualFull)
+        assertEquals(1, ded.rxQualSub)
+        assertEquals(28, voice.txDbm)
+        assertEquals(7, voice.timingAdvance)
+
+        // With chType = 0 (idle / GPRS packet mode), dedicated and timingAdvance must stay null even if byte 29 != 0.
+        val scellIdle = scellVoice.copyOf().also { it[26] = 0 }
+        val idle = (SdmDecode.reading(
+            raw(0x13, SdmRaw.key(0x03, 0x05) to item(scellIdle), SdmRaw.key(0x03, 0x0B) to item(meas)),
+            sdm,
+        ) as Reading.Cells).snapshot.sims.single().diag!!.gsm!!
+        assertNull(idle.dedicated)
+        assertNull(idle.timingAdvance)
+        assertNull(idle.txDbm)
+    }
+
+    @Test
+    fun secgapWcdmaSirFallbackTpcUpAndGprsBep() {
+        fun hex(text: String) = ByteArray(text.length / 2) { text.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        fun key(group: Int, cmd: Int) = SdmRaw.key(group, cmd)
+        val connected = key(0x01, 0x00) to item(hex("12040100c5ee7dc0cc4d390000000000ffffffffffffff"))
+        val idle = key(0x01, 0x00) to item(hex("12020100c5ee7dc0cc4d390000000000ffffffffffffff"))
+        val network = key(0x04, 0x22) to item(hex("8e25442955026f"))
+        val rf = key(0x04, 0x10) to item(hex("4429b7010624104c"))
+        fun wcdma(vararg extra: Pair<Int, SdmItem>) =
+            (SdmDecode.reading(SdmRaw(1_000L, 900, listOf(SdmSimRaw(0, 1, "Test", true, mapOf(*extra)))), SdmState()) as Reading.Cells)
+                .snapshot.sims.single().diag?.wcdma
+
+        // WCDMA 0x04:0x00 fallback SIR (positive and negative), overridden by 0x04:0x14, null when 0 or disconnected.
+        assertEquals(5.1, wcdma(connected, network, rf, key(0x04, 0x00) to item(hex("a30100003401000033003000")))!!.sir!!, 1e-9)
+        assertEquals(-0.2, wcdma(connected, network, rf, key(0x04, 0x00) to item(hex("17010000ed000000feff1800")))!!.sir!!, 1e-9)
+        assertNull(wcdma(connected, network, rf, key(0x04, 0x00) to item(hex("a30100003401000000003000")))?.sir)
+        assertEquals(5.3, wcdma(connected, network, rf, key(0x04, 0x00) to item(hex("a30100003401000033003000")), key(0x04, 0x14) to item(hex("350031000000")))!!.sir!!, 1e-9)
+        assertNull(wcdma(idle, network, rf, key(0x04, 0x00) to item(hex("a30100003401000033003000")))?.sir)
+        assertEquals(5.1, wcdma(connected, network, rf, key(0x04, 0x00) to item(hex("a30100003401000033")))!!.sir!!, 1e-9)
+
+        // WCDMA 0x04:0x13 per-second helper sum 0x83 15 (span, records, ul_bits, dl_cmds), quiet flush, and legacy single-frame fallback.
+        val tpcSum = Out().u32(1_000).u32(3).u32(19).u32(30).bytes()
+        val perSec = wcdma(connected, network, rf, key(0x83, 15) to item(tpcSum), key(0x04, 0x13) to item(hex("ff7f01000000010075777737")))!!
+        assertEquals(19 * 100.0 / (3 * 16), perSec.tpcUp!!, 1e-9)
+        assertEquals(30 * 100.0 / (3 * 16), perSec.tpcDown!!, 1e-9)
+        // Quiet 0x83 15 (records == 0, keep_item-trimmed to 2 bytes of span) clears to null without falling back to stale 0x13.
+        val quietSum = Out().u16(1_000).bytes()
+        val cleared = wcdma(connected, network, rf, key(0x83, 15) to item(quietSum), key(0x04, 0x13) to item(hex("ff7f01000000010075777737")))
+        assertNull(cleared?.tpcUp)
+        assertNull(cleared?.tpcDown)
+        // Legacy single-frame 0x04:0x13 fallback (no 0x83 15), including trimmed <9-byte DL=0 record -> 0.0%.
+        val singleHi = wcdma(connected, network, rf, key(0x04, 0x13) to item(hex("ff7f01000000010075777737")))!!
+        assertEquals(93.75, singleHi.tpcUp!!, 1e-9)
+        assertEquals(93.75, singleHi.tpcDown!!, 1e-9)
+        val singleDl0 = wcdma(connected, network, rf, key(0x04, 0x13) to item(hex("10080100000001")))!!
+        assertEquals(12.5, singleDl0.tpcUp!!, 1e-9)
+        assertEquals(0.0, singleDl0.tpcDown!!, 1e-9)
+        val singleZero = wcdma(connected, network, rf, key(0x04, 0x13) to item(hex("00")))!!
+        assertEquals(0.0, singleZero.tpcUp!!, 1e-9)
+        assertEquals(0.0, singleZero.tpcDown!!, 1e-9)
+
+        // GSM 0x03:0x03 GMSK / 8PSK Mean & CV BEP (egprsCValue stays null on Shannon — no consumer reads it).
+        fun gprsOf(qualityHex: String) = (SdmDecode.reading(
+            SdmRaw(
+                1_000L, 703,
+                listOf(
+                    SdmSimRaw(
+                        0, 1, "Test", true,
+                        mapOf(
+                            key(0x01, 0x00) to item(hex("13040040cc9c380027ee350000000000ffffffffffffff")),
+                            key(0x03, 0x05) to item(hex("4a00111c00060062f210372701ccad0001000100000000000000000021001818ffffffffd601")),
+                            key(0x03, 0x0A) to item(hex("040000000c0c")),
+                            key(0x03, 0x03) to item(hex(qualityHex)),
+                        ),
+                    ),
+                ),
+            ),
+            SdmState(),
+        ) as Reading.Cells).snapshot.sims.single().diag!!.gprs!!
+
+        val gmsk = gprsOf("360000001f00000007000000ffffffffffffffff")
+        assertNull(gmsk.egprsCValue)
+        assertEquals(31, gmsk.gmskMeanBep)
+        assertEquals(7, gmsk.gmskCvBep)
+        assertNull(gmsk.psk8MeanBep)
+        assertNull(gmsk.psk8CvBep)
+
+        val psk = gprsOf("33000000ffffffffffffffff1f00000007000000")
+        assertNull(psk.egprsCValue)
+        assertNull(psk.gmskMeanBep)
+        assertNull(psk.gmskCvBep)
+        assertEquals(31, psk.psk8MeanBep)
+        assertEquals(7, psk.psk8CvBep)
+
+        // Real keep_item-trimmed 13-byte record (8PSK Mean BEP = 24, CV BEP = 0 trimmed off).
+        val trimmedPsk = gprsOf("22000000ffffffffffffffff18")
+        assertNull(trimmedPsk.egprsCValue)
+        assertNull(trimmedPsk.gmskMeanBep)
+        assertNull(trimmedPsk.gmskCvBep)
+        assertEquals(24, trimmedPsk.psk8MeanBep)
+        assertEquals(0, trimmedPsk.psk8CvBep)
+
+        // LTE 0x02:0x51 RRC Status Variable (1-byte and 2-byte real payloads, item and legacy signalling fallback).
+        assertEquals("Idle", SdmDecode.lteRrcState(SdmDecode.Bytes(hex("00"))))
+        assertEquals("Connecting", SdmDecode.lteRrcState(SdmDecode.Bytes(hex("01"))))
+        assertEquals("Connected", SdmDecode.lteRrcState(SdmDecode.Bytes(hex("02"))))
+        assertEquals("Idle Not Camped", SdmDecode.lteRrcState(SdmDecode.Bytes(hex("0001"))))
+        assertEquals("Idle Camped", SdmDecode.lteRrcState(SdmDecode.Bytes(hex("0002"))))
+        assertEquals("Connecting", SdmDecode.lteRrcState(SdmDecode.Bytes(hex("0103"))))
+        assertEquals("Connected", SdmDecode.lteRrcState(SdmDecode.Bytes(hex("0204"))))
+        assertEquals("Suspended", SdmDecode.lteRrcState(SdmDecode.Bytes(hex("0005"))))
+        val viaItem = (SdmDecode.reading(raw(0x17, key(0x02, 0x51) to item(hex("0204"))), SdmState()) as Reading.Cells)
+            .snapshot.sims.single().diag!!
+        assertEquals("Connected", viaItem.lteRrcState)
+        val msgState = SdmState()
+        assertNull(SdmDecode.log(com.efira.app.modem.qc.QcLogRaw(1L, 1_000L, 1, SdmRaw.signalCode(0x02, 0x51), hex("0002")), msgState))
+        val viaMsg = (SdmDecode.reading(raw(0x17), msgState) as Reading.Cells).snapshot.sims.single().diag!!
+        assertEquals("Idle Camped", viaMsg.lteRrcState)
     }
 }

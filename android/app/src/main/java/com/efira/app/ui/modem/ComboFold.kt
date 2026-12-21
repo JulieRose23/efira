@@ -5,6 +5,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,6 +20,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
+import com.efira.app.ui.components.longScreenshotTaken
 import kotlin.math.roundToInt
 
 /**
@@ -31,6 +33,9 @@ internal class ComboFold(private val turnPx: Float) {
     var folded by mutableStateOf(false)
         private set
 
+    /** True during a long screenshot so programmatic capture scrolling does not collapse or expand the header. */
+    var frozen: Boolean = false
+
     /** 1 header shown, 0 collapsed; follows [folded]. */
     val shown = Animatable(1f)
 
@@ -40,6 +45,7 @@ internal class ComboFold(private val turnPx: Float) {
     /** Counts only real scrolling, so a list too short to scroll never collapses its header. */
     val connection = object : NestedScrollConnection {
         override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+            if (frozen) return Offset.Zero
             val moved = consumed.y
             if (moved != 0f) {
                 if (moved < 0f != run < 0f) run = 0f
@@ -63,6 +69,8 @@ internal class ComboFold(private val turnPx: Float) {
 internal fun rememberComboFold(): ComboFold {
     val turn = with(LocalDensity.current) { FOLD_AFTER.toPx() }
     val fold = remember { ComboFold(turn) }
+    val captured = longScreenshotTaken()
+    SideEffect { fold.frozen = captured }
     val focus = LocalFocusManager.current
     LaunchedEffect(fold.folded) {
         // The search field collapses with the header, so drop its focus and keyboard.

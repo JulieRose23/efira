@@ -32,6 +32,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.EfiraApp
 import com.efira.app.R
+import com.efira.app.core.CellFiles
 import com.efira.app.core.SettingsFile
 import com.efira.app.core.SettingsFile.Part
 import com.efira.app.links.ShareLink
@@ -443,7 +444,7 @@ private val CUSTOMIZATION_AREAS: List<Pair<Int, Set<String>>> = listOf(
     R.string.customize_cells to setOf("modemCellsHead", "modemRowsNrNsa", "modemRowsNrSa", "modemRowsLte", "modemRowsOlder", "modemDenseRows", "modemServingShade", "modemSameCellBeams"),
     R.string.customize_ca to setOf("modemCaLayout", "modemSccInk"),
     R.string.customize_chart to setOf("modemChartLine", "modemChartFill", "modemChartSpan"),
-    R.string.customize_lists to setOf("modemListOrder", "modemSignallingHints", "modemSignallingHeaders", "modemSignallingFollow", "modemMessagePane", "modemSignallingHidden", "modemSignallingTemplates"),
+    R.string.customize_lists to setOf("modemListOrder", "modemSignallingHints", "modemSignallingHeaders", "modemSignallingFollow", "modemMessagePane", "modemMessageBytes", "modemSignallingHidden", "modemSignallingTemplates"),
     R.string.customize_legend to setOf("modemLegends"),
     R.string.page_order_title to setOf("modemPageOrder"),
     R.string.settings_file_area_size to setOf("modemScale", "modemMessageZoom"),
@@ -454,7 +455,7 @@ private val SETTINGS_AREAS: List<Pair<Int, Set<String>>> = listOf(
     R.string.set_group_appearance to setOf("theme", "glass", "splashAnimation"),
     R.string.nav_modem_map to setOf(
         "mapStyle", "mapVariant", "mapSatelliteLabels", "modemOnMap", "modemMapHandovers", "modemMapSpeedDown", "modemMapSpeedUp",
-        "modemMapValues", "modemMapMotion", "modemMapNsaLeg", "modemMapMetric", "indoorPins",
+        "modemMapValues", "modemMapMotion", "modemMapNsaLeg", "modemMapNrOnly", "modemMapMetric", "indoorPins", CellFiles.LOOKS,
     ),
     R.string.settings_file_area_reading to setOf("modemRate", "modemTaStep", "modemDiagMemoryDevice", "modemRawDiagLevel"),
     R.string.settings_file_area_location to setOf("modemGps", "gpsGuard"),

@@ -6,7 +6,11 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-class LatLon(val lat: Double, val lon: Double)
+/**
+ * [accuracyM]: the radius the phone gives for its own place (68 %); null where that is not known, as in a log. The
+ * overload is for the viewers' Java readers.
+ */
+class LatLon @JvmOverloads constructor(val lat: Double, val lon: Double, val accuracyM: Float? = null)
 
 object Geo {
     /** B8 is heard from 15 km and more, nothing from beyond this: a cell is not named by a site further away. */

@@ -399,7 +399,20 @@ internal object NasLte {
     private val keySet: (Int) -> String = { value -> (if (value and 0x07 == 7) "no key" else (value and 0x07).toString()) + if (value and 0x08 != 0) " (mapped)" else "" }
     private val spare: (Int) -> String = Int::toString
 
-    private fun esmContainer(name: String, b: ByteArray): AsnNode = decode(b, null)?.let { AsnNode(name, null, it.children) } ?: raw(name, b)
+    /** ESM message container (§9.9.3.15): one ESM message; anything else stays bytes. */
+    private fun esmContainer(name: String, b: ByteArray): AsnNode = (if (isEsm(b)) decode(b, null) else null)?.let { AsnNode(name, null, it.children) } ?: raw(name, b)
+
+    internal fun isEsm(b: ByteArray): Boolean = b.isNotEmpty() && u8(b, 0) and 0x0F == 0x02
+
+    /**
+     * Serving PLMN rate control (§9.9.4.28, also 24.501 §9.11.4.20): uplink NAS data PDUs allowed per 6 minutes;
+     * 0xFFFF = not restricted.
+     */
+    internal fun servingPlmnRateControl(name: String, b: ByteArray): AsnNode {
+        if (b.size < 2) return raw(name, b)
+        val v = (u8(b, 0) shl 8) or u8(b, 1)
+        return leaf(name, if (v == 0xFFFF) "unrestricted" else "$v PDUs / 6 min")
+    }
 
     private val EMM_CAUSES = mapOf(
         2 to "IMSI unknown in HSS", 3 to "illegal UE", 5 to "IMEI not accepted", 6 to "illegal ME", 7 to "EPS services not allowed",
@@ -529,6 +542,27 @@ internal object NasLte {
         // Downlink / Uplink NAS Transport: an SMS over SGs.
         0x62 to Message(listOf(smsContainer)),
         0x63 to Message(listOf(smsContainer)),
+        // Downlink / Uplink Generic NAS Transport (TS 24.301 §8.2.30–8.2.31): LPP or LCS container.
+        0x68 to Message(
+            listOf(
+                Element("genericMessageContainerType", Form.V, 1, show = { name, b ->
+                    val value = u8(b, 0)
+                    leaf(name, when (value) { 1 -> "1 (LPP)"; 2 -> "2 (LCS)"; else -> value.toString() })
+                }),
+                Element("genericMessageContainer", Form.LVE),
+            ),
+            mapOf(0x65 to Element("additionalInformation", Form.TLV)),
+        ),
+        0x69 to Message(
+            listOf(
+                Element("genericMessageContainerType", Form.V, 1, show = { name, b ->
+                    val value = u8(b, 0)
+                    leaf(name, when (value) { 1 -> "1 (LPP)"; 2 -> "2 (LCS)"; else -> value.toString() })
+                }),
+                Element("genericMessageContainer", Form.LVE),
+            ),
+            mapOf(0x65 to Element("additionalInformation", Form.TLV)),
+        ),
     )
 
     /** Detach differs by direction: the UE identifies itself, the network may give a cause. */
@@ -548,7 +582,7 @@ internal object NasLte {
         0x8 to Element("radioPriority", Form.HALF), 0x34 to Element("packetFlowIdentifier", Form.TLV, show = NasGsm::packetFlow), 0x5E to Element("apnAmbr", Form.TLV, show = ::ambr),
         0x58 to Element("esmCause", Form.TV, 2, cause(ESM_CAUSES)), 0x27 to pcoDown, 0xB to Element("connectivityType", Form.HALF),
         0xC to Element("wlanOffloadIndication", Form.HALF), 0x33 to Element("nbifomContainer", Form.TLV), 0x66 to Element("headerCompressionConfiguration", Form.TLV),
-        0x9 to Element("controlPlaneOnlyIndication", Form.HALF), 0x7B to epcoDown, 0x6E to Element("servingPlmnRateControl", Form.TLV),
+        0x9 to Element("controlPlaneOnlyIndication", Form.HALF), 0x7B to epcoDown, 0x6E to Element("servingPlmnRateControl", Form.TLV, show = ::servingPlmnRateControl),
         0x5F to Element("extendedApnAmbr", Form.TLV, show = ::extendedApnAmbr), 0x5C to Element("extendedEpsQos", Form.TLV, show = ::extendedQos),
     )
 
@@ -650,8 +684,9 @@ internal object NasLte {
                 parts += leaf("sequenceNumber", u8(message, 5).toString())
                 trace?.element("messageAuthenticationCode", 1, 4)
                 trace?.end(6)
-                // Integrity only: the inner message is readable; ciphered, it is not.
-                val inner = if (security == 1 || security == 3) decode(message.copyOfRange(6, message.size), uplink, trace?.shifted(6)) else null
+                // Integrity only: the inner message is readable; ciphered, it is not. It is a plain message (§9.7).
+                val plain = message.size > 6 && (u8(message, 6) == 0x07 || u8(message, 6) and 0x0F == 0x02)
+                val inner = if ((security == 1 || security == 3) && plain) decode(message.copyOfRange(6, message.size), uplink, trace?.shifted(6)) else null
                 if (inner == null) trace?.done()
                 if (inner != null) parts += AsnNode("message", null, inner.children) else parts += leaf("ciphered", AsnSchema.hex(message.copyOfRange(6, message.size)))
             }

@@ -31,6 +31,10 @@ mkdir -p "$out"
 "$bin/aarch64-linux-android28-clang" -O2 -s -Wall -o "$out/efira-mtkd" "$here/efira-mtkd.c" -ldl
 "$bin/armv7a-linux-androideabi26-clang" -O2 -s -Wall -o "$out/efira-mtkd-arm" "$here/efira-mtkd.c" -ldl
 
+# The UNISOC / Spreadtrum helper (64-bit and 32-bit ARM).
+"$bin/aarch64-linux-android28-clang" -O2 -s -Wall -Wextra -Werror -pthread -o "$out/efira-unisocd" "$here/efira-unisocd.c"
+"$bin/armv7a-linux-androideabi26-clang" -O2 -s -Wall -Wextra -Werror -pthread -o "$out/efira-unisocd-arm" "$here/efira-unisocd.c"
+
 # The engineering menu helper (Shannon): Java, run with app_process as root. Compiled against the SDK's android.jar
 # and signatures of the HIDL classes apps cannot see (eng/stubs, never packaged), then dexed with d8.
 sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
@@ -45,4 +49,4 @@ trap 'rm -rf "$work"' EXIT
 "$d8" --min-api 26 --output "$work" $(find "$work/classes" -name '*.class')
 cp "$work/classes.dex" "$out/efira-engd.dex"
 
-ls -l "$out/efira-qmid" "$out/efira-diagd" "$out/efira-sdmd" "$out/efira-mtkd" "$out/efira-mtkd-arm" "$out/efira-engd.dex" >&2
+ls -l "$out/efira-qmid" "$out/efira-diagd" "$out/efira-sdmd" "$out/efira-mtkd" "$out/efira-mtkd-arm" "$out/efira-unisocd" "$out/efira-unisocd-arm" "$out/efira-engd.dex" >&2

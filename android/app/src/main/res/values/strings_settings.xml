@@ -33,6 +33,7 @@
     <string name="set_raw_diag">Raw DIAG in logs</string>
     <string name="set_raw_diag_hint">Qualcomm with root. Also saves the modem\'s diagnostic logs, to open as .qmdl in other tools.</string>
     <string name="set_raw_diag_hint_mtk">MediaTek with root. Also saves the modem\'s own logs, as the modem sent them.</string>
+    <string name="set_raw_diag_hint_unisoc">UNISOC with root, not tested. Also saves the modem\'s log stream, as .smpraw for its maker\'s tools. The modem\'s log output is switched on only while this is on, and put back after.</string>
     <string name="set_raw_diag_hint_shannon">Shannon with root. Also saves everything the modem sends, as .sdmraw for other tools. Logs grow dozens of times: about 40 MB an hour, hundreds of MB during fast data. Off is enough for everyday use.</string>
     <string name="set_raw_diag_off">Off</string>
     <string name="set_raw_diag_standard">Standard</string>

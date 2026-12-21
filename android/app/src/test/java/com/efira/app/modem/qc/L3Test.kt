@@ -269,6 +269,25 @@ class L3Test {
         assertEquals(L3Layer.LTE_ESM, bearer.layer)
         assertEquals("Activate Default EPS Bearer Context Request", bearer.name)
         assertTrue(parse(L3.LTE_EMM_IN, bytes(*header, 0x27, 0x00, 0x00))!!.name.contains("protected"))
+        // Protected logs (0xB0E0/E1, 0xB0EA/EB): the message after the security header, when it reads whole, is the row;
+        // the header stays beside it and in the log header.
+        val esm = parse(L3.LTE_ESM_PROT_IN, bytes(*header, 0x27, 0x11, 0x22, 0x33, 0x44, 0x05, 0x02, 0x07, 0xD9))!!
+        assertEquals(L3Layer.LTE_ESM, esm.layer)
+        assertEquals("ESM Information Request", esm.name)
+        assertEquals(listOf(0x02, 0x07, 0xD9), esm.pdu.map { it.toInt() and 0xFF })
+        assertEquals(listOf(0x27, 0x11, 0x22, 0x33, 0x44, 0x05), esm.security!!.map { it.toInt() and 0xFF })
+        assertEquals(10, esm.head!!.size)
+        val tau = parse(L3.LTE_EMM_PROT_OUT, bytes(*header, 0x17, 0x11, 0x22, 0x33, 0x44, 0x05, 0x07, 0x48, 0x01, 0x0B, 0xF6, 0x00, 0xF1, 0x10, 0x00, 0x01, 0x01, 0x23, 0x45, 0x67, 0x89))!!
+        assertEquals(L3Layer.LTE_EMM, tau.layer)
+        assertEquals("Tracking Area Update Request", tau.name)
+        assertEquals(true, tau.uplink)
+        assertEquals("Identity Request", parse(L3.LTE_EMM_PROT_IN, bytes(*header, 0x27, 0x11, 0x22, 0x33, 0x44, 0x05, 0x07, 0x55, 0x01))!!.name)
+        // Ciphertext, zeros, and bytes that only start like a message (a known type that does not read to its end): no row.
+        assertNull(parse(L3.LTE_ESM_PROT_OUT, bytes(*header, 0x27, 0x11, 0xD0, 0x33, 0x44, 0x05, 0xAA, 0xBB)))
+        assertNull(parse(L3.LTE_EMM_PROT_IN, bytes(*header, 0x27, 0x11, 0x22, 0x33, 0x44, 0x05, 0x70, 0x01, 0xD5, 0xD6, 0x7C, 0x89)))
+        assertNull(parse(L3.LTE_EMM_PROT_OUT, bytes(*header, 0, 0, 0, 0, 0, 0, 0, 0)))
+        assertNull(parse(L3.LTE_EMM_PROT_OUT, bytes(*header, 0x27, 0x11, 0x22, 0x33, 0x44, 0x05, 0x07, 0x48, 0x44, 0xD6, 0x10, 0xC2)))
+        assertNull(parse(L3.LTE_EMM_PROT_IN, bytes(*header, 0x27, 0x11, 0x22, 0x33, 0x44, 0x05, 0x07, 0x46, 0x00)))
     }
 
     @Test
@@ -280,11 +299,27 @@ class L3Test {
         assertEquals(L3Layer.NR_SM, session.layer)
         assertEquals("PDU Session Establishment Accept", session.name)
         assertEquals(listOf(0x2E, 0x01, 0x01, 0xC2, 0x11), session.pdu.map { it.toInt() and 0xFF })
+        // Table 9.7.1: the relay messages are 0x69–0x6D; 0x49–0x4B are not used.
+        assertEquals("Relay Key Request", parse(L3.NR_MM_IN, bytes(*header, 0x7E, 0x00, 0x69))!!.name)
+        assertEquals("Relay Authentication Response", parse(L3.NR_MM_IN, bytes(*header, 0x7E, 0x00, 0x6D))!!.name)
+        assertEquals("5GMM message", parse(L3.NR_MM_IN, bytes(*header, 0x7E, 0x00, 0x49))!!.name)
+        assertEquals("Remote UE Report", parse(L3.NR_SM_OUT, bytes(*header, 0x2E, 0x01, 0x01, 0xDA))!!.name)
         val complete = parse(L3.NR_MM_OUT, bytes(*header, 0x7E, 0x00, 0x43))!!
         assertEquals("Registration Complete", complete.name)
         assertEquals(L3Layer.NR_MM, complete.layer)
         assertEquals(true, complete.uplink)
         assertTrue(parse(L3.NR_MM_IN, bytes(*header, 0x7E, 0x02, 0x11, 0x22, 0x33, 0x44, 0x05))!!.name.contains("protected"))
+        // Protected 5GMM logs (0xB808/0xB809): the readable message inside, else nothing.
+        val update = parse(L3.NR_MM_PROT_IN, bytes(*header, 0x7E, 0x02, 0x11, 0x22, 0x33, 0x44, 0x05, 0x7E, 0x00, 0x54))!!
+        assertEquals(L3Layer.NR_MM, update.layer)
+        assertEquals("Configuration Update Command", update.name)
+        assertEquals(listOf(0x7E, 0x02, 0x11, 0x22, 0x33, 0x44, 0x05), update.security!!.map { it.toInt() and 0xFF })
+        // A 5GSM message from the network inside: PDU Session Release Command, PDU session 5, cause 36.
+        val release = parse(L3.NR_MM_PROT_IN, bytes(*header, 0x7E, 0x02, 0x11, 0x22, 0x33, 0x44, 0x05, 0x2E, 0x05, 0x00, 0xD3, 0x24))!!
+        assertEquals(L3Layer.NR_SM, release.layer)
+        assertEquals("PDU Session Release Command", release.name)
+        assertEquals(false, release.uplink)
+        assertNull(parse(L3.NR_MM_PROT_OUT, bytes(*header, 0x7E, 0x02, 0x11, 0x22, 0x33, 0x44, 0x05, 0xAA)))
         // Truncated in the header, and an unknown version.
         assertNull(parse(L3.NR_MM_IN, bytes(*header, 0x7E, 0x00)))
         assertNull(parse(L3.NR_MM_IN, bytes(2, 0, 0, 0, 15, 4, 0, 0x7E, 0x00, 0x4E)))
@@ -306,6 +341,39 @@ class L3Test {
         assertEquals("REGISTER", received.detail)
         assertEquals(text, String(received.pdu))
         assertEquals(true, L3.parse(2, 0, 1, L3.IMS_SIP, header(1) + callId.toByteArray() + body)!!.uplink)
+    }
+
+    @Test
+    fun imsSipPacketCaptureHeadersDecode() {
+        val text = "INVITE tel:+49170000000 SIP/2.0\r\nCall-ID: cap-1@ue\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+        val body = text.toByteArray()
+        // Exact 16-byte 0x156E v1 header written by modemd/efira-diagd.c sip_on_msg().
+        val diagHdr = ByteArray(16).apply {
+            this[0] = 1
+            this[1] = 1
+            this[4] = (body.size and 0xFF).toByte(); this[5] = (body.size shr 8).toByte()
+            this[6] = this[4]; this[7] = this[5]
+        }
+        val qc = L3.parse(3, 1_000L, 1, L3.IMS_SIP, diagHdr + body)!!
+        assertEquals(L3Layer.SIP, qc.layer)
+        assertEquals(true, qc.uplink)
+        assertEquals("INVITE", qc.name)
+        assertEquals(text, String(qc.pdu))
+
+        // Exact 7-byte common 0x03 header written by modemd/efira-sdmd.c sdm_on_sip().
+        val respText = "SIP/2.0 180 Ringing\r\nCall-ID: cap-1@ue\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+        val respBody = respText.toByteArray()
+        val sdmHdr = byteArrayOf(0x40, 0x41, 2, (respBody.size and 0xFF).toByte(), (respBody.size shr 8).toByte(), 0, 0)
+        val sdmCode = com.efira.app.modem.sec.SdmRaw.signalCode(0x01, 0x03)
+        val sdm = com.efira.app.modem.sec.SdmDecode.log(
+            QcLogRaw(4, 2_000L, 1, sdmCode, sdmHdr + respBody),
+            com.efira.app.modem.sec.SdmState(),
+        ) as L3Message
+        assertEquals(L3Layer.SIP, sdm.layer)
+        assertEquals(false, sdm.uplink)
+        assertEquals("180 Ringing", sdm.name)
+        assertEquals("INVITE", sdm.detail)
+        assertEquals(respText, String(sdm.pdu))
     }
 
     private fun hex(s: String) = s.replace(" ", "").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -354,6 +422,10 @@ class L3Test {
         assertEquals("SysInfoType 19", sib19.name)
         assertEquals("BCCH-BCH", sib19.channel)
         assertEquals(41, sib19.pdu.size)
+        // Block 31 (25.331's extensionType) does not say which extension: an SDX55 sent an 11bis and a 19 under it.
+        val extension = parse(L3.WCDMA_RRC_LOG, hex("f0282500a62990011f8685298e284d268094df941e934010a9b53a332e8368a9b50a332552b8a9b53a332c43a8"))!!
+        assertEquals(L3.UMTS_EXTENSION_SIB, extension.name)
+        assertEquals(36, extension.pdu.size)
         assertEquals("MIB", parse(L3.WCDMA_RRC_LOG, hex("fe 00 03 00 00 11 22"))!!.name)
         // The older form (no cell): channel, bearer, length, message. DL-DCCH with no integrity check, message 15.
         val release = parse(L3.WCDMA_RRC_LOG, bytes(3, 2, 2, 0, 0x3C, 0x00))!!
@@ -368,6 +440,17 @@ class L3Test {
         assertEquals("RRC Connection Request", parse(L3.WCDMA_RRC_LOG, bytes(0, 0, 1, 0, 0x20))!!.name)
         assertEquals("RRC Connection Setup", parse(L3.WCDMA_RRC_LOG, bytes(2, 0, 1, 0, 0x30))!!.name)
         assertEquals("Paging Type 1", parse(L3.WCDMA_RRC_LOG, bytes(0x86, 0, 1, 0, 0xA7, 0x29, 0x8D, 0x01, 0x00))!!.name)
+        // Channel 0x8A (System Information Container): leads with block-type byte 0x44 (68) before the UPER PDU.
+        val container = parse(
+            L3.WCDMA_RRC_LOG,
+            hex(
+                "8a288900bf29d700440041c4240192b86e03d0d858449c464604004f92468427802440c0420fc66ce0068953610f004a0a1b2c310b6b4023030020cafffffab088012a80d03a00ff03fffc1210f0290c0a8018000c8df2b15e6107f000003f5bca67032024789016640802008800c0445cac401ac2409b202018022198007886016db1a004308940b23085e8000c050000",
+            ),
+        )!!
+        assertEquals("System Information Container", container.name)
+        assertEquals(10687, container.arfcn)
+        assertEquals(215, container.pci)
+        assertEquals(136, container.pdu.size)
         assertNull(parse(L3.WCDMA_RRC_LOG, bytes(3, 2, 9, 0, 0x3C, 0x00)))
     }
 

@@ -34,6 +34,14 @@ struct gprs_state {
     int dl_cs; long dl_cs_ms;
     int cs; long cs_ms;                 /* the commonest of the last window that had any */
     struct gprs_tbf tbf[2];             /* [0] down, [1] up */
+    /* 0x5202 (UL RLC stats), 0x520A (DL RLC stats), passive 0x5211 (EGPRS DL Ack/Nack BEP/C). */
+    int have_ul_rlc, have_dl_rlc;
+    uint32_t ul_rlc_oct, dl_rlc_oct;
+    long ul_rlc_at, dl_rlc_at;
+    double ul_rlc_kbps, dl_rlc_fb_kbps;
+    long ul_rlc_ms, dl_rlc_fb_ms;
+    int egprs_c, gmsk_bep, psk8_bep, gmsk_cv_bep, psk8_cv_bep, have_egprs_q;
+    long egprs_q_ms;
 };
 static struct gprs_state gprs_s[SIMS];
 #define gp (gprs_s[sim])
@@ -98,6 +106,45 @@ static void gprs_log(uint16_t code, const uint8_t *p, int n) {
     } else if ((code == 0x522B || code == 0x5229) && n >= 1) {
         struct gprs_tbf *t = &gp.tbf[code == 0x5229];
         if (t->tfi == p[0]) t->on = 0;
+    } else if (code == 0x5202 && n >= 46) {
+        /* GPRS RLC UL Statistics (46 B): u32 RLC state and substate, then u32 LL PDUs and octets sent in ack mode
+         * (+8/+12) and in unack mode (+16/+20), cumulative. A shorter record is not read. */
+        long now = now_ms();
+        uint32_t oct = le32(p + 12) + le32(p + 20);
+        if (gp.have_ul_rlc && oct >= gp.ul_rlc_oct && now - gp.ul_rlc_at >= 100 && now - gp.ul_rlc_at <= 15000) {
+            uint32_t d = oct - gp.ul_rlc_oct;
+            if (d < (1u << 24)) {
+                gp.ul_rlc_kbps = (double)d * 8.0 / (double)(now - gp.ul_rlc_at);
+                gp.ul_rlc_ms = now;
+            }
+        }
+        gp.ul_rlc_oct = oct;
+        gp.ul_rlc_at = now;
+        gp.have_ul_rlc = 1;
+    } else if (code == 0x520A && n >= 47) {
+        /* GPRS RLC DL Statistics (47 B): u32 RLC state, u32 LL PDUs and octets received in ack mode (+4/+8), u32 LL
+         * PDUs, filled LL PDUs and octets in unack mode (+12/+16/+20), cumulative. A shorter record is not read. */
+        long now = now_ms();
+        uint32_t oct = le32(p + 8) + le32(p + 20);
+        if (gp.have_dl_rlc && oct >= gp.dl_rlc_oct && now - gp.dl_rlc_at >= 100 && now - gp.dl_rlc_at <= 15000) {
+            uint32_t d = oct - gp.dl_rlc_oct;
+            if (d < (1u << 24)) {
+                gp.dl_rlc_fb_kbps = (double)d * 8.0 / (double)(now - gp.dl_rlc_at);
+                gp.dl_rlc_fb_ms = now;
+            }
+        }
+        gp.dl_rlc_oct = oct;
+        gp.dl_rlc_at = now;
+        gp.have_dl_rlc = 1;
+    } else if (code == 0x5211 && n >= 45) {
+        /* Passive EGPRS RLC DL Ack/Nack: GMSK/8PSK mean and CV BEP (bits 0..4 and 5..7 at 42/43) and C value (byte 44). */
+        gp.gmsk_bep = ((p[1] >> 6) & 1) ? (p[42] & 0x1F) : -1;
+        gp.psk8_bep = ((p[1] >> 7) & 1) ? (p[43] & 0x1F) : -1;
+        gp.gmsk_cv_bep = p[42] >> 5;
+        gp.psk8_cv_bep = p[43] >> 5;
+        gp.egprs_c = p[44];
+        gp.have_egprs_q = 1;
+        gp.egprs_q_ms = now_ms();
     }
 }
 
@@ -128,6 +175,15 @@ static size_t gprs_put(char *out, size_t cap, long now, long ms) {
     if (gp.cs && now - gp.cs_ms <= GPRS_HOLD_MS) GPUT(",\"ul_cs\":%d", gp.cs);
     if (gp.dl_cs && now - gp.dl_cs_ms <= GPRS_HOLD_MS) GPUT(",\"dl_cs\":%d", gp.dl_cs);
     if (dl_rlc >= 0) GPUT(",\"dl_rlc_kbps\":%.2f", dl_rlc);
+    else if (gp.dl_rlc_fb_ms && now - gp.dl_rlc_fb_ms <= GPRS_HOLD_MS) GPUT(",\"dl_rlc_kbps\":%.2f", gp.dl_rlc_fb_kbps);
+    if (gp.ul_rlc_ms && now - gp.ul_rlc_ms <= GPRS_HOLD_MS) GPUT(",\"ul_rlc_kbps\":%.2f", gp.ul_rlc_kbps);
+    if (gp.have_egprs_q && now - gp.egprs_q_ms <= GPRS_HOLD_MS) {
+        GPUT(",\"egprs_c\":%d", gp.egprs_c);
+        if (gp.gmsk_bep >= 0) GPUT(",\"gmsk_bep\":%d", gp.gmsk_bep);
+        if (gp.psk8_bep >= 0) GPUT(",\"psk8_bep\":%d", gp.psk8_bep);
+        if (gp.gmsk_bep >= 0) GPUT(",\"gmsk_cv_bep\":%d", gp.gmsk_cv_bep);
+        if (gp.psk8_bep >= 0) GPUT(",\"psk8_cv_bep\":%d", gp.psk8_cv_bep);
+    }
     for (int i = 0; i < 2; i++) {
         struct gprs_tbf *t = &gp.tbf[i];
         if (t->on) GPUT(",\"%s\":[%d,%d,%d,%d]", i ? "ul_tbf" : "dl_tbf", t->tfi, t->ts, t->egprs, t->window);
@@ -148,10 +204,17 @@ static size_t gprs_put(char *out, size_t cap, long now, long ms) {
  *     ciphering on, u8 algorithm (0 = A5/1), u8 channel mode after and before (TS 44.018 §10.5.2.6: 0x82 = speech
  *     version 5, FR AMR-WB), then the channel after: u8 type (0 TCH/F, 1 TCH/H, 2 SDCCH/4, 3 SDCCH/8), u8
  *     subchannel (0xFF none), u8 TN, u8 TSC, u8 hopping, u8 MAIO, u8 HSN, u8 frequencies, u16 each (ARFCN, low 12).
+ *     A hopping channel's list is taken as its frequencies.
  *   0x5076 GSM L1 TxLev/Timing Advance, 4 bytes: u16 ARFCN|band, u8 TX power control level, u8 TA (a longer version
  *     has s16 RX power after the ARFCN).
  *   0x5139 GSM RR Radio Link Timeout: u8 current counter.
  *   0x513A GSM RR SACCH Measurement Report: u16 ARFCN|band, u8 RxLev full, sub (0–63), u8 RxQual full, sub (0–7), ...
+ *   0x5134 GSM RR Cell Information (13 bytes), at each cell (re)selection: u16 BCCH ARFCN|band (top four bits: 8 GSM
+ *     900, 9 DCS 1800, 10 PCS 1900, 11 GSM 850, 12 GSM 450, 0 the 900/1800 setting), u8 NCC, u8 BCC,
+ *     u16 CI, the LAI as in TS 24.008 (MCC and MNC in BCD, LAC big-endian), u8 priority, u8 NCC permitted. CI and LAC
+ *     agree with the cell's SI 3.
+ *   0x5071 GSM L1 Surround Cell BA List (1 + 12 bytes per cell): u8 cells, then u16 ARFCN|band, s16 RX power (1/16 dBm),
+ *     u8 BSIC known, u8 BSIC (BCC in bits 0–2, NCC in 3–5), u32 frame offset, s16 time offset.
  *   0x51FC GSM RR Cell Reselection Measurements ("GPRS GRR", 26 bytes plus 25 per neighbour): u16 BCCH ARFCN|band,
  *     u16 PBCCH, u8 priority, u8 RxLev average, s32 C1, C2, C31, C32, u8 timer, reselection, recent, u8 neighbours;
  *     a neighbour: u16 ARFCN|band, u16 PBCCH, u8 HCS priority, u8 RxLev, s32 C1, C2, C31, C32, 3 × u8.
@@ -160,7 +223,9 @@ static size_t gprs_put(char *out, size_t cap, long now, long ms) {
  *     s16 RX power (1/16 dBm), DC I/Q, frequency and timing offsets, u8, u16 SNR (as 0x506C): rows for the TBF's own
  *     timeslots, beside the row C/I comes from. A PDCH off the BCCH carrier is silent while nobody is sent to: those
  *     bursts read about -105 dBm and SNR 0 dB and are excluded (only bursts within TS_QUIET_DB of the timeslot's
- *     strongest in the window count).
+ *     strongest in the window count). In packet transfer 0x506C stops (SM8250, EDGE on 4 DL timeslots):
+ *     C/I is then the mean of the timeslots' bursts within TS_QUIET_DB of the strongest of all. On a hopping PDCH the
+ *     ARFCN changes frame by frame (26, 96, 26… on TN 5 of consecutive frames there).
  *   0x5079 GSM L1 Enhanced Message Metrics (20 bytes): u32 FN, u8 channel (7 TCH FS, 10 HS, 11 AFS,
  *     12 AHS, 15–18 and 22–23 SID, 26 onset, 27 TCH WFS), u16 RX quality, u8 status (bit 0 BFI, 2 CRC, 3–4 SID, 5
  *     UFI), u16 length, u16 soft quality, u8 codec mode (0–7 AMR 4.75–12.2; 8 + i AMR-WB mode i: 10 = 12.65 here with
@@ -170,11 +235,19 @@ static size_t gprs_put(char *out, size_t cap, long now, long ms) {
  * The dedicated channel is reported while SACCH reports or TxLev arrive (a call or an SDCCH), and DED_HOLD_MS after
  * the last. */
 #define TS_BURSTS 256
+#define GSM_AROUND 32            /* a BA list's most */
 #define TS_QUIET_DB 12
+#define HOP_FREQS 8
+#define FREQ_WINDOWS 16
+#define FREQ_SPAN_MS 2000
+/* A frequency's bursts: timeslots (bit n = TN n), summed RX power (dBm) and C/I (dB), and how many of each. */
+struct freq_acc { int arfcn, ts_mask, n_rx, n_ci; double rx, ci; };
+struct freq_window { long at; int n; struct freq_acc f[HOP_FREQS]; };
 struct gsm_state {
     double snr_sum; int snr_n;          /* the stats window's bursts */
-    double ci; long ci_ms;
+    double ci; long ci_ms; int ci_pdch;   /* ci_pdch: from the GPRS timeslots, not 0x506C */
     int ch_known, ch_type, ch_sub, ch_tn, ch_tsc, ch_hop, ch_maio, ch_hsn, ch_arfcn, ch_freqs;
+    int ch_list[HOP_FREQS], ch_listed;  /* 0x5135: the channel's first HOP_FREQS frequencies (its hopping list) */
     int cipher_on, cipher_alg, mode, power, dtx;
     int txlev, ta; long txlev_ms;
     int rlt; long rlt_ms;
@@ -182,19 +255,60 @@ struct gsm_state {
     double rx_sum;                      /* 0x506C RX power of the window's bursts (dBm) */
     /* 0x51FC: [0] the serving cell, then up to 6 neighbours: ARFCN, RxLev average, C1, C2 */
     int resel_n, resel[7][4]; long resel_ms;
+    /* 0x5134: the cell last selected (ARFCN, band, BSIC, CI, LAC, network); 0x5071: cells around, ARFCN, RX power
+     * (1/16 dBm), BSIC (-1 unknown) and band */
+    int cell_arfcn, cell_band, cell_bsic, cell_ci, cell_lac; char cell_mcc[4], cell_mnc[4]; long cell_ms;
+    int around_n, around[GSM_AROUND][4]; long around_ms;
     int burst_arfcn; double row_rx;     /* 0x506C: the bursts' channel, and the level of the last window that had any */
     /* GPRS per timeslot (0x5245–0x5249), bursts in the window: ARFCN, RX power (1/16 dBm) and SNR of each */
     int ts_arfcn[8], ts_n[8]; int16_t ts_rx[8][TS_BURSTS]; uint16_t ts_snr[8][TS_BURSTS];
+    /* the ARFCNs each timeslot's bursts came on in the window: more than one while the PDCH hops */
+    int ts_freq[8][HOP_FREQS], ts_nf[8];
+    uint16_t ts_burst_arfcn[8][TS_BURSTS];
+    /* By frequency: this window's 0x506C bursts, and the figures of the last FREQ_WINDOWS windows (a TBF's timeslots
+     * or a call's bursts), summed over FREQ_SPAN_MS: one window's difference between two frequencies is noise. */
+    struct freq_acc bq[HOP_FREQS]; int bq_n;
+    struct freq_window fw[FREQ_WINDOWS]; int fw_next;
     /* 0x5079 speech frames in the window: DL codec modes, UL codec mode indications, quality */
     int sp_mode[32], sp_cmi_ul[4], sp_quality[8], sp_channel, sp_acs_dl, sp_acs_ul, sp_n;
     int sp_dl, sp_ul, sp_q, sp_ch; long sp_ms;
+    /* 0x5138 downlink signaling counter, 0x513C BA list. */
+    int dsc; long dsc_ms;
+    int ba_n; long ba_ms;
 };
 static struct gsm_state gsm_s[SIMS];
 #define gs (gsm_s[sim])
 #define DED_HOLD_MS 3000
 
+/* The band of an ARFCN|band field (its top four bits), in MHz; 0 unknown. */
+static int gsm_band(unsigned arfcn_band) {
+    static const int mhz[16] = { [8] = 900, [9] = 1800, [10] = 1900, [11] = 850, [12] = 450 };
+    return mhz[arfcn_band >> 12 & 15];
+}
+
 /* A burst's SNR estimate in dB: the field is linear, in 1/256. */
 static double burst_snr_db(unsigned raw) { return 10.0 * log10(raw / 256.0); }
+
+/* Adds a burst (tn < 0: timeslot unknown, snr 0: no C/I) to a list of frequencies; one past its room is left out. */
+static void freq_add(struct freq_acc *f, int *n, int room, int arfcn, int tn, double rx, unsigned snr) {
+    int i = 0;
+    while (i < *n && f[i].arfcn != arfcn) i++;
+    if (i == *n) {
+        if (*n >= room) return;
+        memset(&f[i], 0, sizeof f[i]);
+        f[i].arfcn = arfcn;
+        (*n)++;
+    }
+    if (tn >= 0) f[i].ts_mask |= 1 << tn;
+    f[i].rx += rx;
+    f[i].n_rx++;
+    if (snr) { f[i].ci += burst_snr_db(snr); f[i].n_ci++; }
+}
+
+static void sort_freqs(int *f, int n) {
+    for (int i = 1; i < n; i++)
+        for (int k = i; k > 0 && f[k - 1] > f[k]; k--) { int t = f[k]; f[k] = f[k - 1]; f[k - 1] = t; }
+}
 
 static void gsm_log(uint16_t code, const uint8_t *p, int n) {
     long now = now_ms();
@@ -207,6 +321,7 @@ static void gsm_log(uint16_t code, const uint8_t *p, int n) {
             gs.rx_sum += (int16_t)le16(r + 10) / 16.0;
             gs.snr_n++;
             gs.burst_arfcn = le16(r + 4) & 0x0FFF;
+            freq_add(gs.bq, &gs.bq_n, HOP_FREQS, gs.burst_arfcn, -1, (int16_t)le16(r + 10) / 16.0, snr);
         }
     } else if (code == 0x5135 && n >= 18) {
         gs.dtx = p[1];
@@ -223,11 +338,26 @@ static void gsm_log(uint16_t code, const uint8_t *p, int n) {
         gs.ch_hsn = p[16];
         gs.ch_freqs = p[17];
         gs.ch_arfcn = n >= 20 && p[17] ? (le16(p + 18) & 0x0FFF) : -1;
+        gs.ch_listed = 0;
+        for (int i = 0; i < p[17] && i < HOP_FREQS && 20 + 2 * i <= n; i++) gs.ch_list[gs.ch_listed++] = le16(p + 18 + 2 * i) & 0x0FFF;
         gs.ch_known = 1;
     } else if (code == 0x5076 && n >= 4) {
         gs.txlev = p[n >= 7 ? 4 : 2];
         gs.ta = p[n >= 7 ? 5 : 3];
         gs.txlev_ms = now;
+    } else if (code == 0x5072 && n >= 7) {
+        /* Passive GSM L1 Serving Cell Info (7B): ARFCN|band, s16 RX power (1/16 dBm), txlev, TA. */
+        if (!gs.txlev_ms || now - gs.txlev_ms > DED_HOLD_MS) {
+            gs.txlev = p[4];
+            gs.ta = p[5];
+            gs.txlev_ms = now;
+        }
+        int arfcn = le16(p) & 0x0FFF;
+        int16_t rx16 = (int16_t)le16(p + 2);
+        if (arfcn && rx16 != 0 && (!gs.ci_ms || now - gs.ci_ms > DED_HOLD_MS)) {
+            gs.burst_arfcn = arfcn;
+            gs.row_rx = rx16 / 16.0;
+        }
     } else if (code == 0x5139 && n >= 1) {
         gs.rlt = p[0];
         gs.rlt_ms = now;
@@ -249,11 +379,14 @@ static void gsm_log(uint16_t code, const uint8_t *p, int n) {
         gs.resel_n = count + 1;
         gs.resel_ms = now;
     } else if (code >= 0x5245 && code <= 0x5249 && n == 37 && p[0] == 4) {
-        int tn = p[5] & 7;
-        gs.ts_arfcn[tn] = le16(p + 6) & 0x0FFF;
+        int tn = p[5] & 7, arfcn = le16(p + 6) & 0x0FFF, seen = 0;
+        gs.ts_arfcn[tn] = arfcn;
+        for (int i = 0; i < gs.ts_nf[tn]; i++) if (gs.ts_freq[tn][i] == arfcn) seen = 1;
+        if (!seen && gs.ts_nf[tn] < HOP_FREQS) gs.ts_freq[tn][gs.ts_nf[tn]++] = arfcn;
         if (gs.ts_n[tn] < TS_BURSTS) {
             gs.ts_rx[tn][gs.ts_n[tn]] = (int16_t)le16(p + 12);
             gs.ts_snr[tn][gs.ts_n[tn]] = (uint16_t)le16(p + 23);
+            gs.ts_burst_arfcn[tn][gs.ts_n[tn]] = (uint16_t)arfcn;
             gs.ts_n[tn]++;
         }
     } else if (code == 0x5079 && n >= 18) {
@@ -272,12 +405,54 @@ static void gsm_log(uint16_t code, const uint8_t *p, int n) {
             if (p[17] != 0xFF) gs.sp_acs_ul = p[17];
         }
         gs.sp_n++;
+    } else if (code == 0x5134 && n >= 11) {
+        static const char digit[] = "0123456789";
+        int d[6] = { p[6] & 15, p[6] >> 4, p[7] & 15, p[8] & 15, p[8] >> 4, p[7] >> 4 };
+        if (d[0] > 9 || d[1] > 9 || d[2] > 9 || d[3] > 9 || d[4] > 9 || (d[5] > 9 && d[5] != 15)) return;
+        gs.cell_arfcn = le16(p) & 0x0FFF;
+        gs.cell_band = gsm_band(le16(p));
+        gs.cell_bsic = p[2] < 8 && p[3] < 8 ? p[2] << 3 | p[3] : -1;
+        gs.cell_ci = le16(p + 4);
+        gs.cell_lac = p[9] << 8 | p[10];
+        for (int i = 0; i < 3; i++) gs.cell_mcc[i] = digit[d[i]];
+        gs.cell_mcc[3] = 0;
+        gs.cell_mnc[0] = digit[d[3]];
+        gs.cell_mnc[1] = digit[d[4]];
+        gs.cell_mnc[2] = d[5] == 15 ? 0 : digit[d[5]];
+        gs.cell_mnc[3] = 0;
+        gs.cell_ms = now;
+    } else if (code == 0x5071 && n >= 1 && n == 1 + 12 * p[0]) {
+        gs.around_n = 0;
+        for (int i = 0; i < p[0] && gs.around_n < GSM_AROUND; i++) {
+            const uint8_t *r = p + 1 + 12 * i;
+            int *a = gs.around[gs.around_n++];
+            a[0] = le16(r) & 0x0FFF;
+            a[1] = (int16_t)le16(r + 2);
+            a[2] = r[4] ? r[5] & 0x3F : -1;
+            a[3] = gsm_band(le16(r));
+        }
+        gs.around_ms = now;
     } else if (code == 0x513A && n >= 6) {
         gs.rxlev_full = p[2];
         gs.rxlev_sub = p[3];
         gs.rxqual_full = p[4];
         gs.rxqual_sub = p[5];
         gs.meas_ms = now;
+    } else if (code == 0x5088 && n >= 35) {
+        if (!gs.txlev_ms || now - gs.txlev_ms > DED_HOLD_MS) {
+            gs.txlev = (int)le16(p + 9);
+            gs.ta = p[2];
+            gs.txlev_ms = now;
+        }
+    } else if (code == 0x5138 && n >= 1) {
+        gs.dsc = n >= 4 ? (int)le32(p) : p[0];
+        gs.dsc_ms = now;
+    } else if (code == 0x513C && n >= 1) {
+        int cnt = p[0];
+        if (1 + cnt * 2 <= n) {
+            gs.ba_n = cnt;
+            gs.ba_ms = now;
+        }
     }
 }
 
@@ -285,16 +460,35 @@ static void gsm_log(uint16_t code, const uint8_t *p, int n) {
  * received on and, while there is one, the dedicated channel. */
 static size_t gsm_put(char *out, size_t cap, long now) {
     size_t o = 0;
-#define SPUT(...) do { int k = snprintf(out + o, o < cap ? cap - o : 0, __VA_ARGS__); if (k > 0) o += (size_t)k; } while (0)
+#define SPUT(...) do { int put_ = snprintf(out + o, o < cap ? cap - o : 0, __VA_ARGS__); if (put_ > 0) o += (size_t)put_; } while (0)
     long last = gs.meas_ms > gs.txlev_ms ? gs.meas_ms : gs.txlev_ms;
     int ded = last && now - last <= DED_HOLD_MS;
     double rx = gs.snr_n ? gs.rx_sum / gs.snr_n : 0;
     int bursts = gs.snr_n;
-    if (gs.snr_n) { gs.ci = gs.snr_sum / gs.snr_n; gs.row_rx = rx; gs.ci_ms = now; }
+    /* GPRS timeslots: the bursts the cell actually sent on each (within TS_QUIET_DB of the timeslot's strongest) give
+     * its level and C/I; across the timeslots, those within TS_QUIET_DB of the strongest of all give the PDCH C/I. */
+    int ts_used[8] = {0}, ts_heard[8] = {0}, top_all = -32768, pdch_n = 0;
+    double ts_level[8] = {0}, ts_quality[8] = {0}, pdch_sum = 0;
+    for (int i = 0; i < 8; i++) {
+        int top = -32768;
+        for (int k = 0; k < gs.ts_n[i]; k++) if (gs.ts_rx[i][k] > top) top = gs.ts_rx[i][k];
+        if (top > top_all) top_all = top;
+        for (int k = 0; k < gs.ts_n[i]; k++) {
+            if (gs.ts_rx[i][k] < top - TS_QUIET_DB * 16) continue;
+            ts_level[i] += gs.ts_rx[i][k] / 16.0;
+            ts_used[i]++;
+            if (gs.ts_snr[i][k]) { ts_quality[i] += burst_snr_db(gs.ts_snr[i][k]); ts_heard[i]++; }
+        }
+    }
+    for (int i = 0; i < 8; i++)
+        for (int k = 0; k < gs.ts_n[i]; k++)
+            if (gs.ts_snr[i][k] && gs.ts_rx[i][k] >= top_all - TS_QUIET_DB * 16) { pdch_sum += burst_snr_db(gs.ts_snr[i][k]); pdch_n++; }
+    /* In a call the channel's bursts, otherwise the serving cell's CCCH (in idle a paging block every 0.5–2 s, so it
+     * is held over windows without one). In packet transfer the modem stops logging 0x506C: the TBF's timeslots then. */
+    if (gs.snr_n) { gs.ci = gs.snr_sum / gs.snr_n; gs.row_rx = rx; gs.ci_ms = now; gs.ci_pdch = 0; }
+    else if (pdch_n) { gs.ci = pdch_sum / pdch_n; gs.ci_ms = now; gs.ci_pdch = 1; }
     gs.snr_sum = gs.rx_sum = 0;
     gs.snr_n = 0;
-    /* In a call the channel's bursts, otherwise the serving cell's CCCH (in idle a paging block every 0.5–2 s, so it
-     * is held over windows without one). */
     int ci = gs.ci_ms && now - gs.ci_ms <= DED_HOLD_MS;
     /* The window's commonest speech-frame DL mode, UL mode indication and quality, held briefly. */
     if (gs.sp_n) {
@@ -310,47 +504,123 @@ static size_t gsm_put(char *out, size_t cap, long now) {
     gs.sp_n = 0;
     int speech = gs.sp_ms && now - gs.sp_ms <= DED_HOLD_MS;
     int resel = gs.resel_n && now - gs.resel_ms <= 10000;
+    int around = gs.around_n && now - gs.around_ms <= 10000;
     int tss = 0;
     for (int i = 0; i < 8; i++) if (gs.ts_n[i]) tss++;
     int call_row = ded && bursts && gs.ch_known && gs.ch_type <= 1;
     /* Outside a call: the channel C/I comes from, at timeslot 0 (the CCCH's), or at the dedicated channel's timeslot
-     * on an SDCCH. */
-    int ci_row = !call_row && ci && gs.burst_arfcn;
-    if (!ci && !ded && !speech && !resel && !tss && !call_row) return 0;
+     * on an SDCCH; from the timeslots, they are the rows. */
+    int ci_row = !call_row && ci && !gs.ci_pdch && gs.burst_arfcn;
+    int cell_recent = gs.cell_ms && now - gs.cell_ms <= 10000;
+    int dsc_ok = gs.dsc_ms && now - gs.dsc_ms <= 10000;
+    int ba_ok = gs.ba_ms && now - gs.ba_ms <= 10000;
+    if (!ci && !ded && !speech && !resel && !around && !tss && !call_row && !dsc_ok && !ba_ok) { gs.bq_n = 0; return 0; }
     SPUT(",\"gsm\":{\"v\":1");
     if (ci) SPUT(",\"ci\":%.1f", gs.ci);
+    /* The cell last selected: [ARFCN, BSIC (-1 unknown), MCC, MNC, LAC, CI, band MHz (0 unknown)]; a reader takes it
+     * for the cell on its ARFCN. Cells around: [ARFCN, RX power dBm, BSIC (-1 not decoded), band MHz]. */
+    if (gs.cell_ms)
+        SPUT(",\"cell\":[%d,%d,\"%s\",\"%s\",%d,%d,%d]", gs.cell_arfcn, gs.cell_bsic, gs.cell_mcc, gs.cell_mnc, gs.cell_lac,
+             gs.cell_ci, gs.cell_band);
+    if (cell_recent) SPUT(",\"bcch_arfcn\":%d,\"bsic\":%d,\"cid\":%d,\"lac\":%d", gs.cell_arfcn, gs.cell_bsic, gs.cell_ci, gs.cell_lac);
+    if (dsc_ok) SPUT(",\"dsc\":%d", gs.dsc);
+    if (ba_ok) SPUT(",\"ba\":%d", gs.ba_n);
+    if (around) {
+        SPUT(",\"surround\":%d,\"around\":[", gs.around_n);
+        for (int i = 0; i < gs.around_n; i++)
+            SPUT("%s[%d,%.1f,%d,%d]", i ? "," : "", gs.around[i][0], gs.around[i][1] / 16.0, gs.around[i][2], gs.around[i][3]);
+        SPUT("]");
+    }
     if (resel) {
         SPUT(",\"resel\":[");
         for (int i = 0; i < gs.resel_n; i++) SPUT("%s[%d,%d,%d,%d]", i ? "," : "", gs.resel[i][0], gs.resel[i][1], gs.resel[i][2], gs.resel[i][3]);
         SPUT("]");
     }
-    /* One row per timeslot: [ARFCN, TN, RX power dBm, C/I dB]. */
+    /* One row per timeslot: [ARFCN, TN, RX power dBm, C/I dB]. A row whose channel hops has its frequencies, lowest
+     * first, at the same index of "chan_hops" (null for the others) and the lowest as its ARFCN: a TBF's from the
+     * timeslot's bursts, a call's or an SDCCH's from 0x5135. */
     if (tss || call_row || ci_row) {
+        int hop[9][HOP_FREQS], hops[9], rows = 0, hopping = 0;
         SPUT(",\"chans\":[");
-        int first = 1;
-        if (call_row) { SPUT("[%d,%d,%.1f,%.1f]", gs.ch_arfcn, gs.ch_tn, rx, gs.ci); first = 0; }
-        else {
-            if (ci_row) { SPUT("[%d,%d,%.1f,%.1f]", gs.burst_arfcn, ded && gs.ch_known ? gs.ch_tn : 0, gs.row_rx, gs.ci); first = 0; }
+        if (call_row || ci_row) {
+            int own = ded && gs.ch_known && gs.ch_hop && gs.ch_listed > 1;
+            hops[rows] = own ? gs.ch_listed : 0;
+            if (own) { memcpy(hop[rows], gs.ch_list, sizeof gs.ch_list); sort_freqs(hop[rows], hops[rows]); hopping = 1; }
+            if (call_row) SPUT("[%d,%d,%.1f,%.1f]", own ? hop[rows][0] : gs.ch_arfcn, gs.ch_tn, rx, gs.ci);
+            else SPUT("[%d,%d,%.1f,%.1f]", own ? hop[rows][0] : gs.burst_arfcn, ded && gs.ch_known ? gs.ch_tn : 0, gs.row_rx, gs.ci);
+            rows++;
+        }
+        if (!call_row)
             for (int i = 0; i < 8; i++) {
                 if (!gs.ts_n[i]) continue;
-                /* Bursts the cell actually sent on this timeslot: within TS_QUIET_DB of its strongest. */
-                int top = -32768, used = 0, heard = 0;
-                double level = 0, quality = 0;
-                for (int k = 0; k < gs.ts_n[i]; k++) if (gs.ts_rx[i][k] > top) top = gs.ts_rx[i][k];
-                for (int k = 0; k < gs.ts_n[i]; k++) {
-                    if (gs.ts_rx[i][k] < top - TS_QUIET_DB * 16) continue;
-                    level += gs.ts_rx[i][k] / 16.0;
-                    used++;
-                    if (gs.ts_snr[i][k]) { quality += burst_snr_db(gs.ts_snr[i][k]); heard++; }
+                hops[rows] = gs.ts_nf[i] > 1 ? gs.ts_nf[i] : 0;
+                if (hops[rows]) { memcpy(hop[rows], gs.ts_freq[i], sizeof gs.ts_freq[i]); sort_freqs(hop[rows], hops[rows]); hopping = 1; }
+                SPUT("%s[%d,%d,%.1f,", rows ? "," : "", hops[rows] ? hop[rows][0] : gs.ts_arfcn[i], i, ts_level[i] / ts_used[i]);
+                if (ts_heard[i]) SPUT("%.1f]", ts_quality[i] / ts_heard[i]); else SPUT("null]");
+                rows++;
+            }
+        SPUT("]");
+        if (hopping) {
+            SPUT(",\"chan_hops\":[");
+            for (int r = 0; r < rows; r++) {
+                if (r) SPUT(",");
+                if (!hops[r]) { SPUT("null"); continue; }
+                for (int j = 0; j < hops[r]; j++) SPUT("%s%d", j ? "," : "[", hop[r][j]);
+                SPUT("]");
+            }
+            SPUT("]");
+        }
+        /* This window by frequency: a hopping call's bursts, else the timeslots' bursts the cell sent (within
+         * TS_QUIET_DB of the strongest of all). While a row hops: "freqs", [ARFCN, timeslots, RX power dBm, C/I dB]
+         * over FREQ_SPAN_MS, lowest ARFCN first. */
+        struct freq_window *w = &gs.fw[gs.fw_next];
+        gs.fw_next = (gs.fw_next + 1) % FREQ_WINDOWS;
+        w->at = now;
+        w->n = 0;
+        if (call_row) {
+            if (gs.ch_hop) {
+                memcpy(w->f, gs.bq, sizeof gs.bq);
+                w->n = gs.bq_n;
+                for (int f = 0; f < w->n; f++) w->f[f].ts_mask = 1 << (gs.ch_tn & 7);
+            }
+        } else {
+            for (int i = 0; i < 8; i++)
+                for (int k = 0; k < gs.ts_n[i]; k++)
+                    if (gs.ts_rx[i][k] >= top_all - TS_QUIET_DB * 16)
+                        freq_add(w->f, &w->n, HOP_FREQS, gs.ts_burst_arfcn[i][k], i, gs.ts_rx[i][k] / 16.0, gs.ts_snr[i][k]);
+        }
+        struct freq_acc span[2 * HOP_FREQS];
+        int spanned = 0;
+        for (int v = 0; v < FREQ_WINDOWS && hopping; v++) {
+            const struct freq_window *u = &gs.fw[v];
+            if (!u->at || now - u->at > FREQ_SPAN_MS) continue;
+            for (int f = 0; f < u->n; f++) {
+                int j = 0;
+                while (j < spanned && span[j].arfcn != u->f[f].arfcn) j++;
+                if (j == spanned) {
+                    if (spanned >= 2 * HOP_FREQS) continue;
+                    span[spanned++] = u->f[f];
+                    continue;
                 }
-                SPUT("%s[%d,%d,%.1f,", first ? "" : ",", gs.ts_arfcn[i], i, level / used);
-                if (heard) SPUT("%.1f]", quality / heard); else SPUT("null]");
-                first = 0;
+                span[j].ts_mask |= u->f[f].ts_mask;
+                span[j].rx += u->f[f].rx; span[j].n_rx += u->f[f].n_rx;
+                span[j].ci += u->f[f].ci; span[j].n_ci += u->f[f].n_ci;
             }
         }
-        SPUT("]");
+        if (spanned > 1) {
+            for (int i = 1; i < spanned; i++)
+                for (int k = i; k > 0 && span[k - 1].arfcn > span[k].arfcn; k--) { struct freq_acc t = span[k]; span[k] = span[k - 1]; span[k - 1] = t; }
+            SPUT(",\"freqs\":[");
+            for (int f = 0; f < spanned; f++) {
+                SPUT("%s[%d,%d,%.1f,", f ? "," : "", span[f].arfcn, span[f].ts_mask, span[f].rx / span[f].n_rx);
+                if (span[f].n_ci) SPUT("%.1f]", span[f].ci / span[f].n_ci); else SPUT("null]");
+            }
+            SPUT("]");
+        }
     }
+    gs.bq_n = 0;
     memset(gs.ts_n, 0, sizeof gs.ts_n);
+    memset(gs.ts_nf, 0, sizeof gs.ts_nf);
     if (speech) SPUT(",\"speech\":{\"ch\":%d,\"dl\":%d,\"ul\":%d,\"acs\":[%d,%d],\"q\":%d}", gs.sp_ch, gs.sp_dl, gs.sp_ul, gs.sp_acs_dl, gs.sp_acs_ul, gs.sp_q);
     if (ded) {
         SPUT(",\"ded\":{");

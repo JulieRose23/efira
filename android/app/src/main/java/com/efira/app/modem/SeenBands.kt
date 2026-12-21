@@ -69,7 +69,7 @@ class SeenBands(context: Context) {
     companion object {
         private const val PREFS = "seen_bands"
         private const val REGION = "region"
-        private val FAMILIES = listOf(BandFamily.LTE, BandFamily.NR, BandFamily.WCDMA, BandFamily.GSM)
+        private val FAMILIES = listOf(BandFamily.LTE, BandFamily.NR, BandFamily.WCDMA, BandFamily.GSM, BandFamily.CDMA)
 
         private fun key(region: BandRegion, family: BandFamily) = "${region.name}.${family.name}"
 
@@ -87,6 +87,7 @@ class SeenBands(context: Context) {
                 Rat.NR -> (arfcn?.let { nrBandForArfcn(it.toLong()) } ?: cell.band)?.let { BandFamily.NR to it }
                 Rat.WCDMA -> (arfcn?.let(::wcdmaBandForUarfcn) ?: cell.band)?.let { BandFamily.WCDMA to it }
                 Rat.GSM -> (gsmBand(arfcn, cell.mcc) ?: cell.band?.takeIf { it in GSM_BANDS })?.let { BandFamily.GSM to it }
+                Rat.CDMA, Rat.EVDO -> cell.band?.let { BandFamily.CDMA to it }
             }
         }
 

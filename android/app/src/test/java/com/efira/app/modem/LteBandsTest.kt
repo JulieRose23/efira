@@ -1,11 +1,13 @@
 package com.efira.app.modem
 
+import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.asn1.MessageDecoder
 import com.efira.app.modem.qc.DiagStats
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -122,6 +124,74 @@ class LteBandsTest {
         assertEquals(listOf("2 x 2", "null x 4"), antennas(NrFrame(lteTxPorts = mapOf(LteCellId(1801, 109) to 4))))
         // The modem's own count wins.
         assertEquals(listOf("2 x 2", "4 x 4"), antennas(NrFrame(lteTxPorts = mapOf(LteCellId(6300, 129) to 4, LteCellId(1801, 108) to 4))))
+    }
+
+    /** A reconfiguration of SCells: index, cell (null: the one added under the index before), transmission mode. */
+    private fun reconfiguration(vararg scells: Triple<Int, LteCellId?, String?>): AsnNode {
+        fun node(name: String, vararg children: AsnNode?) = AsnNode(name, null, children.filterNotNull())
+        fun leaf(name: String, value: Any) = AsnNode(name, value.toString(), emptyList())
+        return node("rrcConnectionReconfiguration", node("sCellToAddModList-r10", *scells.map { (index, cell, mode) ->
+            node(
+                "[0]", leaf("sCellIndex-r10", index),
+                cell?.let { node("cellIdentification-r10", leaf("physCellId-r10", it.pci), leaf("dl-CarrierFreq-r10", it.earfcn)) },
+                mode?.let { node("radioResourceConfigDedicatedSCell-r10", node("antennaInfo-r10", leaf("transmissionMode-r10", it))) },
+            )
+        }.toTypedArray()))
+    }
+
+    @Test
+    fun anScellsTransmissionModeFromRrc() {
+        val b7 = LteCellId(3050, 472)
+        val b1 = LteCellId(500, 248)
+        var tree = reconfiguration(Triple(1, b7, "tm4"), Triple(2, b1, "tm4"))
+        val tracker = NrFrameTracker { tree }
+        fun modes() = tracker.snapshot().getValue(0).lteModes
+        assertTrue(tracker.on(added))
+        assertEquals(mapOf(b7 to 4, b1 to 4), modes())
+        // Changed by the index alone; an index never added says nothing of a cell.
+        tree = reconfiguration(Triple(2, null, "tm9-v1020"), Triple(3, null, "tm9-v1020"))
+        assertTrue(tracker.on(added))
+        assertEquals(mapOf(b7 to 4, b1 to 9), modes())
+        // A change of something else keeps the mode; a cell added again without one has none.
+        tree = reconfiguration(Triple(1, null, null))
+        assertFalse(tracker.on(added))
+        tree = reconfiguration(Triple(1, b1, null))
+        assertTrue(tracker.on(added))
+        assertEquals(mapOf(b7 to 4), modes())
+
+        // An Exynos 5400 names its PCell's mode only; the modem's own wins, and a PCell's never comes from its time as an SCell.
+        val diag = DiagStats.parse(org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[
+            {"slot":0,"earfcn":1579,"pci":461,"state":2,"tx":4},{"slot":1,"earfcn":3050,"pci":472,"state":2,"tx":4},
+            {"slot":2,"earfcn":500,"pci":248,"state":2,"tx":4,"tm":3}],"nr":[]}"""))
+        val pcell = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 461, arfcn = 1579)
+        val sim = ResolvedSim(SimRadio(1, 0, "Test", NetworkMode.LTE_CA, listOf(pcell), diag = diag), null, ResolvedCell(pcell, null), emptyList(), emptyList())
+        val filled = sim.withLteBands(NrFrame(lteModes = mapOf(LteCellId(1579, 461) to 9, b7 to 9, b1 to 9))).sim.diag!!.carriers
+        assertNull(filled[0].transmissionMode)
+        assertEquals(listOf(9, 3), filled.drop(1).map { it.transmissionMode })
+    }
+
+    @Test
+    fun anScellCellsWidthComesFromRrcToo() {
+        // SDM845 on Tele2 EE: RRC added B20 6400 / PCI 356 as n50 (10 MHz) while B184 still had no width for the
+        // deactivated SCell (state=1). Both the carrier and the SIM's secondary cell must carry the width.
+        val diag = DiagStats.parse(org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[
+            {"slot":0,"earfcn":103,"pci":356,"state":2,"band":1,"bw":20.0},
+            {"slot":1,"earfcn":6400,"pci":356,"state":1,"band":20}],"nr":[]}"""))
+        val pcell = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 356, arfcn = 103, band = 1, bandwidthKhz = 20_000)
+        val scell = RadioCell(rat = Rat.LTE, role = CellRole.SECONDARY, pci = 356, arfcn = 6400, band = 20)
+        val neighbour = RadioCell(rat = Rat.LTE, role = CellRole.NEIGHBOUR, pci = 212, arfcn = 6400, band = 20)
+        val resolved = ResolvedSim(
+            SimRadio(1, 0, "Tele2", NetworkMode.LTE, listOf(pcell, scell, neighbour), diag = diag),
+            null, ResolvedCell(pcell, null), listOf(ResolvedCell(scell, null)), listOf(ResolvedCell(neighbour, null)),
+        )
+        val frame = NrFrame(lteWidths = mapOf(LteCellId(6400, 356) to 10.0, LteCellId(6400, 212) to 10.0, LteCellId(103, 356) to 15.0))
+        val after = resolved.withLteBands(frame)
+        assertEquals(10.0, after.sim.diag!!.carriers[1].bandwidthMhz!!, 1e-9)
+        assertEquals(10_000, after.sim.cells[1].bandwidthKhz)
+        assertEquals(10_000, after.secondary.single().cell.bandwidthKhz)
+        // Existing PCell width stays; neighbours are not filled.
+        assertEquals(20_000, after.primary!!.cell.bandwidthKhz)
+        assertNull(after.neighbours.single().cell.bandwidthKhz)
     }
 
     @Test

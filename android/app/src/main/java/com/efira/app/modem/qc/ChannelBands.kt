@@ -60,6 +60,31 @@ private val LTE_DUPLEX = mapOf(
     70 to 3000, 71 to -460, 72 to 100, 73 to 100, 74 to 480, 85 to 300, 87 to 100, 88 to 100, 103 to -300, 106 to 390,
 ) + (33..53).associateWith { 0 }
 
+/** Paired bands' uplink channels (TS 36.101, table 5.7.3-1). */
+private val LTE_UPLINK_CHANNELS = mapOf(
+    1 to 18000..18599, 2 to 18600..19199, 3 to 19200..19949, 4 to 19950..20399, 5 to 20400..20649,
+    6 to 20650..20749, 7 to 20750..21449, 8 to 21450..21799, 9 to 21800..22149, 10 to 22150..22749,
+    11 to 22750..22949, 12 to 23010..23179, 13 to 23180..23279, 14 to 23280..23379, 17 to 23730..23849,
+    18 to 23850..23999, 19 to 24000..24149, 20 to 24150..24449, 21 to 24450..24599, 22 to 24600..25399,
+    23 to 25500..25699, 24 to 25700..26039, 25 to 26040..26689, 26 to 26690..27039, 27 to 27040..27209,
+    28 to 27210..27659, 30 to 27660..27759, 31 to 27760..27809, 65 to 131072..131971, 66 to 131972..132671,
+    68 to 132672..132971, 70 to 132972..133121, 71 to 133122..133471, 72 to 133472..133521, 73 to 133522..133571,
+    74 to 133572..134001, 85 to 134002..134181, 87 to 134182..134231, 88 to 134232..134281, 103 to 134282..134291,
+    106 to 134292..134341,
+)
+
+/**
+ * True when [uplink] is the uplink EARFCN paired with [downlink]: the same channel on a TDD band, the channel the
+ * band's duplex spacing pairs with it on a paired one. False for a band without an uplink or one missing here.
+ */
+fun lteUplinkPairs(downlink: Int, uplink: Int): Boolean {
+    val own = lteChannels(downlink) ?: return false
+    if (LTE_DUPLEX[own.band] == 0) return uplink == downlink
+    val channels = LTE_UPLINK_CHANNELS[own.band] ?: return false
+    // Both lists step 100 kHz from the band's lower edges, which lie the duplex spacing apart.
+    return uplink == channels.first + (downlink - own.first) && uplink in channels
+}
+
 /**
  * The bands a cell on a downlink EARFCN may be camped on as: the channel's own, then every other band holding the same
  * carrier with the same uplink offset (B3 within B9's numbers, B5 as B26, B38 as B41). A network lists those besides
@@ -175,7 +200,7 @@ private val NR_CHANNELS = listOf(
     NrChannels(259, 2270833, 2337499, 0.0), NrChannels(262, 2399166, 2415832, 0.0), NrChannels(263, 2564083, 2794243, 0.0),
 )
 
-private fun nrBandsHolding(arfcn: Long): List<Int> = NR_CHANNELS.filter { arfcn >= it.first && arfcn <= it.last }.map { it.band }
+internal fun nrBandsHolding(arfcn: Long): List<Int> = NR_CHANNELS.filter { arfcn >= it.first && arfcn <= it.last }.map { it.band }
 
 /** Every NR band in the table, by number. */
 val NR_BANDS: List<Int> = NR_CHANNELS.map { it.band }.sorted()
@@ -185,6 +210,13 @@ val NR_BANDS_BY_USE: List<Int> = NR_CHANNELS.map { it.band }
 
 /** Every band whose downlink holds an NR-ARFCN, most used first. */
 fun nrBandsForArfcn(arfcn: Long): List<Int> = nrBandsHolding(arfcn)
+
+/**
+ * The band of a downlink NR-ARFCN only one band holds; null where several do (n77/n78, n41/n90, n1/n65/n66, n257/n261),
+ * since the channel alone does not say which the network uses. For a band shown as a reading; [nrBandForArfcn] picks
+ * one where a band must be chosen (a lock, a power class).
+ */
+fun soleNrBand(arfcn: Long): Int? = nrBandsHolding(arfcn).singleOrNull()
 
 /**
  * The band of a downlink NR-ARFCN: among the bands holding it, those the phone supports ([supported], if known); of
@@ -258,6 +290,31 @@ fun nrUplinkArfcn(band: Int, downlink: Long): Long? =
 /** FR1 bands whose SSB may use either subcarrier spacing (TS 38.101-1 table 5.4.3.3-1); the others have one. */
 private val NR_SSB_EITHER = setOf(5, 34, 38, 39, 41, 66, 90)
 
+/** SSB subcarrier spacings of FR1 bands, kHz (TS 38.101-1 V19.4.0, table 5.4.3.3-1). */
+private val NR_SSB_SPACINGS: Map<Int, Set<Int>> =
+    listOf(
+        1, 2, 3, 7, 8, 12, 13, 14, 18, 20, 25, 26, 28, 29, 30, 31, 51, 54, 65, 67, 68, 70, 71, 72, 74, 75, 76, 85, 87,
+        88, 91, 92, 93, 94, 100, 105, 109,
+    ).associateWith { setOf(15) } +
+        listOf(5, 24, 34, 38, 39, 41, 53, 66, 90, 101).associateWith { setOf(15, 30) } +
+        listOf(40, 46, 48, 50, 77, 78, 79, 96, 102, 104).associateWith { setOf(30) }
+
+/**
+ * The SSB subcarrier spacings a cell may use, kHz: those of [band], else those of every band holding [arfcn]. A band
+ * missing from the table falls back to its frequency range's (FR1 15 and 30, FR2 120 and 240: TS 38.101-1 / -2
+ * 5.4.3.3). Empty when neither is known.
+ */
+fun nrSsbSpacingsKhz(band: Int?, arfcn: Long?): Set<Int> {
+    val bands = if (band != null) listOf(band) else arfcn?.let(::nrBandsHolding).orEmpty()
+    val fr2 = if (band != null) band >= 257 else arfcn != null && arfcn >= NR_FR2_FIRST_ARFCN
+    val rangeWide = if (fr2) setOf(120, 240) else setOf(15, 30)
+    if (bands.isEmpty()) return if (arfcn != null) rangeWide else emptySet()
+    return bands.flatMap { NR_SSB_SPACINGS[it] ?: rangeWide }.toSet()
+}
+
+/** First NR-ARFCN of FR2 (24 250 MHz, TS 38.104 5.4.2.1). */
+private const val NR_FR2_FIRST_ARFCN = 2_016_667L
+
 /** FR1 TDD bands that networks run at 30 kHz. */
 private val NR_WIDE_SPACING = setOf(38, 40, 41, 46, 48, 77, 78, 79, 90)
 
@@ -307,3 +364,53 @@ fun nrMaxResourceBlocks(fr: Int, scsKhz: Int, bwMhz: Int): Int? = (if (fr == 2) 
  */
 fun nrWidthMhz(fr: Int, scsKhz: Int, blocks: Int): Int? =
     (if (fr == 2) NR_BLOCKS_FR2 else NR_BLOCKS_FR1)[scsKhz]?.entries?.sortedBy { it.key }?.firstOrNull { it.value >= blocks }?.key
+
+// ── CDMA2000 (3GPP2 C.S0057) ────────────────────────────────────────────────────────────────────────────────────────
+
+/** Common CDMA2000 Band Classes (BC0..BC15). */
+val CDMA_BANDS: List<Int> = listOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+
+/** Downlink carrier centre frequency (MHz) for CDMA2000 [bandClass] and RF [channel]; null if unknown or out of range. */
+fun cdmaDownlinkMhz(bandClass: Int, channel: Int): Double? = when (bandClass) {
+    0 -> when (channel) {
+        in 1..799 -> 870.0 + 0.03 * channel
+        in 991..1023 -> 870.0 + 0.03 * (channel - 1023)
+        else -> null
+    }
+    1 -> if (channel in 0..1199) 1930.0 + 0.05 * channel else null
+    3 -> when (channel) {
+        in 1..799 -> 860.0 + 0.0125 * channel
+        in 801..1039 -> 843.0 + 0.0125 * (channel - 800)
+        else -> null
+    }
+    4 -> if (channel in 0..599) 1840.0 + 0.05 * channel else null
+    5 -> when (channel) {
+        in 1..300 -> 462.5 + 0.025 * channel
+        in 401..472 -> 460.0 + 0.025 * (channel - 400)
+        else -> null
+    }
+    6 -> if (channel in 0..1199) 2110.0 + 0.05 * channel else null
+    7 -> if (channel in 0..359) 746.0 + 0.05 * channel else null
+    10 -> when (channel) {
+        in 0..719 -> 851.0 + 0.025 * channel
+        in 720..919 -> 896.0 + 0.025 * (channel - 720)
+        else -> null
+    }
+    14 -> if (channel in 0..1299) 1930.0 + 0.05 * channel else null
+    15 -> if (channel in 0..899) 2110.0 + 0.05 * channel else null
+    else -> null
+}
+
+/** Short spectrum label for a CDMA2000 Band Class ("800 MHz", "1900 MHz PCS", etc.). */
+fun cdmaBandFrequency(bandClass: Int): String? = when (bandClass) {
+    0 -> "850 MHz"
+    1, 14 -> "1900 MHz"
+    3 -> "800 MHz"
+    4 -> "1750 MHz"
+    5 -> "450 MHz"
+    6 -> "2100 MHz"
+    7 -> "700 MHz"
+    10 -> "800 MHz"
+    15 -> "1700 MHz"
+    else -> null
+}

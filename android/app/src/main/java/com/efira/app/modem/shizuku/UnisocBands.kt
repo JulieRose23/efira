@@ -9,8 +9,11 @@ import com.efira.app.R
  * [at] sends one command and returns the answer's lines, final result included.
  */
 internal class UnisocBands(private val at: (String) -> String) {
-    /** The modem's state: enabled bands (empty: all), bands its words can name, and the NR bands it has. */
-    class State(val lte: List<Int>, val lteNameable: List<Int>, val nr: List<Int>?, val nrHas: List<Int>?, val nrProblem: String?)
+    /**
+     * The modem's state: enabled bands (empty: all), bands its words can name, the FDD LTE bands it has (null: not
+     * told), and the NR bands it has.
+     */
+    class State(val lte: List<Int>, val lteNameable: List<Int>, val lteHas: List<Int>?, val nr: List<Int>?, val nrHas: List<Int>?, val nrProblem: String?)
 
     /**
      * One RAT's words: the read and write commands, and the bit-to-band map ([rows]: each word's bands from its lowest
@@ -39,13 +42,14 @@ internal class UnisocBands(private val at: (String) -> String) {
         val lte = held(LTE)
         val on = LTE.bands(lte)
         val nameable = LTE.nameable(lte.size)
-        if (!withNr) return State(on, nameable, null, null, null)
+        val has = lteFddHas()
+        if (!withNr) return State(on, nameable, has, null, null, null)
         return try {
             val nr = held(NR)
             val within = NR.nameable(nr.size)
-            State(on, nameable, NR.bands(nr), nrHas().filter { it in within }.sorted(), null)
+            State(on, nameable, has, NR.bands(nr), nrHas().filter { it in within }.sorted(), null)
         } catch (failure: Exception) {
-            State(on, nameable, null, null, failure.message ?: failure.javaClass.simpleName)
+            State(on, nameable, has, null, null, failure.message ?: failure.javaClass.simpleName)
         }
     }
 
@@ -90,6 +94,17 @@ internal class UnisocBands(private val at: (String) -> String) {
         if ("OK" !in lines) throw Refusal(Remark(R.string.shizuku_at_refused, command, lines.joinToString(" ")))
     }
 
+    /**
+     * FDD LTE bands the modem has: `+SPBANDCTRL: 5,<band>,…` to `AT+SPBANDCTRL=0,5`; TDD bands have no such query. Null
+     * when the modem gives no such line: then nothing is known, which is no refusal.
+     */
+    private fun lteFddHas(): List<Int>? {
+        val line = runCatching { answer(LTE_FDD_HAS) }.getOrNull()?.firstOrNull { it.startsWith(LTE_FDD_ANSWER) } ?: return null
+        val list = line.substringAfter(LTE_FDD_ANSWER)
+        if (!NUMBER_LIST.matches(list)) return null
+        return numbersIn(list).takeIf { it.firstOrNull() == 5 }?.drop(1)
+    }
+
     /** The NR bands the modem has: `+SP5GCMDS: get nr support_band,<how many>,<band>,…`. */
     private fun nrHas(): List<Int> {
         val lines = answer(NR_HAS)
@@ -102,6 +117,8 @@ internal class UnisocBands(private val at: (String) -> String) {
         private const val ANSWER = "+SPLBAND:"
         private const val NR_HAS = "AT+SP5GCMDS=\"get nr support_band\""
         private const val NR_HAS_ANSWER = "support_band"
+        private const val LTE_FDD_HAS = "AT+SPBANDCTRL=0,5"
+        private const val LTE_FDD_ANSWER = "+SPBANDCTRL:"
 
         private val NUMBER = Regex("""\d+""")
         private val NUMBER_LIST = Regex("""\s*\d+\s*(,\s*\d+\s*)*""")

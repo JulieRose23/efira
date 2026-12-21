@@ -8,6 +8,7 @@ import com.efira.app.R
 import com.efira.app.modem.AndroidUsage
 import com.efira.app.modem.BandFamily
 import com.efira.app.modem.CellLock
+import com.efira.app.modem.ClearSteps
 import com.efira.app.modem.Forcing
 import com.efira.app.modem.ForcingCommand
 import com.efira.app.modem.ModemJournal
@@ -164,18 +165,44 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
      * menu answers. Held locks apply after it. False when telephony won't restart it.
      */
     @Synchronized
-    fun restartModem(slot: Int): Boolean {
+    fun restartModem(
+        slot: Int,
+        onStage: (com.efira.app.modem.qc.QualcommSource.RestartStage) -> Unit = {},
+    ): Boolean {
         nrKnown = null
         channelsKnown = null
         try {
             awaitModem(slot)
+            onStage(com.efira.app.modem.qc.QualcommSource.RestartStage.RESTARTING)
             if (!restartNow(slot)) return false
+            onStage(com.efira.app.modem.qc.QualcommSource.RestartStage.WAITING_MODEM)
             awaitModem(slot)
             runCatching { noteStarted(slot, signature(slot, lteRecord(slot), heldNr(slot))) }
             return true
         } finally {
             menu.close()
         }
+    }
+
+    /** Turns the SIM's radio off for 2 s and back on; falls back to `AT+CFUN=4/1` on Pixel without the menu. */
+    @Synchronized
+    fun cycleRadio(slot: Int) {
+        val sub = runCatching { subscription(slot) }.getOrNull()
+        if (sub != null) {
+            try {
+                menu.radio(false, sub)
+                try {
+                    Thread.sleep(2_000)
+                } finally {
+                    menu.radio(true, sub)
+                }
+                return
+            } catch (_: NoMenu) {
+                if (!ShannonNv.pixel) throw NoMenu(NO_MENU)
+            }
+        }
+        if (!ShannonNv.pixel) throw IOException("no SIM in slot ${slot + 1}")
+        if (!nv.cycleRadio()) throw IOException("AT+CFUN cycle failed")
     }
 
     /** elapsedRealtime of the last restart request; 0 if none, or the modem is up since. */
@@ -357,22 +384,24 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
             is ForcingCommand.LockCellOf -> throw IOException("Shannon: the menu has no ${command.rat.label} cell lock")
             is ForcingCommand.Aggregation -> throw IOException("Shannon: the menu has no aggregation switch")
             is ForcingCommand.ClearAll -> {
-                // Over the diagnostic port a held NR cell lock cannot be released: the rest is cleared all the same.
-                val kept = try {
-                    releaseCell(slot, null, mode, read)
-                    null
-                } catch (failure: IOException) {
-                    if (menu.canType) throw failure
-                    failure
+                // Every step is tried (a held NR cell lock, for one, cannot be released over the diagnostic port), and
+                // every refusal reported together.
+                val steps = ClearSteps()
+                steps.run("Cell lock") { releaseCell(slot, null, mode, read) }
+                var nvCleared = false
+                steps.run("Bands") {
+                    // Set as soon as NV is written back, so a failed menu step after it still leads to adopt().
+                    nvCleared = read == null && nvClear(slot)
+                    // The release changed the state: read it again.
+                    if (readBands(slot)?.manual == true) automaticBands(slot)
                 }
-                // The release changed the state: read it again.
-                val nvCleared = read == null && nvClear(slot)
-                if (readBands(slot)?.manual == true) automaticBands(slot)
-                val modeNow = readMode(slot)
-                if (!modeNow.byDefault) resetMode(slot) else if (nvCleared) adopt(slot, modeNow)
-                if (network(slot)?.manual == true) menu.chooseNetwork(subscription(slot), null)
-                if (command.state.usageForced) command.state.usageBefore?.let { setUsage(slot, it) }
-                kept?.let { throw it }
+                steps.run("NR mode") {
+                    val modeNow = readMode(slot)
+                    if (!modeNow.byDefault) resetMode(slot) else if (nvCleared) adopt(slot, modeNow)
+                }
+                steps.run("PLMN lock") { if (network(slot)?.manual == true) menu.chooseNetwork(subscription(slot), null) }
+                if (command.state.usageForced) command.state.usageBefore?.let { before -> steps.run("Usage setting") { setUsage(slot, before) } }
+                steps.failure()?.let { throw IOException(it) }
             }
         }
     }

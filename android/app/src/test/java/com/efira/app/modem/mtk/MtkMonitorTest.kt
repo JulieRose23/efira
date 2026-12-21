@@ -67,6 +67,9 @@ class MtkMonitorTest {
         val up = pcell.up!!
         assertNull(up.pusch)
         assertNull(up.pucch)
+        // Its "tx_ant" (0 here, transmitting) is the antenna's index, not their count: no "Antennas".
+        assertEquals(0, message(MtkEm.EL1_STATUS).int(bytes("el1"), "ul_info[0].tx_ant"))
+        assertNull(DiagStats.parse(JSONObject(MtkEm.statistics(carriers, null, null, null, null).toString())).carriers.single().ulAntennas)
     }
 
     @Test

@@ -13,7 +13,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -21,12 +27,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import com.efira.app.ui.settings.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +60,7 @@ import com.efira.app.modem.EnbVendor
 import com.efira.app.modem.HISTORY_MS
 import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.NrBwp
+import com.efira.app.modem.NrQosFlow
 import com.efira.app.modem.qc.nrWidthMhz
 import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedSim
@@ -86,7 +95,16 @@ internal fun nsa(sim: ResolvedSim): Boolean = !sa(sim) && (
         (sim.primary?.cell?.rat == Rat.LTE && sim.secondary.any { it.cell.rat == Rat.NR && it.cell.role == CellRole.SECONDARY })
     )
 
-private fun prefix(sim: ResolvedSim): String = if (nsa(sim)) "NSA" else if (sa(sim)) "SA" else technology(sim)
+/** True when NB-IoT diagnostics are active without regular LTE or NR carriers. */
+internal fun nbiotActive(sim: ResolvedSim): Boolean =
+    sim.sim.diag?.nbiot != null && carriers(sim).isEmpty() && sim.sim.diag.nr.isEmpty()
+
+private fun prefix(sim: ResolvedSim): String = when {
+    nbiotActive(sim) -> "NB-IoT"
+    nsa(sim) -> "NSA"
+    sa(sim) -> "SA"
+    else -> technology(sim)
+}
 
 /**
  * The NR carriers of the aggregation, PCell first. If the modem marks none as primary (Qualcomm helpers before B823
@@ -136,8 +154,12 @@ internal fun carrierCount(sim: ResolvedSim, rat: Rat): Int {
     return maxOf(cells, modem)
 }
 
-private fun band(carrier: DiagCarrier): String? =
-    listOfNotNull(carrier.band?.toString(), carrier.bandwidthMhz?.let { "${trim(it)} MHz" }).joinToString(" / ").ifEmpty { null }
+private fun band(carrier: DiagCarrier, bare: Boolean = false, prefix: String = ""): String? =
+    bandWidth(carrier.band?.let { "$prefix$it" }, carrier.bandwidthMhz?.let { if (bare) trim(it) else "${trim(it)} MHz" })
+
+/** Band and width; a dash holds the place of a missing half, so a lone width is not read as a band. Null if both are. */
+private fun bandWidth(band: String?, width: String?, separator: String = " / "): String? =
+    if (band == null && width == null) null else "${band ?: "–"}$separator${width ?: "–"}"
 
 /**
  * The carrier's downlink rate, Mbit/s: 0 in a quiet second of a carrier that got data before (its codewords are then
@@ -241,20 +263,25 @@ internal fun DataMetricsPage(sim: ResolvedSim, history: List<Sample>, problem: S
         DiagWait(problem)
         return
     }
+    if (nbiotActive(sim)) {
+        NbiotDataPage(sim, diag.nbiot!!, history, ahead)
+        return
+    }
     val nr = diag.nr
     if (sa(sim)) {
         LayerRates(diag)
     } else if (nr.isEmpty()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Total("Thput DL", diag.totalMbps, Modifier.weight(1f))
-            Total("Thput UL", diag.totalUlMbps, Modifier.weight(1f))
+            Total("Thput DL", diag.totalMbps.takeIf { diag.ratesMeasured }, Modifier.weight(1f))
+            Total("Thput UL", diag.totalUlMbps.takeIf { diag.ratesMeasured }, Modifier.weight(1f))
         }
     } else {
         val lteDown = diag.carriers.sumOf { it.mbps }
         val lteUp = diag.carriers.sumOf { it.ulMbps ?: 0.0 }
         val nrDown = nr.sumOf { it.mbps }
         val nrUp = nr.sumOf { it.ulMbps ?: 0.0 }
-        DcRates(listOf(lteDown, nrDown, lteDown + nrDown), listOf(lteUp, nrUp, lteUp + nrUp))
+        val measured = diag.ratesMeasured
+        DcRates(listOf(lteDown, nrDown, lteDown + nrDown).map { it.takeIf { measured } }, listOf(lteUp, nrUp, lteUp + nrUp).map { it.takeIf { measured } })
     }
     // In SA the helper still holds the last LTE carrier it measured: skip it.
     val list = if (sa(sim)) emptyList() else carriers(sim)
@@ -267,19 +294,22 @@ internal fun DataMetricsPage(sim: ResolvedSim, history: List<Sample>, problem: S
             val highlights = LocalHighlights.current.at(HighlightPlace.MATRIX)
             fun nrInk(carrier: DiagNrCarrier, base: Color) = highlights.tint(base, Highlights.nrBand(carrier.band), Highlights.nrArfcn(carrier.arfcn))
             fun lteInk(carrier: DiagCarrier, base: Color) = highlights.tint(base, Highlights.lteBand(carrier.band), Highlights.earfcn(carrier.earfcn))
-            for (carrier in nr) Way("N", "${carrier.arfcn}/${hideId(carrier.pci)}", nrWayBand(carrier), carrier.mbps, carrier.bler, nrInk(carrier, ModemInk.nr), Rat.NR)
-            for (carrier in list) Way("E", carrier.earfcn?.let { "$it/${hideId(carrier.pci)}" }, wayBand(carrier.band?.toString(), carrier.bandwidthMhz), carrier.mbps, carrier.bler, lteInk(carrier, ModemInk.lte))
+            // Rates of a source that counts none are unknown, not 0.
+            val measured = diag.ratesMeasured
+            for (carrier in nr) Way("N", "${carrier.arfcn}/${hideId(carrier.pci)}", nrWayBand(carrier), carrier.mbps.takeIf { measured }, carrier.bler, nrInk(carrier, ModemInk.nr), Rat.NR)
+            for (carrier in list) Way("E", carrier.earfcn?.let { "$it/${hideId(carrier.pci)}" }, wayBand(carrier.band?.toString(), carrier.bandwidthMhz), carrier.mbps.takeIf { measured }, carrier.bler, lteInk(carrier, ModemInk.lte))
             PartLine()
             WayTitles("Uplink Cell")
             val up = ModemInk.up
             for (carrier in nrCarriers(sim)) key("N", carrier.scg, carrier.cc) {
-                Reveal(carrier.goesUp) { Way("N", carrier.uplinkArfcn?.toString() ?: "${carrier.arfcn}/${hideId(carrier.pci)}", nrWayBand(carrier), carrier.ulMbps ?: 0.0, carrier.ulBler, nrInk(carrier, up), Rat.NR) }
+                Reveal(carrier.goesUp) { Way("N", carrier.uplinkArfcn?.toString() ?: "${carrier.arfcn}/${hideId(carrier.pci)}", nrWayBand(carrier), (carrier.ulMbps ?: 0.0).takeIf { measured }, carrier.ulBler, nrInk(carrier, up), Rat.NR) }
             }
             for (carrier in list) key("E", carrier.slot) {
-                Reveal(carrier.goesUp) { Way("E", uplinkEarfcn(carrier)?.toString(), wayBand(carrier.band?.toString(), carrier.bandwidthMhz), carrier.ulMbps ?: 0.0, carrier.ulBler, lteInk(carrier, up)) }
+                Reveal(carrier.goesUp) { Way("E", uplinkEarfcn(carrier)?.toString(), wayBand(carrier.band?.toString(), carrier.bandwidthMhz), (carrier.ulMbps ?: 0.0).takeIf { measured }, carrier.ulBler, lteInk(carrier, up)) }
             }
         }
     }
+    CatM1Card(list.firstOrNull())
     Spacer(Modifier.height(10.dp))
     // The scale fits what is in view.
     val own = ownSpan(history)
@@ -309,7 +339,7 @@ private val DC_LABEL_WIDTH = 64.dp
 private val DC_COLUMN_WIDTH = 80.dp
 
 @Composable
-private fun DcRates(down: List<Double>, up: List<Double>) {
+private fun DcRates(down: List<Double?>, up: List<Double?>) {
     val colors = appColors
     val total = ModemInk.second
     @Composable
@@ -325,16 +355,16 @@ private fun DcRates(down: List<Double>, up: List<Double>) {
         Line(8.dp, { Chip("Mbps", colors.mutedForeground) }) {
             Text(listOf("LTE", "NR", "Total")[it], style = AppType.xs.copy(fontWeight = FontWeight(500)), color = colors.mutedForeground, maxLines = 1)
         }
-        Line(0.dp, { Name("Downlink") }) { FitPlain(rate(down[it]), if (it == 2) total else null) }
-        Line(0.dp, { Name("Uplink") }) { FitPlain(rate(up[it]), if (it == 2) total else null) }
+        Line(0.dp, { Name("Downlink") }) { FitPlain(down[it]?.let(::rate), if (it == 2) total else null) }
+        Line(0.dp, { Name("Uplink") }) { FitPlain(up[it]?.let(::rate), if (it == 2) total else null) }
         Spacer(Modifier.height(4.dp))
     }
 }
 
-private fun nrWayBand(carrier: DiagNrCarrier): String? = wayBand(carrier.band?.let { "n$it" }, carrier.bandwidthMhz?.toDouble())
+private fun nrWayBand(carrier: DiagNrCarrier): String? = wayBand(carrier.band?.takeIf { it > 0 }?.let { "n$it" }, carrier.bandwidthMhz?.toDouble())
 
 private fun nrBand(carrier: DiagNrCarrier, bare: Boolean = false): String? =
-    listOfNotNull(carrier.band?.let { "n$it" }, carrier.bandwidthMhz?.let { if (bare) "$it" else "$it MHz" }).joinToString(" / ").ifEmpty { null }
+    bandWidth(carrier.band?.takeIf { it > 0 }?.let { "n$it" }, carrier.bandwidthMhz?.let { if (bare) "$it" else "$it MHz" })
 
 @Composable
 private fun WayTitles(first: String) {
@@ -376,8 +406,7 @@ private fun Way(mark: String, channel: String?, width: String?, mbps: Double?, b
 /** The first column is the widest: it holds an NR-ARFCN with its PCI ("156510/424"). */
 private val WAY_WEIGHTS = floatArrayOf(1.4f, 0.95f, 1.05f, 0.9f)
 
-private fun wayBand(band: String?, mhz: Double?): String? =
-    listOfNotNull(band, mhz?.let { "${trim(it)} M" }).joinToString("/").ifEmpty { null }
+private fun wayBand(band: String?, mhz: Double?): String? = bandWidth(band, mhz?.let { "${trim(it)} M" }, "/")
 
 // ── Dedicated Mode ──────────────────────────────────────────────────────────
 
@@ -385,9 +414,18 @@ private fun wayBand(band: String?, mhz: Double?): String? =
 @Composable
 internal fun DedicatedPage(sim: ResolvedSim, history: List<Sample>, problem: String?, uplinkExtended: Boolean?, ahead: List<Sample> = emptyList()) {
     val nr = sim.sim.diag?.nr?.let { legs -> legs.firstOrNull { it.pcell != false } ?: legs.firstOrNull() }
-    PageHeading(if (nr != null) "${if (sa(sim)) "SA" else "NSA"} Dedicated Mode" else "${technology(sim)} Dedicated Mode")
+    val isNbiot = nbiotActive(sim)
+    PageHeading(when {
+        isNbiot -> "NB-IoT Dedicated Mode"
+        nr != null -> "${if (sa(sim)) "SA" else "NSA"} Dedicated Mode"
+        else -> "${technology(sim)} Dedicated Mode"
+    })
     if (sim.sim.diag == null) {
         DiagWait(problem)
+        return
+    }
+    if (isNbiot) {
+        NbiotDedicatedPage(sim, sim.sim.diag.nbiot!!, history, ahead)
         return
     }
     val first = carriers(sim).firstOrNull()
@@ -435,6 +473,7 @@ internal fun DedicatedPage(sim: ResolvedSim, history: List<Sample>, problem: Str
             ModulationLines(summed(carriers(sim).map { it.mods }), summed(carriers(sim).map { it.ulMods }), uplink1024 = true)
         }
     }
+    if (nr == null) CatM1Card(first)
     Spacer(Modifier.height(10.dp))
     SeriesChart(
         history,
@@ -553,7 +592,7 @@ internal fun DualConnectivityPage(sim: ResolvedSim, problem: String?) {
     Card {
         MatrixTitles(listOf("Master", "Secondary"))
         MatrixLine("Technology", 2) { Plain(if (it == 0) "LTE" else "NR", if (it == 1) group else null) }
-        Dc("B/W", { Plain(lte?.let(::band)?.let { text -> "B$text" }, anchor) }) { i, c -> Leg(i, nrBand(c)) }
+        Dc("B/W", { Plain(lte?.let { band(it, prefix = "B") }, anchor) }) { i, c -> Leg(i, nrBand(c)) }
         Dc("Cell", { Plain(lte?.earfcn?.let { earfcn -> "$earfcn / ${hideId(lte.pci)}" }, anchor) }) { i, c -> Leg(i, "${c.arfcn} / ${hideId(c.pci)}") }
         Dc("SINR", { LevelBar(Level.SINR, lte?.sinr, lte?.sinr?.let { "${level(it)} dB" }) }) { _, c -> LevelBar(Level.SINR, c.sinr, c.sinr?.let { "${level(it)} dB" }, rat = Rat.NR) }
         Dc("RSRP", { LevelBar(Level.RSRP, lte?.rsrp, lte?.rsrp?.let { "${level(it)} dBm" }) }) { _, c -> LevelBar(Level.RSRP, c.rsrp, c.rsrp?.let { "${level(it)} dBm" }, rat = Rat.NR) }
@@ -574,7 +613,7 @@ internal fun DualConnectivityPage(sim: ResolvedSim, problem: String?) {
         Dc("256Q Util.", { Share(shareNow(lte?.mods, 3)) }) { _, c -> Share(shareNow(c.mods, 3)) }
         Dc("64Q Util.", { Share(shareNow(lte?.mods, 2)) }) { _, c -> Share(shareNow(c.mods, 2)) }
         PartLine()
-        fun mbps(value: Double?) = value?.let { "${rate(it)} Mbps" }
+        fun mbps(value: Double?) = value?.takeIf { diag.ratesMeasured }?.let { "${rate(it)} Mbps" }
         // LTE's PHY rate covers all LTE carriers; NR's is per carrier (a single carrier shows the group's per-layer
         // figure).
         Dc("Phy. Thput", { Plain(mbps(diag.carriers.sumOf { it.mbps })) }) { i, c ->
@@ -603,7 +642,7 @@ private fun CaHead(sim: ResolvedSim, list: List<DiagCarrier>, lead: @Composable 
     val down = lteDown(carriers(sim))
     Card {
         MatrixTitles(listOf("Downlink", "Uplink"), lead = lead)
-        MatrixLine("Throughput", 2) { Plain("${rate(if (it == 0) diag.carriers.sumOf { c -> c.mbps } else diag.carriers.sumOf { c -> c.ulMbps ?: 0.0 })} Mbps") }
+        MatrixLine("Throughput", 2) { Plain((if (it == 0) diag.carriers.sumOf { c -> c.mbps } else diag.carriers.sumOf { c -> c.ulMbps ?: 0.0 }).takeIf { diag.ratesMeasured }?.let { v -> "${rate(v)} Mbps" }) }
         MatrixLine("RB", 2) { column -> AmountBar(if (column == 0) down.rbs else first?.ulRbs, 100.0) }
         MatrixLine("MCS", 2) { column -> AmountBar(if (column == 0) down.mcs else first?.ulMcs, 31.0) }
         MatrixLine("Modulation", 2) { Plain(if (it == 0) down.modulation else first?.ulModulation) }
@@ -660,40 +699,80 @@ internal fun CaDownPage(sim: ResolvedSim, problem: String?) {
         return
     }
     val carriersText = pluralStringResource(R.plurals.modem_carriers, list.size, list.size)
-    val layout = LocalCaLayout.current
-    // With five or more carriers one block has three or four columns, so both cards share a name column sized to the
-    // widest name.
-    val wide = layout == CaLayout.ONE_BLOCK && list.size >= MANY_CARRIERS
-    val names = if (wide) rememberMatrixNames(CA_HEAD_NAMES + CA_DOWN_NAMES) else LocalMatrixNames.current
-    CompositionLocalProvider(LocalMatrixNames provides names) {
-        CaHead(sim, list) { CountChip(carriersText, appColors.emerald) }
-        Spacer(Modifier.height(10.dp))
-        // Crossfade only for another layout. Readings, with carriers added or dropped, update in place at once: no size
-        // transform, as the state is new with every reading.
-        androidx.compose.animation.AnimatedContent(
-            layout to list,
-            transitionSpec = {
-                androidx.compose.animation.fadeIn(tween(SHAPE_IN_MS, delayMillis = SHAPE_IN_DELAY_MS)) togetherWith
-                    androidx.compose.animation.fadeOut(tween(SHAPE_OUT_MS)) using null
-            },
-            contentKey = { (layout, _) -> layout },
-            label = "ca-shape",
-        ) { (layout, carriers) ->
-            Column {
-                when (layout) {
-                    CaLayout.ONE_BLOCK -> CaMatrix(carriers, columnEach = carriers.size <= COLUMN_EACH)
-                    CaLayout.TWO_COLUMNS -> CaBlocks(carriers)
-                    CaLayout.TABLES -> CaTables(carriers)
-                    CaLayout.CARDS -> CaCards(carriers)
-                }
+    CaHead(sim, list) { CountChip(carriersText, appColors.emerald) }
+    Spacer(Modifier.height(10.dp))
+    // Crossfade only for another layout. Readings, with carriers added or dropped, update in place at once: no size
+    // transform, as the state is new with every reading.
+    androidx.compose.animation.AnimatedContent(
+        LocalCaLayout.current to list,
+        transitionSpec = {
+            androidx.compose.animation.fadeIn(tween(SHAPE_IN_MS, delayMillis = SHAPE_IN_DELAY_MS)) togetherWith
+                androidx.compose.animation.fadeOut(tween(SHAPE_OUT_MS)) using null
+        },
+        contentKey = { (layout, _) -> layout },
+        label = "ca-shape",
+    ) { (layout, carriers) ->
+        Column {
+            when (layout) {
+                CaLayout.ONE_BLOCK -> CarrierLines(carriers) { CaMatrix(it.carriers, columnEach = true, columns = maxOf(2, it.columns), tight = it.tight) }
+                CaLayout.TWO_COLUMNS -> CaBlocks(carriers)
+                CaLayout.TABLES -> CaTables(carriers)
+                CaLayout.CARDS -> CaCards(carriers)
             }
         }
     }
 }
 
+/** A block of a matrix with a column per carrier ([CarrierLines]): its carriers, in [columns] of them at most. */
+private class CarrierBlock<T>(
+    val carriers: List<T>, val first: Boolean, val columns: Int,
+    /** Columns too narrow for units: "1016.10 Mbps", "−103.4 dBm" do not fit even at the smallest size. Names take them. */
+    val tight: Boolean,
+)
+
 /**
- * A chip over a matrix's name column. Its width is unbounded: with five or more carriers it overflows the narrow
- * name column into the space the centred first column title leaves free.
+ * A matrix with a column per carrier: [CARRIERS_PER_LINE] in a line, the rest in blocks below it ([carrierBlocks]) with
+ * the first one's column count, so carriers line up.
+ */
+@Composable
+private fun <T> CarrierLines(list: List<T>, content: @Composable (CarrierBlock<T>) -> Unit) {
+    if (list.size < CARRIERS_PER_LINE - 1) {
+        content(CarrierBlock(list, first = true, columns = list.size, tight = false))
+        return
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val blocks = carrierBlocks(list.size, if (maxWidth >= FULL_LINE_FROM) CARRIERS_PER_LINE else CARRIERS_PER_LINE - 1)
+        val tight = blocks[0] == CARRIERS_PER_LINE || maxWidth < UNITS_FROM
+        Column {
+            var from = 0
+            blocks.forEachIndexed { index, size ->
+                if (index > 0) Spacer(Modifier.height(10.dp))
+                content(CarrierBlock(list.subList(from, from + size), first = index == 0, columns = blocks[0], tight))
+                from += size
+            }
+        }
+    }
+}
+
+/** Carriers per block: [line] of them, the rest below (6: 5 + 1, 8: 5 + 3). */
+internal fun carrierBlocks(count: Int, line: Int = CARRIERS_PER_LINE): List<Int> =
+    if (count <= line) listOf(count) else List((count + line - 1) / line) { minOf(line, count - it * line) }
+
+/** Most carriers on one line of a matrix; one less on a page narrower than [FULL_LINE_FROM]. */
+private const val CARRIERS_PER_LINE = 5
+
+/**
+ * Page width from which [CARRIERS_PER_LINE] columns hold their values at the smallest size: 336 dp is a 360 dp phone's;
+ * half of an unfolded screen and an enlarged page have less.
+ */
+private val FULL_LINE_FROM = 330.dp
+
+/** Page width from which four columns hold values with their units. */
+private val UNITS_FROM = 370.dp
+
+/**
+ * A chip over a matrix's name column. Its width is unbounded: over a narrow name column it overflows into the space the
+ * centred first column title leaves free.
  */
 @Composable
 private fun CountChip(text: String, tint: Color) {
@@ -720,38 +799,26 @@ private fun transmissionModeName(mode: Int): String = when (mode) {
     else -> "TM$mode"
 }
 
-/** From this many carriers (three or more pair columns) the CA matrix sizes its name column to the widest name. */
-private const val MANY_CARRIERS = 5
-
-/** Up to this many carriers one block gives each a column, as on the SA matrix; in pairs it would match CaBlocks. */
-private const val COLUMN_EACH = 3
-
 /** Crossfade timing (ms) when the matrix changes layout or a list its items. */
 private const val SHAPE_OUT_MS = 120
 private const val SHAPE_IN_MS = 200
 private const val SHAPE_IN_DELAY_MS = 70
 
-/** Line names of the CA head and DL matrix, for sizing the name column. The antenna line wraps, so it's left out. */
-private val CA_HEAD_NAMES = listOf("Throughput", "RB", "MCS", "Modulation", "Rx/Tx Error")
-private val CA_DOWN_NAMES = listOf(
-    "EARFCN/PCI", "Band/Width", "RSRP", "SINR", "Trans. Mode", "BLER", "Rank/Layers", "Rank3 Usage", "Rank4 Usage",
-    "Thput Cwd0", "Thput Cwd1", "RB", "CQI Cwd0/1", "MCS Cwd0/1", "Mod. 0/1", "Thput",
-)
-
 /**
- * Carriers in pairs per column, or one per column with [columnEach]. MCS only per codeword: the carrier's MCS is in
- * the CA head.
+ * Carriers in pairs per column, or one per column with [columnEach] ([columns] more than the carriers stay blank;
+ * [tight]: [CarrierBlock.tight]). MCS only per codeword: the carrier's MCS is in the CA head.
  */
 @Composable
-private fun CaMatrix(list: List<DiagCarrier>, columnEach: Boolean = list.size <= 2) {
-    val columns = if (columnEach) maxOf(2, list.size) else maxOf(2, (list.size + 1) / 2)
-    CompositionLocalProvider(LocalMatrixValueSize provides when (columns) { 2 -> 15.sp; 3 -> 14.sp; else -> 13.sp }) { CaMatrixLines(list, columns, columnEach) }
+private fun CaMatrix(list: List<DiagCarrier>, columnEach: Boolean = list.size <= 2, columns: Int = 2, tight: Boolean = false) {
+    CompositionLocalProvider(LocalMatrixValueSize provides matrixValueSize(columns)) { CaMatrixLines(list, columns, columnEach, tight) }
 }
 
 @Composable
-private fun CaMatrixLines(list: List<DiagCarrier>, columns: Int, columnEach: Boolean) {
-    // No spaces around the slash at four columns, or at three with a carrier each ("66986/503").
-    val slash = if (columns >= 4 || columnEach && columns >= 3) "/" else " / "
+private fun CaMatrixLines(list: List<DiagCarrier>, columns: Int, columnEach: Boolean, bare: Boolean) {
+    // As on the SA matrix: no spaces around the slash from three columns on ("66986/503"); from four, the width drops
+    // "MHz" and the PCI goes under the channel. [bare]: units go into the names.
+    val slash = if (columns >= 3) "/" else " / "
+    val narrow = columns >= 4
     val second = ModemInk.second
     @Composable
     fun Value(index: Int, text: String?) = Plain(text, carrierInk(list[index]))
@@ -780,21 +847,29 @@ private fun CaMatrixLines(list: List<DiagCarrier>, columns: Int, columnEach: Boo
         MatrixTitles(
             when {
                 single -> listOf("PCell", "SCell")
-                lines -> list.map(::title)
+                lines -> list.map(::title) + List(columns - list.size) { "" }
                 else -> pairTitles(list)
             },
         )
-        Pairs("EARFCN/PCI", empty = "– / –") { Value(it, list[it].let { carrier -> if (carrier.earfcn != null) "${carrier.earfcn}$slash${hideId(carrier.pci)}" else null }) }
-        Pairs("Band/Width", empty = "– / –") { Value(it, band(list[it])?.replace(" / ", slash)) }
-        Pairs("RSRP") { LevelBar(Level.RSRP, list[it].rsrp, list[it].rsrp?.let { v -> "${level(v)} dBm" }) }
+        Pairs("EARFCN/PCI", empty = "– / –") { index ->
+            val carrier = list[index]
+            if (narrow) {
+                Value(index, carrier.earfcn?.toString())
+                Value(index, carrier.earfcn?.let { hideId(carrier.pci) })
+            } else {
+                Value(index, if (carrier.earfcn != null) "${carrier.earfcn}$slash${hideId(carrier.pci)}" else null)
+            }
+        }
+        Pairs("Band/Width", empty = "– / –") { Value(it, band(list[it], bare = narrow)?.replace(" / ", slash)) }
+        Pairs(dbmName("RSRP", bare)) { LevelBar(Level.RSRP, list[it].rsrp, dbm(list[it].rsrp, bare)) }
         Pairs("SINR") { LevelBar(Level.SINR, list[it].sinr, list[it].sinr?.let { v -> "${level(v)} dB" }) }
         Pairs("Ant. eNB Tx/Dev. Rx", empty = NO_ANTENNAS) { AntennaPair(list[it]) }
-        Pairs("Trans. Mode") { FitPlain(list[it].transmissionMode?.let(::transmissionModeName), carrierInk(list[it])) }
+        Pairs("Trans. Mode") { FitPlain(list[it].transmissionMode?.let(::transmissionModeName)?.let { name -> if (bare) name.substringBefore(' ') else name }, carrierInk(list[it])) }
         Pairs("BLER") { LevelBar(Level.BLER, list[it].bler, list[it].bler?.let { v -> "${trim(v)} %" }) }
         Pairs("Rank/Layers") { RankLayers(list[it].rank, list[it].layers, carrierInk(list[it])) }
         Pairs("Rank3 Usage") { Share(shareNow(list[it].ranks, 2)) }
         Pairs("Rank4 Usage") { Share(shareNow(list[it].ranks, 3)) }
-        for (word in 0..1) Pairs("Thput Cwd$word") { FitPlain(list[it].cwMbps?.let { cw -> "${rate(cw[word])} Mbps" }, carrierInk(list[it])) }
+        for (word in 0..1) Pairs(if (bare) "Cwd$word Mbps" else "Thput Cwd$word") { FitPlain(list[it].cwMbps?.let { cw -> mbps(cw[word], bare) }, carrierInk(list[it])) }
         Pairs("RB") { AmountBar(list[it].rbs, 100.0) }
         // Wideband CQI per codeword; only one codeword at rank 1.
         CodewordPairs("CQI Cwd0/1") { index ->
@@ -808,8 +883,11 @@ private fun CaMatrixLines(list: List<DiagCarrier>, columns: Int, columnEach: Boo
                 for (word in 0..1) AmountBar(list[index].cwMcs?.get(word), 31.0, modifier = Modifier.weight(1f))
             }
         }
-        Pairs("Mod. 0/1") { FitPlain(codewordModulation(list[it], slash, short = columns >= 3), carrierInk(list[it])) }
-        Pairs("Thput") { FitPlain(downMbps(list[it])?.let { v -> "${rate(v)} Mbps" }, carrierInk(list[it])) }
+        Pairs("Mod. 0/1") { index ->
+            val modulation = codewordModulation(list[index], slash, short = columns >= 3)
+            for (word in if (bare) modulation?.split(slash) ?: listOf(null) else listOf(modulation)) FitPlain(word, carrierInk(list[index]))
+        }
+        Pairs(if (bare) "Thput Mbps" else "Thput") { FitPlain(downMbps(list[it])?.let { v -> mbps(v, bare) }, carrierInk(list[it])) }
     }
 }
 
@@ -1398,7 +1476,7 @@ internal fun ConfigPage(
 /** A modem NR carrier as a cell of the NR leg, for when no cell is listed for it. */
 private fun legOf(carrier: DiagNrCarrier) = com.efira.app.modem.RadioCell(
     rat = Rat.NR, role = CellRole.SECONDARY, pci = carrier.pci, arfcn = carrier.arfcn.toInt(),
-    band = carrier.band ?: com.efira.app.modem.qc.nrBandForArfcn(carrier.arfcn), bandwidthKhz = carrier.bandwidthMhz?.let { it * 1000 },
+    band = carrier.band?.takeIf { it > 0 }, bandwidthKhz = carrier.bandwidthMhz?.let { it * 1000 },
     rsrp = carrier.rsrp, rsrq = carrier.rsrq, sinr = carrier.sinr, beam = carrier.ssb,
 )
 
@@ -1418,9 +1496,13 @@ private fun MmeFacts(sessions: SimSessions?) {
 private fun CellIdFacts(cell: com.efira.app.modem.RadioCell, made: String?, vendorRow: Boolean) {
     val lte = cell.rat == Rat.LTE
     val ids = LocalIdFormats.current
+    // A Starlink satellite's cell: the satellite's catalogue name and the beam label in place of eNB and cell.
+    val beam = com.efira.app.modem.Satellite.starlink(cell)
     Facts(
-        "Cell ID", hideId(cell.cellId?.let { ids.whole(cell.rat, it) }), if (lte) "eNB/Cell" else null, hideId(cell.cellId?.takeIf { lte }?.let(ids::lteSplit)),
-        if (lte && vendorRow) "Vendor" else null, made,
+        "Cell ID", hideId(cell.cellId?.let { ids.whole(cell.rat, it) }),
+        if (beam != null) "Satellite/Beam" else if (lte) "eNB/Cell" else null,
+        hideId(beam?.let { "${it.name} / ${it.beam}" } ?: cell.cellId?.takeIf { lte }?.let(ids::lteSplit)),
+        if (lte && vendorRow && beam == null) "Vendor" else null, made,
     )
 }
 
@@ -1545,7 +1627,8 @@ private fun NetworkFacts(network: com.efira.app.modem.AndroidNetwork?, sim: Reso
         // The registration's CA bands lag the cells too: shown only when the cells list no LTE SCell.
         val bands = network.caBands.takeIf { it.isNotEmpty() && sim.secondary.none { it.cell.rat == Rat.LTE } }
         Facts("LTE CA Bands", bands?.joinToString(" + ") { "B$it" }, "Carriers", carriers?.toString(), "Status Bar", network.icon)
-        if (network.emergencyOnly == true) Facts("Service", "Emergency calls only", null, null)
+        val service = listOfNotNull("Satellite".takeIf { network.satellite == true }, "Emergency calls only".takeIf { network.emergencyOnly == true })
+        if (service.isNotEmpty()) Facts("Service", service.joinToString(" · "), null, null)
         Spacer(Modifier.height(4.dp))
     }
     val config = network.config ?: return
@@ -1727,8 +1810,8 @@ internal fun ShellDataPage(stats: com.efira.app.modem.ShellStats?, heading: Bool
  */
 @Composable
 private fun LayerRates(diag: DiagStats) {
-    // PHY shows 0 rather than a dash while no blocks arrive, as on the matrix.
-    LayerRatesCard(diag.nrLayers, diag.nrPhyDown ?: 0.0, diag.nrPhyUp ?: 0.0)
+    // Where the source counts rates, PHY shows 0 rather than a dash while no blocks arrive, as on the matrix.
+    LayerRatesCard(diag.nrLayers, (diag.nrPhyDown ?: 0.0).takeIf { diag.ratesMeasured }, (diag.nrPhyUp ?: 0.0).takeIf { diag.ratesMeasured })
 }
 
 @Composable
@@ -1768,7 +1851,8 @@ private fun NrCaDown(sim: ResolvedSim, list: List<DiagNrCarrier>, byCarrier: Boo
     sim.sim.diag?.let { LayerRates(it) }
     Spacer(Modifier.height(10.dp))
     val titles = nrTitles(list)
-    val carriers = list.mapIndexed { index, carrier -> NrShown(carrier, index, titles[index], nrCsiRsrp(sim, carrier), single = list.size == 1) }
+    val measured = sim.sim.diag?.ratesMeasured != false
+    val carriers = list.mapIndexed { index, carrier -> NrShown(carrier, index, titles[index], nrCsiRsrp(sim, carrier), single = list.size == 1, measured = measured) }
     // Crossfade only for another layout, as on the LTE matrix; carriers added or dropped show at once.
     androidx.compose.animation.AnimatedContent(
         LocalCaLayout.current to carriers,
@@ -1781,7 +1865,9 @@ private fun NrCaDown(sim: ResolvedSim, list: List<DiagNrCarrier>, byCarrier: Boo
     ) { (layout, shown) ->
         Column {
             when (layout) {
-                CaLayout.ONE_BLOCK -> NrCaOneBlock(shown, byCarrier)
+                CaLayout.ONE_BLOCK -> CarrierLines(shown) {
+                    NrCaMatrix(it.carriers, byCarrier, chip = it.first, total = shown.size, span = it.columns.takeIf { n -> n < shown.size }, bare = it.tight)
+                }
                 CaLayout.TWO_COLUMNS -> NrCaBlocks(shown, byCarrier)
                 CaLayout.TABLES -> NrCaTables(shown, byCarrier)
                 CaLayout.CARDS -> NrCaCards(shown, byCarrier)
@@ -1790,43 +1876,14 @@ private fun NrCaDown(sim: ResolvedSim, list: List<DiagNrCarrier>, byCarrier: Boo
     }
 }
 
-/**
- * More than [NR_ONE_BLOCK] carriers (e.g. NR-DC with eight) don't fit one line: they go into stacked blocks split
- * evenly ([nrBlocks]), the last keeping the first block's column count so carriers line up.
- */
-@Composable
-private fun NrCaOneBlock(list: List<NrShown>, byCarrier: Boolean) {
-    val blocks = nrBlocks(list.size)
-    if (blocks.size == 1) {
-        NrCaMatrix(list, byCarrier)
-        return
-    }
-    var from = 0
-    blocks.forEachIndexed { index, size ->
-        if (index > 0) Spacer(Modifier.height(10.dp))
-        NrCaMatrix(list.subList(from, from + size), byCarrier, chip = index == 0, total = list.size, span = blocks[0])
-        from += size
-    }
-}
-
-/** Carriers per block: all in one up to [NR_ONE_BLOCK], else at most four, evenly (7: 4 + 3, 10: 4 + 3 + 3). */
-internal fun nrBlocks(count: Int): List<Int> {
-    if (count <= NR_ONE_BLOCK) return listOf(count)
-    val blocks = (count + NR_BLOCK_MOST - 1) / NR_BLOCK_MOST
-    return List(blocks) { count / blocks + if (it < count % blocks) 1 else 0 }
-}
-
-/** Most NR carriers on a single line. */
-private const val NR_ONE_BLOCK = 5
-
-/** Most columns per block above [NR_ONE_BLOCK] carriers. */
-private const val NR_BLOCK_MOST = 4
-
-private class NrShown(val carrier: DiagNrCarrier, val index: Int, val title: String, val csiRsrp: Double? = null, val single: Boolean = false) {
+private class NrShown(val carrier: DiagNrCarrier, val index: Int, val title: String, val csiRsrp: Double? = null, val single: Boolean = false, val measured: Boolean = true) {
     val primary: Boolean get() = carrier.pcell == true
 
     /** The carrier if its rates and grants are per carrier (Qualcomm), else only the PCell: it holds the group's. */
     fun own(byCarrier: Boolean): DiagNrCarrier? = carrier.takeIf { byCarrier || primary }
+
+    /** [own] where the source counts rates at all ([DiagStats.ratesMeasured]). */
+    fun rates(byCarrier: Boolean): DiagNrCarrier? = own(byCarrier)?.takeIf { measured }
 
     /**
      * TP/PRB: bits per resource block per grant (PHY rate ÷ grants per second ÷ mean RBs). Only when all three are the
@@ -1835,7 +1892,8 @@ private class NrShown(val carrier: DiagNrCarrier, val index: Int, val title: Str
     fun tpPrb(byCarrier: Boolean): Double? = carrier.takeIf { byCarrier || single }?.dlTpPrb
 }
 
-private fun bits(value: Double): String = String.format(Locale.US, "%.1f bits", value)
+/** [whole]: without the tenths, for the narrowest columns ([CarrierBlock.tight]). */
+private fun bits(value: Double, whole: Boolean = false): String = String.format(Locale.US, if (whole) "%.0f bits" else "%.1f bits", value)
 
 /**
  * An NR carrier's MIMO, in SA and NSA: CSI-RS ports from RRC × receive antennas, "-" for an unknown count ("- x 4").
@@ -1850,17 +1908,32 @@ private fun nrArfcnPciBeam(carrier: DiagNrCarrier, slash: String = " / "): Strin
 @Composable
 private fun nrInk(shown: NrShown): Color? = carrierInk(shown.carrier, if (shown.primary) null else carrierInk(shown.index.coerceAtLeast(1)))
 
-/** MAC rate per carrier where counted so (Qualcomm), else the group's on the PCell only. */
-private fun nrRate(shown: NrShown, byCarrier: Boolean): String? = shown.own(byCarrier)?.let { (it.dlMacMbps ?: it.mbps).let { v -> "${rate(v)} Mbps" } }
+/** MAC rate per carrier where counted so (Qualcomm), else the group's on the PCell only. [bare]: without the unit. */
+private fun nrRate(shown: NrShown, byCarrier: Boolean, bare: Boolean = false): String? = shown.rates(byCarrier)?.let { mbps(it.dlMacMbps ?: it.mbps, bare) }
 
 /** PHY rate, likewise: every scheduled block, retransmissions and failures included. */
-private fun nrPhyRate(shown: NrShown, byCarrier: Boolean): String? = shown.own(byCarrier)?.dlPhyMbps?.let { "${rate(it)} Mbps" }
+private fun nrPhyRate(shown: NrShown, byCarrier: Boolean, bare: Boolean = false): String? = shown.rates(byCarrier)?.dlPhyMbps?.let { mbps(it, bare) }
+
+private fun mbps(value: Double, bare: Boolean): String = if (bare) rate(value) else "${rate(value)} Mbps"
+
+/** A rate line's name where the unit leaves the values ([CarrierBlock.tight]). */
+private fun rateName(layer: String, bare: Boolean): String = if (bare) "$layer Mbps" else "$layer Thput"
+
+private fun dbm(value: Double?, bare: Boolean, text: (Double) -> String = ::level): String? = value?.let { if (bare) text(it) else "${text(it)} dBm" }
+
+/** A power line's name, likewise. */
+private fun dbmName(label: String, bare: Boolean): String = if (bare) "$label dBm" else label
+
+/** Value size in a matrix of [columns]. */
+private fun matrixValueSize(columns: Int) = when { columns <= 2 -> 15.sp; columns == 3 -> 14.sp; else -> 13.sp }
 
 @Composable
 private fun NrCaMatrix(
     list: List<NrShown>, byCarrier: Boolean, pairs: Boolean = false, firstAlone: Boolean = false, chip: Boolean = true, total: Int = list.size,
-    /** Column count for blocks of many carriers ([NrCaOneBlock]); a shorter last block leaves the rest empty. */
+    /** Column count of a block where the carriers take several ([CarrierLines]); a shorter last one leaves the rest empty. */
     span: Int? = null,
+    /** Units go into the lines' names ([CarrierBlock.tight]). */
+    bare: Boolean = false,
 ) {
     val second = ModemInk.second
     val single = !pairs && span == null && list.size == 1
@@ -1873,7 +1946,7 @@ private fun NrCaMatrix(
     // digits don't fit otherwise.
     val narrow = !pairs && columns >= 4
     @Composable
-    fun Value(index: Int, text: String?) = Plain(text, nrInk(list[index]))
+    fun Value(index: Int, text: String?) = FitPlain(text, nrInk(list[index]))
     @Composable
     fun Line(label: String, empty: String = "–", cell: @Composable (Int) -> Unit) {
         if (pairs) MatrixPairs(label, list.size, columns = columns, firstAlone = firstAlone, cell = cell)
@@ -1895,7 +1968,7 @@ private fun NrCaMatrix(
         }
         else -> list.map { it.title } + List(columns - list.size) { "" }
     }
-    CompositionLocalProvider(LocalMatrixValueSize provides when { columns <= 2 -> 15.sp; columns == 3 -> 14.sp; else -> 13.sp }) {
+    CompositionLocalProvider(LocalMatrixValueSize provides matrixValueSize(columns)) {
         Card {
             if (chip) MatrixTitles(titles) { CountChip(pluralStringResource(R.plurals.modem_carriers, total, total), appColors.emerald) } else MatrixTitles(titles)
             Line("Band/Width", empty = "– / –") { FitPlain(nrBand(list[it].carrier, bare = narrow)?.replace(" / ", slash), nrInk(list[it])) }
@@ -1908,8 +1981,8 @@ private fun NrCaMatrix(
                     FitPlain(nrArfcnPciBeam(carrier, slash), nrInk(list[it]))
                 }
             }
-            Line("SS-RSRP") { LevelBar(Level.RSRP, list[it].carrier.rsrp, list[it].carrier.rsrp?.let { v -> "${level(v)} dBm" }, rat = Rat.NR) }
-            Line("CSI-RSRP") { LevelBar(Level.RSRP, list[it].csiRsrp, list[it].csiRsrp?.let { v -> "${level(v)} dBm" }, rat = Rat.NR) }
+            Line(dbmName("SS-RSRP", bare)) { LevelBar(Level.RSRP, list[it].carrier.rsrp, dbm(list[it].carrier.rsrp, bare), rat = Rat.NR) }
+            Line(dbmName("CSI-RSRP", bare)) { LevelBar(Level.RSRP, list[it].csiRsrp, dbm(list[it].csiRsrp, bare), rat = Rat.NR) }
             Line("SCS") { Value(it, list[it].carrier.scsKhz?.let { scs -> "$scs kHz" }) }
             Line("MIMO") { Value(it, nrPortsMimo(list[it].carrier)) }
             Line("Rank/Layers") { RankLayers(list[it].carrier.ri, list[it].carrier.layers, nrInk(list[it])) }
@@ -1917,7 +1990,7 @@ private fun NrCaMatrix(
             Line("SS-SINR") { LevelBar(Level.SINR, list[it].carrier.sinr, list[it].carrier.sinr?.let { v -> "${level(v)} dB" }, rat = Rat.NR) }
             Line("CSI-SINR") { LevelBar(Level.SINR, list[it].carrier.csiSinr, list[it].carrier.csiSinr?.let { v -> "${level(v)} dB" }, rat = Rat.NR) }
             Line("RBs") { AmountBar(list[it].carrier.rbs, 273.0) }
-            Line("TP/PRB") { FitPlain(list[it].tpPrb(byCarrier)?.let(::bits), nrInk(list[it])) }
+            Line("TP/PRB") { FitPlain(list[it].tpPrb(byCarrier)?.let { v -> bits(v, whole = bare) }, nrInk(list[it])) }
             Line("CQI") { AmountBar(list[it].carrier.cqi?.toDouble(), 31.0, color = CqiAmber) }
             Line("MCS") { AmountBar(list[it].carrier.mcs, 31.0) }
             Line("Modulation") { Value(it, list[it].carrier.modulation) }
@@ -1927,8 +2000,8 @@ private fun NrCaMatrix(
             Line("64Q Util.") { Share(shareNow(list[it].carrier.mods, 2)) }
             Line("16Q Util.") { Share(shareNow(list[it].carrier.mods, 1)) }
             Line("QPSK Util.") { Share(shareNow(list[it].carrier.mods, 0)) }
-            Line("Phy. Thput") { FitPlain(nrPhyRate(list[it], byCarrier), nrInk(list[it])) }
-            Line("MAC Thput") { FitPlain(nrRate(list[it], byCarrier), nrInk(list[it])) }
+            Line(rateName("Phy.", bare)) { FitPlain(nrPhyRate(list[it], byCarrier, bare), nrInk(list[it])) }
+            Line(rateName("MAC", bare)) { FitPlain(nrRate(list[it], byCarrier, bare), nrInk(list[it])) }
         }
     }
 }
@@ -2104,9 +2177,9 @@ private fun NrCaUpPage(sim: ResolvedSim, problem: String?) {
         if (standalone) {
             // The whole group's PHY rate, as in the SA head: Shannon's PCell figure alone would miss the SCells. 0
             // rather than a dash when idle, so it doesn't blink.
-            MatrixLine("Throughput", 2) { Plain("${rate((if (it == 0) diag.nrPhyDown else diag.nrPhyUp) ?: 0.0)} Mbps") }
+            MatrixLine("Throughput", 2) { Plain(((if (it == 0) diag.nrPhyDown else diag.nrPhyUp) ?: 0.0).takeIf { diag.ratesMeasured }?.let { v -> "${rate(v)} Mbps" }) }
         } else {
-            MatrixLine("DC Thput", 2) { Plain("${rate(if (it == 0) diag.totalMbps else diag.totalUlMbps)} Mbps") }
+            MatrixLine("DC Thput", 2) { Plain((if (it == 0) diag.totalMbps else diag.totalUlMbps).takeIf { diag.ratesMeasured }?.let { v -> "${rate(v)} Mbps" }) }
         }
         // Mean RBs per grant across carriers, weighted by grant count.
         MatrixLine("RB", 2) { column -> AmountBar(nrGrantRbs(carriers(uplink = column == 1), uplink = column == 1), 273.0) }
@@ -2114,59 +2187,79 @@ private fun NrCaUpPage(sim: ResolvedSim, problem: String?) {
     }
     Spacer(Modifier.height(10.dp))
     val up = list.filter { it.goesUp }
-    val second = ModemInk.second
-    val muted = appColors.mutedForeground
-    @Composable
-    fun Value(index: Int, text: String?) = Plain(text, if (up[index].pcell != true) second else null)
-    val columns = maxOf(2, up.size)
-    @Composable
-    fun Up(label: String, empty: String? = null, cell: @Composable (Int) -> Unit) =
-        MatrixLine(label, columns) { if (it < up.size) cell(it) else Plain(empty, if (empty != null) second else null) }
-    @Composable
-    fun Power(label: String, dbm: (DiagNrCarrier) -> Double?) =
-        Up(label) { LevelBar(Level.TX_POWER, dbm(up[it]), dbm(up[it])?.let { v -> "${trim(v)} dBm" }, rat = Rat.NR) }
+    // In NR-DC the PSCell carries its group's uplink, and the SCells keep the downlink's numbers: two groups' SCells, some
+    // without an uplink, would otherwise trade names between the pages.
+    val titles = if (list.any { it.pscell }) nrTitles(list).filterIndexed { index, _ -> list[index].goesUp } else up.mapIndexed { index, carrier -> nrTitle(carrier, index) }
     // TP/PRB/TTI only when rate, grants and RBs are all per carrier (Shannon before helper v31 put the group's on the
     // PCell).
     val ownRates = diag.nrRatesByCarrier || diag.nrUpByCarrier || up.size == 1
-    Card {
-        // In NR-DC the PSCell carries its group's uplink.
-        MatrixTitles(up.mapIndexed { index, carrier -> if (carrier.pscell) "PSCell" else nrTitle(carrier, index) } + List(columns - up.size) { "SCell" })
-        Up("ARFCN", "–") { Value(it, up[it].uplinkArfcn?.toString()) }
-        Up("Band/Width", "– / –") { Value(it, nrBand(up[it])) }
-        // The phone's own headroom report where the modem gives it (MediaTek, SCells too), else an estimate from the
-        // carrier's PUSCH power ([DiagNrCarrier.ulPowerHeadroom]), for SCells too since Shannon helper v31.
-        Up("Pwr Headr.", "–") { HeadroomBar(up[it].ulPowerHeadroom) }
-        Power("SRS TX") { it.ulSrs }
-        Power("PUCCH TX") { it.ulPucch }
-        Power("PUSCH TX") { it.ulPower }
-        // PA mode belongs to the transmitter, so it shows on the PCell only.
-        debug?.let { d ->
-            Up("PA Mode", "–") { Value(it, paMode(d.paMode).takeIf { _ -> up[it].pcell == true }) }
-            Up("TX Antenna", "–") { Value(it, antennasText(d.of(up[it].cc))) }
+    CarrierLines(up.zip(titles)) { NrCaUpMatrix(it.carriers.map { c -> c.first }, it.carriers.map { c -> c.second }, maxOf(2, it.columns), it.tight, debug, ownRates) }
+}
+
+/**
+ * The uplink carriers [up] in [columns] ([bare]: units go into the lines' names). A lone PCell has an empty SCell beside it, so its bars keep their width; a
+ * shorter last block leaves the rest blank.
+ */
+@Composable
+private fun NrCaUpMatrix(up: List<DiagNrCarrier>, titles: List<String>, columns: Int, bare: Boolean, debug: com.efira.app.modem.qc.ModemDebug?, ownRates: Boolean) {
+    val second = ModemInk.second
+    val muted = appColors.mutedForeground
+    // As on the downlink matrix: no spaces around the slash from three columns on, no "MHz" from four.
+    val slash = if (columns >= 3) "/" else " / "
+    val narrow = columns >= 4
+    @Composable
+    fun Value(index: Int, text: String?) = FitPlain(text, if (up[index].pcell != true) second else null)
+    @Composable
+    fun Up(label: String, empty: String? = null, cell: @Composable (Int) -> Unit) = MatrixLine(label, columns) {
+        when {
+            it < up.size -> cell(it)
+            columns > 2 -> Spacer(Modifier.height(22.dp))
+            else -> Plain(empty, if (empty != null) second else null)
         }
-        // BLER here is the share of PUSCH bytes retransmitted: 1 − MAC ÷ PHY.
-        Up("BLER") { LevelBar(Level.BLER, up[it].ulBler, up[it].ulBler?.let { v -> "${trim(v)} %" }, rat = Rat.NR) }
-        Up("RB") { AmountBar(up[it].ulRbs, 273.0) }
-        Up("TP/PRB/TTI", "–") { FitPlain(up[it].takeIf { ownRates }?.ulTpPrb?.let(::bits), if (up[it].pcell != true) second else null) }
-        // Tx Mode: single chain or spatial multiplexing of one or two layers (not on Shannon). Rank: the window's
-        // layers, rounded (Shannon: its maximum).
-        Up("Tx Mode", "–") { Value(it, up[it].ulTxMode) }
-        Up("Rank", "–") { Value(it, up[it].ulLayers?.let { layers -> "Rank ${layers.roundToInt()}" }) }
-        Up("Grants", "–") { Value(it, up[it].ulGrants?.let(::grants)) }
-        Up("Modulation", "–") { Value(it, up[it].ulModulation) }
-        Up("MCS") { AmountBar(up[it].ulMcs, 31.0) }
-        Up("QPSK Usage") { Share(shareNow(up[it].ulMods, 1)) }
-        Up("16Q Usage") { Share(shareNow(up[it].ulMods, 2)) }
-        Up("64Q Usage") { Share(shareNow(up[it].ulMods, 3)) }
-        Up("256Q Usage") { Share(shareNow(up[it].ulMods, 4)) }
-        // MAC counts new data only, PHY every block sent including retransmissions (MAC ≈ PHY × (1 − BLER)).
-        Up("MAC Thput", "–") { FitPlain((up[it].ulMacMbps ?: up[it].ulMbps)?.let { v -> "${rate(v)} Mbps" }, if (up[it].pcell != true) second else null) }
-        Up("Phy. Thput", "–") { FitPlain(up[it].ulPhyMbps?.let { v -> "${rate(v)} Mbps" }, if (up[it].pcell != true) second else null) }
-        // Supplementary uplink: always dashes. Qualcomm's RRC config and serving cell logs (B825 up to 3.11, B823)
-        // don't report SUL.
-        Up("SUL ARFCN", "–") { Plain(null) }
-        Up("SUL B/W", "– / –") { Plain("– / –", muted) }
-        Up("SUL Thput", "–") { Plain(null) }
+    }
+    @Composable
+    fun Power(label: String, power: (DiagNrCarrier) -> Double?) =
+        Up(dbmName(label, bare)) { LevelBar(Level.TX_POWER, power(up[it]), dbm(power(up[it]), bare, ::trim), rat = Rat.NR) }
+    CompositionLocalProvider(LocalMatrixValueSize provides matrixValueSize(columns)) {
+        Card {
+            MatrixTitles(titles + List(columns - up.size) { if (columns > 2) "" else "SCell" })
+            Up("ARFCN", "–") { Value(it, up[it].uplinkArfcn?.toString()) }
+            Up("Band/Width", "– / –") { Value(it, nrBand(up[it], bare = narrow)?.replace(" / ", slash)) }
+            // The phone's own headroom report where the modem gives it (MediaTek, SCells too), else an estimate from the
+            // carrier's PUSCH power ([DiagNrCarrier.ulPowerHeadroom]), for SCells too since Shannon helper v31.
+            Up("Pwr Headr.", "–") { HeadroomBar(up[it].ulPowerHeadroom) }
+            Power("SRS TX") { it.ulSrs }
+            Power("PUCCH TX") { it.ulPucch }
+            Power("PUSCH TX") { it.ulPower }
+            // PA mode belongs to the transmitter, so it shows on the PCell only.
+            debug?.let { d ->
+                Up("PA Mode", "–") { Value(it, paMode(d.paMode).takeIf { _ -> up[it].pcell == true }) }
+                Up("TX Antenna", "–") { Value(it, antennasText(d.of(up[it].cc))) }
+            }
+            // BLER here is the share of PUSCH bytes retransmitted: 1 − MAC ÷ PHY.
+            Up("BLER") { LevelBar(Level.BLER, up[it].ulBler, up[it].ulBler?.let { v -> "${trim(v)} %" }, rat = Rat.NR) }
+            Up("RB") { AmountBar(up[it].ulRbs, 273.0) }
+            Up("TP/PRB/TTI", "–") { Value(it, up[it].takeIf { ownRates }?.ulTpPrb?.let { v -> bits(v, whole = bare) }) }
+            // Tx Mode: single chain or spatial multiplexing of one or two layers (not on Shannon). Rank: the window's
+            // layers, rounded (Shannon: its maximum).
+            Up("Tx Mode", "–") { Value(it, up[it].ulTxMode) }
+            Up("Rank", "–") { Value(it, up[it].ulLayers?.let { layers -> "Rank ${layers.roundToInt()}" }) }
+            Up("Grants", "–") { Value(it, up[it].ulGrants?.let(::grants)) }
+            Up("Modulation", "–") { Value(it, up[it].ulModulation) }
+            Up("MCS") { AmountBar(up[it].ulMcs, 31.0) }
+            Up("QPSK Usage") { Share(shareNow(up[it].ulMods, 1)) }
+            Up("16Q Usage") { Share(shareNow(up[it].ulMods, 2)) }
+            Up("64Q Usage") { Share(shareNow(up[it].ulMods, 3)) }
+            Up("256Q Usage") { Share(shareNow(up[it].ulMods, 4)) }
+            // MAC counts new data only, PHY every block sent including retransmissions (MAC ≈ PHY × (1 − BLER)).
+            Up(rateName("MAC", bare), "–") { Value(it, (up[it].ulMacMbps ?: up[it].ulMbps)?.let { v -> mbps(v, bare) }) }
+            Up(rateName("Phy.", bare), "–") { Value(it, up[it].ulPhyMbps?.let { v -> mbps(v, bare) }) }
+            // Supplementary uplink: always dashes. Qualcomm's RRC config and serving cell logs (B825 up to 3.11, B823)
+            // don't report SUL.
+            Up("SUL ARFCN", "–") { Plain(null) }
+            Up("SUL B/W", "– / –") { Plain("–$slash–", muted) }
+            Up("SUL Thput", "–") { Plain(null) }
+        }
     }
 }
 
@@ -2198,17 +2291,18 @@ private fun NrConfigFacts(
         if (anchor != null) MmeFacts(sessions)
         Facts("Phy Cell ID", hideId(cell.pci?.toString()), "SCS", carrier?.scsKhz?.let { "$it kHz" }, "BandWidth", (carrier?.bandwidthMhz ?: cell.bandwidthKhz?.div(1000))?.let { "$it MHz" })
         Facts("SSB-ARFCN / Freq.", cell.arfcn?.let(::channel), "GSCN", cell.arfcn?.let(::nrGscn)?.toString(), inks = listOf(LocalHighlights.current.at(HighlightPlace.CONFIG).marked(null, null, channelKey(cell))))
-        // The beam the modem measures; the SSB subcarrier offset from the MIB, if that MIB is this cell's.
+        // The beam the modem measures; the SSB subcarrier offset from the cell's MIB/SIB1.
         val own = frame?.takeIf { it.pci == null || cell.pci == null || it.pci == cell.pci }
         val beam = cell.beam ?: carrier?.ssb
         if (anchor == null) {
-            if (beam != null || own?.ssbOffset != null) Facts("SSB Index", beam?.toString(), "SC Offset", own?.ssbOffset?.toString())
+            val offset = frame?.ssbOffsetOf(cell)
+            if (beam != null || offset != null) Facts("SSB Index", beam?.toString(), "SC Offset", offset?.toString())
         } else if (beam != null || signalled) {
             val group = own?.group?.let { group -> own.servCellIndex?.let { "SCG$group-$it" } }
             Facts("SSB Index", beam?.toString(), "Serving Group", group, "ServCell Index", own?.servCellIndex?.toString())
         }
         Facts("NR-ARFCN / Freq.", carrier?.dlArfcn?.toInt()?.let(::channel), "UL NR-ARFCN", carrier?.uplinkArfcn?.toString())
-        TddFacts(cell, own, frame)
+        TddFacts(cell, frame)
         if (anchor != null) {
             CellIdFacts(anchor, vendor, signalled)
             AreaSessionFacts(anchor, sessions, upperLayer, upperRow = signalled)
@@ -2235,13 +2329,13 @@ private fun NrConfigFacts(
 }
 
 /**
- * Each TDD pattern's period, DL / UL slots and the special slot's DL / UL symbols. From the PCell ([own]: the frame
- * while it is this cell's), or with an FDD PCell from the first TDD SCell. Dashes on a TDD PCell until its SIB1 or a
+ * Each TDD pattern's period, DL / UL slots and the special slot's DL / UL symbols. From the PCell's active sync or own
+ * SIB1 ([NrFrame.tddOf]), or with an FDD PCell from the first TDD SCell. Dashes on a TDD PCell until its SIB1 or a
  * handover to it.
  */
 @Composable
-private fun TddFacts(cell: com.efira.app.modem.RadioCell, own: com.efira.app.modem.NrFrame?, frame: com.efira.app.modem.NrFrame?) {
-    val pcell = own?.pcell?.takeIf { it.band == null || cell.band == null || it.band == cell.band }?.takeIf { it.patterns.isNotEmpty() }
+private fun TddFacts(cell: com.efira.app.modem.RadioCell, frame: com.efira.app.modem.NrFrame?) {
+    val pcell = frame?.tddOf(cell)
     val scell = if (pcell == null) frame?.scells?.toSortedMap()?.values?.firstOrNull { it.patterns.isNotEmpty() } else null
     val patterns = (pcell ?: scell)?.patterns.orEmpty()
     if (patterns.isEmpty() && cell.band?.let(::nrDuplex) != "TDD") return
@@ -2276,8 +2370,76 @@ private fun NrSessionsPage(sessions: SimSessions?, ims: com.efira.app.modem.qc.D
                 Facts("Context", "Default", "5QI", session.fiveQi?.toString(), "Sess. ID", session.identity.toString(), "Sess. State", "Active")
                 MiddlePair("DNN", session.dnn, "Slice (SD/SST)", session.sst?.let { "${session.sd ?: "–"} / $it" })
                 AmbrBesideAddresses(session.ambrDown, session.ambrUp, session.ipv4, session.ipv6)
+                QosFlowsSection(session.qosFlows, session.fiveQi)
                 Spacer(Modifier.height(4.dp))
             }
         }
+    }
+}
+
+/**
+ * A session's QoS flows (TS 24.501 9.11.4.12): 5QI and the guaranteed and maximum bit rates, downlink / uplink, when
+ * they add to the session's own 5QI ([qosFlowsAddToSession]). Flows change only with 5GSM signalling; the last list is
+ * held while the block leaves.
+ */
+@Composable
+private fun QosFlowsSection(flows: List<NrQosFlow>, sessionFiveQi: Int?) {
+    val shown = qosFlowsAddToSession(flows, sessionFiveQi)
+    val held = remember { mutableStateOf(flows) }
+    if (shown) held.value = flows
+    AnimatedVisibility(
+        shown,
+        enter = fadeIn(tween(200)) + expandVertically(tween(200)),
+        exit = fadeOut(tween(150)) + shrinkVertically(tween(150)),
+    ) {
+        Column(Modifier.animateContentSize(tween(200))) {
+            PartLine()
+            Section(stringResource(R.string.modem_qos_flows))
+            val weights = listOf(0.6f, 1.2f, 1.2f)
+            MatrixTitles(listOf("5QI", "GFBR DL/UL", "MFBR DL/UL"), weights = weights)
+            for (flow in held.value) key(flow.qfi) {
+                MatrixLine(qosFlowName(flow), 3, if (flow.default) ModemInk.nr else null, if (flow.default) 2 else 1, weights) { column ->
+                    when (column) {
+                        0 -> Plain(flow.fiveQi?.toString())
+                        1 -> RatePair(bitRates(flow.gfbrDown, flow.gfbrUp))
+                        else -> RatePair(bitRates(flow.mfbrDown, flow.mfbrUp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Whether the flows say more than the session's 5QI: not when the only flow is the default one with that 5QI and no
+ * guaranteed or maximum bit rate (an ordinary internet or IMS session).
+ */
+internal fun qosFlowsAddToSession(flows: List<NrQosFlow>, sessionFiveQi: Int?): Boolean {
+    val only = flows.singleOrNull() ?: return flows.isNotEmpty()
+    return !only.default || only.fiveQi != sessionFiveQi ||
+        listOf(only.gfbrDown, only.gfbrUp, only.mfbrDown, only.mfbrUp).any { it != null }
+}
+
+/** A flow's name: "QFI n", with a second line for the session's default flow. */
+internal fun qosFlowName(flow: NrQosFlow): String = if (flow.default) "QFI ${flow.qfi}\nDefault" else "QFI ${flow.qfi}"
+
+/**
+ * A downlink / uplink pair of bit rates, "–" for a missing half; null when both are missing. Each rate keeps its unit
+ * on its line (no-break spaces), so a pair too wide for its column wraps at the slash.
+ */
+internal fun bitRates(down: String?, up: String?): String? {
+    if (down == null && up == null) return null
+    fun whole(rate: String?) = rate?.replace(' ', '\u00A0') ?: "–"
+    return "${whole(down)} / ${whole(up)}"
+}
+
+/** A bit-rate pair that wraps onto a second line rather than shrinking. */
+@Composable
+private fun RatePair(text: String?) {
+    Box(Modifier.fillMaxWidth().heightIn(min = 22.dp), contentAlignment = Alignment.Center) {
+        Text(
+            text ?: "–", style = TableNumber.copy(fontSize = LocalMatrixValueSize.current), color = if (text != null) ModemInk.value else appColors.mutedForeground,
+            textAlign = TextAlign.Center, maxLines = 2,
+        )
     }
 }

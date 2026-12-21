@@ -3,9 +3,9 @@
  *
  *   efira-mtkd -uid <app uid> [-name <abstract socket name>]
  *
- * On a Helio the vendor's md_monitor service is the more useful path (the classic logger path was checked on a Helio
- * A22): this helper creates a narrowly scoped monitor session, subscribes to EM_EL1_STATUS_IND and receives
- * its traps over a private abstract socket. The message body is the same md1_mdmlayout-described primitive the classic
+ * On a Helio the vendor's md_monitor service is the more useful path: this helper creates a narrowly scoped monitor
+ * session, subscribes to EM_EL1_STATUS_IND and receives its traps over a private abstract socket. The message body is
+ * the same md1_mdmlayout-described primitive the classic
  * trace carries, so both paths feed the same decoder. If md_monitor is absent or refuses the session, the helper falls
  * back to the logger below.
  *
@@ -62,7 +62,8 @@
  * The messages over the air (an agent's log; without an agent a Helio's classic trace, read by the modem's own
  * md1_mdmlayout — see "The classic trace" below — whose engineering messages come too):
  *   {"cmd":"ota","since":N}           → {"ok":true,"last":M,"msgs":[{"n":…,"t":<wall ms>,"id":<trace>,"mod":…,"ch":<OTA id>,
- *                                        "pre":"<its parameters>","hex":"…"},…]}  (ch, pre: an agent's log, v18)
+ *                                        "pre":"<its parameters>","hex":"…"},…]}  (ch, pre: an agent's log, v18;
+ *                                        ch also of a Helio's, v39)
  *   {"cmd":"em","ids":[16370,…]}      → {"ok":true,"em":[{"m":<message id>,"mod":<source module>,"age":ms,"hex":"…"},…]}
  *   {"cmd":"emlog","since":N}         → {"ok":true,"last":M,"msgs":[{"n":…,"t":<wall ms>,"m":…,"mod":…,"hex":"…"},…]}
  *                                        (engineering messages of up to 512 bytes, each as it came)
@@ -82,6 +83,19 @@
  *     0x73  a record found in the classic trace (its head 20 <0|1> <u16 length> <4 bytes>, then its body) (level 1).
  *   {"cmd":"diag","on":false}         → {"ok":true,"level":0}. Off, or no "diag" for STREAM_IDLE_MS: the ring is freed.
  *   The modem's filters stay those set at the start: level 2 is everything they let through.
+ *
+ * The modem's NVRAM (v32; v33 writes as well), read and written through the modem's own NVRAM task: the app composes
+ * the request from the modem's database and the helper only carries it; a write carries the record (up to 64 KB).
+ *   {"cmd":"mddb"}                    → {"ok":true,"path":…,"size":N,"images":…}: the database, beside the helper (see
+ *                                        restore_database)
+ *   {"cmd":"nvram","dhl":C,"hex":"…","cnf":M,"module":D,"access":A[,"modfilter":F,"sapfilter":G,"sap":S]}
+ *                                     → {"ok":true,"hex":"<the confirm's record>"} or {"ok":false,"error":…}: DHL
+ *                                        command C (the database's DHL_CMD_INJECT_ILM) with the message "hex"; the
+ *                                        confirm is message M passing from module D to module D (a request sent from
+ *                                        the NVRAM module to itself is answered to it, so only the log sees the
+ *                                        answer) whose local parameters carry access byte A after their 4-byte header.
+ *                                        Waits up to 6 s (the app gives up on an answer after 8). F and G: the partial
+ *                                        filter commands that let module D and SAP S into the log, sent once per log.
  *
  * With nobody asking for IDLE_MS, the logger is paused, everything restored, and the helper exits.
  */
@@ -113,7 +127,7 @@
 #include "stream_ring.h"
 #define STREAM_IDLE_MS 20000
 
-#define VERSION "31"
+#define VERSION "39"
 /* (Names can be overridden at build time: test/mtkd runs the helper against a fake logger.) */
 #ifndef GS_PORT
 #define GS_PORT "/dev/ttyGS3"
@@ -135,6 +149,8 @@
 #define MDM_SERVICE "md_monitor"
 #define MDM_SECRET "GnoOEMrMmamimToNKdTReA"
 #define IDLE_MS 20000
+#define LINE_BYTES (160 * 1024)
+#define NVRAM_MESSAGE_BYTES (0xFFFF + 1024)
 #define RING_BYTES (4 << 20)
 #define MAX_CLIENTS 4
 #define MAX_EMD 24
@@ -306,9 +322,11 @@ static void keep_recent(const uint8_t *p, int n) {
     memcpy(r->data, p, (size_t)n);
 }
 
-/* Records where each one counts, not only the last: SIP, random access as the physical layer saw it, aggregated
- * carriers. They pass like events. */
-static int streamed(uint16_t code) { return code == 0x2000 || code == 0x7006 || code == 0x9006 || code == 0x7105; }
+/* Records where each one counts, not only the last: SIP, random access as the physical layer saw it and how long it took
+ * (LTE's once a second, NR's per access), aggregated carriers. They pass like events. */
+static int streamed(uint16_t code) {
+    return code == 0x2000 || code == 0x7006 || code == 0x9006 || code == 0x7082 || code == 0x9082 || code == 0x7105;
+}
 
 static void keep_record(uint8_t type, uint16_t code, const uint8_t *p, int n) {
     Rec *r = NULL;
@@ -345,19 +363,22 @@ static void keep_record(uint8_t type, uint16_t code, const uint8_t *p, int n) {
 static const char *const AGENT_EM_NAMES[] = {"MSG_ID_EM_IMC_SIP_INFO_IND", "MSG_ID_EM_IMC_REG_INFO_IND", "MSG_ID_EM_IMC_PCSCF_INFO_IND"};
 #define AGENT_EM_COUNT ((int)(sizeof AGENT_EM_NAMES / sizeof AGENT_EM_NAMES[0]))
 /* Decoded for the app, the last of each kept like every message ("records"), not streamed: the speech codec's (about
- * fifty a second in a call), GSM's measurement report and radio link counter (v26), the GSM cell's network, location
- * area and identity as RR reports them on change (v30, "GSM RR Location Area ID Info"), 3G's camped cell, a
- * connection's pilot set and HS-DSCH serving cell, the RRC state and the mean transmit power (v31, "WCDMA Serv Cell
- * RF", "WCDMA L1 HS-Cell Info", "WCDMA RRC Status", "WCDMA L1 RF Power"; a Dimensity 8400 names them
- * MSG_ID_FDD_EM_…, an older modem may not). */
+ * fifty a second in a call), the network and cell the SIM is registered on, GSM's measurement report, radio link
+ * counter, LAI, cell selection parameters, GPRS block/TBF stats and L1 Rx info, and 3G's camped cell, idle neighbours, connected pilot set, HS-DSCH serving cell, RRC state, mean transmit power,
+ * HSPA stats and RLC throughput (Dimensity names FDD ones MSG_ID_FDD_EM_…, older modems may omit FDD_).
+ * Also subscribed via md_monitor on Helio alongside MDM_EM_NAMES. */
 #define WCDMA_EM(name) "MSG_ID_FDD_EM_" name, "MSG_ID_EM_" name
 static const char *const AGENT_EM_KEPT[] = {
     "MSG_ID_EM_SPEECH_INFO_SPH_CODEC_IND", "MSG_ID_EM_RRM_MEASUREMENT_REPORT_INFO_IND", "MSG_ID_EM_RRM_RADIO_LINK_COUNTER_INFO_IND",
-    "MSG_ID_EM_RRM_LAI_INFO_IND",
-    WCDMA_EM("CSCE_SERV_CELL_S_STATUS_IND"), WCDMA_EM("MEME_DCH_UMTS_CELL_INFO_IND"), WCDMA_EM("MEME_DCH_H_SERVING_CELL_INFO_IND"),
+    "MSG_ID_EM_RAC_INFO_IND", "MSG_ID_EM_RRM_CELL_SELECT_PARA_INFO_IND",
+    "MSG_ID_EM_RRM_LAI_INFO_IND", "MSG_ID_EM_MAC_BLK_INFO_IND", "MSG_ID_EM_MAC_TBF_INFO_IND", "MSG_ID_EM_GSM_RXD_INFO_IND",
+    WCDMA_EM("CSCE_SERV_CELL_S_STATUS_IND"), WCDMA_EM("CSCE_NEIGH_CELL_S_STATUS_IND"),
+    WCDMA_EM("MEME_DCH_UMTS_CELL_INFO_IND"), WCDMA_EM("MEME_DCH_H_SERVING_CELL_INFO_IND"),
     WCDMA_EM("URR_3G_GENERAL_STATUS_IND"), WCDMA_EM("UL1_RFPD_AVG_INFO_IND"),
+    WCDMA_EM("UL1_HSPA_INFO_GROUP_IND"), WCDMA_EM("URLC_LAYER_TPUT_IND"),
 };
 #define AGENT_EM_KEPT_COUNT ((int)(sizeof AGENT_EM_KEPT / sizeof AGENT_EM_KEPT[0]))
+static uint16_t agent_kept_ids[AGENT_EM_KEPT_COUNT];
 static uint16_t agent_em_ids[AGENT_EM_COUNT];
 static int agent_streamed(uint16_t msg) {
     for (int k = 0; k < AGENT_EM_COUNT; k++) if (agent_em_ids[k] && agent_em_ids[k] == msg) return 1;
@@ -374,8 +395,37 @@ static const uint8_t PEER[4] = {0x8F, 0x9A, 0x9A, 0x8D};
 static int64_t dhl_total = 0, dhl_odd = 0;
 
 /* 1 when the trace record holds an over-the-air message (kept), 0 for the rest (text traces). */
+/* An awaited protocol-stack message (an NVRAM confirm to a request the app had injected): its number, the module it
+ * passes between (source and destination both), the access byte its local parameters start with after their 4-byte
+ * header. [data] gets the whole record. */
+static struct { int active, done, len; uint16_t msg, module; uint8_t access; uint8_t *data; } prim_wait;
+
+/* A protocol-stack message as it passed (record 0x15, kind 0): after the record's 8-byte head and, with flag 4, a
+ * 4-byte caller address: u16 source module, u16 destination, u16 SAP (bit 15: inline, no buffers), u16 message,
+ * u32 local parameters' length, u32 peer buffer's, two addresses; then the local parameters and the peer buffer. Under
+ * [lock] (the log is fed under it). */
+static void on_primitive(const uint8_t *p, int n) {
+    int at = 8 + ((p[4] & 4) ? 4 : 0);
+    if (n < at + 24) return;
+    const uint8_t *h = p + at;
+    if (prim_wait.active && !prim_wait.done && rd16le(h + 6) == prim_wait.msg && rd16le(h) == prim_wait.module &&
+        rd16le(h + 2) == prim_wait.module && !(rd16le(h + 4) & 0x8000)) {
+        uint32_t local = rd32le(h + 8), peer = rd32le(h + 12);
+        if (local >= 5 && (int64_t)at + 24 + local + peer <= n && h[24 + 4] == prim_wait.access) {
+            uint8_t *copy = malloc((size_t)n);
+            if (copy) {
+                memcpy(copy, p, (size_t)n);
+                prim_wait.data = copy;
+                prim_wait.len = n;
+                prim_wait.done = 1;
+            }
+        }
+    }
+}
+
 static int on_dhl(const uint8_t *p, int n) {
     dhl_total++;
+    if (n >= 8 + 24 && p[5] == 0 && p[7] == (uint8_t)(p[4] ^ p[5] ^ p[6])) { on_primitive(p, n); return 0; }
     if (n < 8 + 8 + 12 || p[5] != 1) return 0;
     const uint8_t *b = p + 8;
     int len = n - 8;
@@ -515,7 +565,8 @@ static void on_record_kept(const uint8_t *p, int n) {
         uint32_t msg = rd32le(p + 20);
         if (msg > 0xFFFF) return;
         keep_record(type, (uint16_t)msg, p, n);
-        if (agent_streamed((uint16_t)msg)) keep_recent(p, n);
+        /* Also stream whole SIP (em_info == 107) without md1_mdmlayout. */
+        if (agent_streamed((uint16_t)msg) || (n >= 60 && rd32le(p + 56) == 107)) keep_recent(p, n);
         return;
     }
     /* A trace record wrapped in an ICD one: 24 bytes on, its own type and length saying it fills the rest. */
@@ -674,7 +725,7 @@ static void classic_scan(const uint8_t *p, ssize_t n) {
             if (k && k->off + 8 <= len) {
                 int pdu = r[k->off + 6] | (r[k->off + 7] << 8);
                 if (pdu > 0 && k->off + 8 + pdu <= len && len - (k->off + 8 + pdu) < 4) {
-                    keep_ota(k->id, (uint16_t)(r[6] | (r[7] << 8)), 0, NULL, 0, r + k->off + 8, pdu);
+                    keep_ota(k->id, (uint16_t)(r[6] | (r[7] << 8)), rd16le(r + k->off + 2), NULL, 0, r + k->off + 8, pdu);
                     if (stream_level == 1) stream_keep(0x73, 0, cbuf + i, 8 + len);
                     i += 8 + len;
                     continue;
@@ -714,6 +765,94 @@ static int load_layout(void) {
     return parse_layout(path);
 }
 
+/* ── The modem's database (its NVRAM records, structures and message numbers, for the app) ──
+ * The modem's partition (md1img) holds its images one after another, each behind a header: u32 0x58881688, u32 data
+ * length, char name[32], u32 load address, u32 mode; an extended header (u32 0x58891689 at 48) gives the header's own
+ * length at 52 and the alignment of the data at 68 (16 without it). The database is the image whose data starts with
+ * "CATD": restore_image_from_pt gives it by name where the name is known, else the partition is read for it. */
+static int is_database(const char *path) {
+    uint8_t head[4];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int ok = read(fd, head, 4) == 4 && !memcmp(head, "CATD", 4);
+    close(fd);
+    return ok;
+}
+
+static int modem_partition(char *out, size_t size) {
+    char slot[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.boot.slot_suffix", slot);
+    static const char *const dirs[] = {"/dev/block/by-name/", "/dev/block/platform/bootdevice/by-name/"};
+    for (int i = 0; i < 2; i++) {
+        snprintf(out, size, "%smd1img%s", dirs[i], slot);
+        if (access(out, R_OK) == 0) return 0;
+        snprintf(out, size, "%smd1img", dirs[i]);
+        if (access(out, R_OK) == 0) return 0;
+    }
+    return -1;
+}
+
+/* Writes the database to [path]; [names] gets the partition's image names ("name:length,…") when it was read. 0 or −1. */
+static int restore_database(const char *path, char *names, size_t names_size) {
+    names[0] = 0;
+    void *lib = dlopen("libccci_util_sys.so", RTLD_NOW);
+    if (!lib) lib = dlopen("/system/lib64/libccci_util_sys.so", RTLD_NOW);
+    if (!lib) lib = dlopen("/vendor/lib64/libccci_util_sys.so", RTLD_NOW);
+    int (*restore)(const char *, const char *) = lib ? (int (*)(const char *, const char *))dlsym(lib, "restore_image_from_pt") : NULL;
+    unlink(path);
+    if (restore) restore("md1_mddb", path);
+    if (lib) dlclose(lib);
+    if (is_database(path)) { chmod(path, 0644); return 0; }
+    unlink(path);
+    char part[96];
+    if (modem_partition(part, sizeof part) != 0) return -1;
+    int fd = open(part, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int64_t at = 0, best_at = -1;
+    uint32_t best_len = 0;
+    size_t used = 0;
+    for (int images = 0; images < 64; images++) {
+        uint8_t head[512];
+        if (pread(fd, head, sizeof head, at) != (ssize_t)sizeof head || rd32le(head) != 0x58881688u) break;
+        uint32_t length = rd32le(head + 4), header = 512, align = 16;
+        if (rd32le(head + 48) == 0x58891689u) {
+            if (rd32le(head + 52) >= 64 && rd32le(head + 52) <= 4096) header = rd32le(head + 52);
+            if (rd32le(head + 68) >= 1 && rd32le(head + 68) <= 65536) align = rd32le(head + 68);
+        }
+        char name[33];
+        memcpy(name, head + 8, 32);
+        name[32] = 0;
+        for (char *c = name; *c; c++) if ((unsigned char)*c < 0x20 || *c == '"' || *c == '\\') *c = '?';
+        int wrote = snprintf(names + used, names_size - used, "%s%s:%u", used ? "," : "", name, length);
+        if (wrote > 0 && (size_t)wrote < names_size - used) used += (size_t)wrote;
+        uint8_t magic[4];
+        if (pread(fd, magic, 4, at + header) == 4 && !memcmp(magic, "CATD", 4) && !strstr(name, "meta") && length > best_len) {
+            best_at = at + header;
+            best_len = length;
+        }
+        at += header + ((int64_t)length + align - 1) / align * align;
+    }
+    int ok = -1;
+    if (best_at >= 0) {
+        int out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (out >= 0) {
+            uint8_t chunk[65536];
+            uint32_t left = best_len;
+            int64_t from = best_at;
+            while (left > 0) {
+                ssize_t n = pread(fd, chunk, left < sizeof chunk ? left : sizeof chunk, from);
+                if (n <= 0 || write(out, chunk, (size_t)n) != n) break;
+                left -= (uint32_t)n;
+                from += n;
+            }
+            close(out);
+            if (left == 0) { chmod(path, 0644); ok = 0; } else unlink(path);
+        }
+    }
+    close(fd);
+    return ok;
+}
+
 /* What md_monitor is asked for (its traps): the engineering messages the app reads, by name (their ids differ between
  * modem builds; the layout names them), and the signalling of the over-the-air channels below (#GLOBAL_ID). */
 static const char *const MDM_EM_NAMES[] = {
@@ -729,16 +868,18 @@ static const char *const MDM_EM_NAMES[] = {
     "MSG_ID_EM_EMAC_OV_STATUS_500_IND",             /* MAC: bits each way, CRC and HARQ counts, SCells' states */
     "MSG_ID_EM_UPCM_PS_TPUT_INFO_IND",              /* the data's own rate each way */
     "MSG_ID_EM_EMAC_DL_TBS_REPORT_IND",             /* the MAC's last 400 downlink blocks, their sizes (12.8 KB) */
-    /* 3G (v31): the camped cell, a connection's pilot set and HS-DSCH serving cell, the RRC state, the mean power sent. */
-    WCDMA_EM("CSCE_SERV_CELL_S_STATUS_IND"), WCDMA_EM("MEME_DCH_UMTS_CELL_INFO_IND"), WCDMA_EM("MEME_DCH_H_SERVING_CELL_INFO_IND"),
-    WCDMA_EM("URR_3G_GENERAL_STATUS_IND"), WCDMA_EM("UL1_RFPD_AVG_INFO_IND"),
 };
 #define MDM_EM_COUNT ((int)(sizeof MDM_EM_NAMES / sizeof MDM_EM_NAMES[0]))
 static uint16_t mdm_em_ids[MDM_EM_COUNT];
 
-/* LTE RRC (BCCH-BCH … MCCH) and EPS NAS (protected and plain), as the app's signalling decoder reads them. */
-static const char *const MDM_OTA_PREFIXES[] = {"PROTOCOL_SECTION__LTE_RRC_", "PROTOCOL_SECTION__NAS_EPS"};
-#define MDM_OTA_MAX 32
+/* LTE RRC (BCCH-BCH … MCCH) and EPS NAS (protected and plain); of 2G, RR, GPRS RLC/MAC control and the NAS of both domains
+ * (MM, CC and supplementary services, GMM, SM; no SMS), as the app's signalling decoder reads them. */
+static const char *const MDM_OTA_PREFIXES[] = {
+    "PROTOCOL_SECTION__LTE_RRC_", "PROTOCOL_SECTION__NAS_EPS", "PROTOCOL_SECTION__RR(", "PROTOCOL_SECTION__RR_",
+    "PROTOCOL_SECTION__GSM_RLCMAC_", "PROTOCOL_SECTION__NAS(", "PROTOCOL_SECTION__NAS_MM_", "PROTOCOL_SECTION__NAS_CC_",
+    "PROTOCOL_SECTION__NAS_CISS_", "PROTOCOL_SECTION__NAS_GMM_", "PROTOCOL_SECTION__NAS_SM(",
+};
+#define MDM_OTA_MAX 48
 static uint32_t mdm_ota_ids[MDM_OTA_MAX];
 static int mdm_ota_count = 0;
 
@@ -844,6 +985,8 @@ static int parse_layout(const char *path) {
                 if (strlen(EINFO_NAMES[k]) == n && !strncmp(line, EINFO_NAMES[k], n)) einfo_msgs[k] = (uint16_t)id;
             for (int k = 0; k < AGENT_EM_COUNT; k++)
                 if (strlen(AGENT_EM_NAMES[k]) == n && !strncmp(line, AGENT_EM_NAMES[k], n)) agent_em_ids[k] = (uint16_t)id;
+            for (int k = 0; k < AGENT_EM_KEPT_COUNT; k++)
+                if (strlen(AGENT_EM_KEPT[k]) == n && !strncmp(line, AGENT_EM_KEPT[k], n)) agent_kept_ids[k] = (uint16_t)id;
         }
         if (section == 1) {
             char *at = strstr(close_, ", OTA_MSG_OFFSET, ");
@@ -1022,6 +1165,11 @@ static int start_md_monitor(void) {
         snprintf(arg, sizeof arg, "{\"sessionId\":%llu,\"type\":\"EM\",\"msgId\":%u}", mdm_session, mdm_em_ids[k]);
         if (!mdm_call("MDMonitor.Trap", "subscribe", mdm_session, arg, reply, sizeof reply)) em_ok++;
     }
+    for (int k = 0; k < AGENT_EM_KEPT_COUNT; k++) {
+        if (!agent_kept_ids[k] || aborted()) continue;
+        snprintf(arg, sizeof arg, "{\"sessionId\":%llu,\"type\":\"EM\",\"msgId\":%u}", mdm_session, agent_kept_ids[k]);
+        if (!mdm_call("MDMonitor.Trap", "subscribe", mdm_session, arg, reply, sizeof reply)) em_ok++;
+    }
     for (int k = 0; k < mdm_ota_count && !aborted(); k++) {
         snprintf(arg, sizeof arg, "{\"sessionId\":%llu,\"type\":\"OTA\",\"msgId\":%u}", mdm_session, mdm_ota_ids[k]);
         if (!mdm_call("MDMonitor.Trap", "subscribe", mdm_session, arg, reply, sizeof reply)) ota_ok++;
@@ -1073,7 +1221,7 @@ static void process_mdm_traps(const uint8_t *p, uint32_t n) {
             const OtaKind *k = ota_kind(rd32le(raw));
             if (k && k->off + 8u <= len) {
                 uint32_t pdu = rd16le(raw + k->off + 6);
-                if (pdu > 0 && k->off + 8u + pdu <= len) keep_ota(k->id, rd16le(raw + 6), 0, NULL, 0, raw + k->off + 8, (int)pdu);
+                if (pdu > 0 && k->off + 8u + pdu <= len) keep_ota(k->id, rd16le(raw + 6), rd16le(raw + k->off + 2), NULL, 0, raw + k->off + 8, (int)pdu);
             }
         }
         at += 5 + len;
@@ -1142,8 +1290,14 @@ static void parse_records(void) {
     if (pos > 0) { memmove(rbuf, rbuf + pos, (size_t)(rlen - pos)); rlen -= pos; }
 }
 
+/* Whether a log that flowed is restarted when it stops (the agent answered once). */
+static volatile int agent = 0;
+
+/* Whether the NVRAM module's messages were let into the log since the log began ({"cmd":"nvram"}). */
+static int nvram_filtered = 0;
+
 /* Another log begins (the logger was restarted): a half-read record is not its start. */
-static void feed_anew(void) { head_len = 0; payload_left = 0; rlen = 0; frame_at = -1; }
+static void feed_anew(void) { head_len = 0; payload_left = 0; rlen = 0; frame_at = -1; nvram_filtered = 0; }
 
 static void feed(const uint8_t *p, ssize_t n) {
     pthread_mutex_lock(&lock);
@@ -1487,7 +1641,7 @@ static int mipc_open(void) {
     return 1;
 }
 
-/* A logging tool's hello and goodbye to the log: the marker, then a frame with the records 0x17 and 0x16. */
+/* The logger's hello and goodbye to the log: the marker, then a frame with the records 0x17 and 0x16. */
 static const uint8_t WWAN_SYNC[4] = {0xAC, 0xDB, 0xCF, 0xE5};
 static const uint8_t WWAN_HELLO[40] = {
     0xAC, 0xCA, 0xEF, 0x10, 0x18, 0, 0, 0, 0x10, 0xA0, 0, 0, 0xA4, 0x6A, 0xEF, 0x10, 0x17, 0x08, 0, 0, 0xAC, 0xDB, 0xCF, 0xE5,
@@ -1615,6 +1769,111 @@ static int transact(uint8_t type, const uint8_t *payload, int n, int timeout_ms,
     waiting.active = 0;
     pthread_mutex_unlock(&lock);
     return got;
+}
+
+/* A command to the modem's DHL (the hello above is one): after the marker, record 0x16 —
+ * u8 0x16, u24 length (all of it), 0, the command, 0, the command again (the XOR of the two bytes before it), the
+ * payload, then BD DB and the u16 sum of every byte after the record's 4-byte header. */
+static int send_dhl(uint8_t command, const uint8_t *payload, int n) {
+    if (n < 0 || n > 0xFFF0) return -1;
+    int record = 8 + n + 4;
+    uint8_t *frame = malloc((size_t)(24 + record));
+    if (!frame) return -1;
+    wr32le(frame, FRAME_MAGIC);
+    wr32le(frame + 4, (uint32_t)(8 + record));
+    wr32le(frame + 8, 0xA010);
+    wr32le(frame + 12, (uint32_t)(8 + record) ^ 0xA010 ^ FRAME_MAGIC);
+    wr32le(frame + 16, 0x817);
+    wr32le(frame + 20, 0xE5CFDBACu);
+    uint8_t *r = frame + 24;
+    wr32le(r, 0x16u | ((uint32_t)record << 8));
+    r[4] = 0;
+    r[5] = command;
+    r[6] = 0;
+    r[7] = command;
+    if (n) memcpy(r + 8, payload, (size_t)n);
+    uint32_t sum = 0;
+    for (int i = 4; i < 8 + n; i++) sum += r[i];
+    r[8 + n] = 0xBD;
+    r[9 + n] = 0xDB;
+    r[10 + n] = (uint8_t)sum;
+    r[11 + n] = (uint8_t)(sum >> 8);
+    int rc = send_bytes(frame, (size_t)(24 + record));
+    free(frame);
+    return rc;
+}
+
+/* The bytes of the hex string under [key] in [line] into [out]; their count, or −1 when there is no such string or it is
+ * longer than [max] bytes. */
+static int hex_after(const char *line, const char *key, uint8_t *out, int max) {
+    const char *s = strstr(line, key);
+    if (!s || !(s = strchr(s + strlen(key), '"'))) return -1;
+    int n = 0;
+    for (s++; *s && *s != '"'; s += 2) {
+        int hi = s[0] >= 'a' ? s[0] - 'a' + 10 : s[0] >= 'A' ? s[0] - 'A' + 10 : s[0] - '0';
+        int lo = s[1] >= 'a' ? s[1] - 'a' + 10 : s[1] >= 'A' ? s[1] - 'A' + 10 : s[1] - '0';
+        if (!s[1] || hi < 0 || hi > 15 || lo < 0 || lo > 15 || n >= max) return -1;
+        out[n++] = (uint8_t)(hi << 4 | lo);
+    }
+    return *s == '"' ? n : -1;
+}
+
+/* One message into the modem's protocol stack and its confirm out of the log ({"cmd":"nvram"}, see the top): 0 and the
+ * confirm's record in [*record] (the caller frees it), or −1 with [why]. The first time in a log the NVRAM module and
+ * SAP are let into it: the partial filter commands change only them ([module_filter] the command for a module, payload
+ * u32 count, u16 module ids, a bit each; [sap_filter] for a SAP, u32 count, u16 SAP ids, a level byte each, 7 = with
+ * the message's parameters and peer buffer). */
+static int inject_wait(uint8_t command, const uint8_t *message, int n, uint16_t confirm, uint16_t module, uint8_t access,
+                       int module_filter, int sap_filter, int sap, int timeout_ms, uint8_t **record, int *record_len, const char **why) {
+    *record = NULL;
+    *record_len = 0;
+    if (!log_ready || log_fd < 0) { *why = "the modem log is not running"; return -1; }
+    if (!agent) { *why = "this modem's log carries no messages back (no logging agent)"; return -1; }
+    if (!nvram_filtered && module_filter > 0 && sap_filter > 0 && sap >= 0) {
+        const uint8_t on_module[7] = {1, 0, 0, 0, (uint8_t)module, (uint8_t)(module >> 8), 1};
+        const uint8_t on_sap[7] = {1, 0, 0, 0, (uint8_t)sap, (uint8_t)(sap >> 8), 7};
+        if (send_dhl((uint8_t)module_filter, on_module, 7) != 0 || send_dhl((uint8_t)sap_filter, on_sap, 7) != 0) { *why = "the filter could not be sent"; return -1; }
+        nvram_filtered = 1;
+        usleep(100000);
+        drain_log();
+    }
+    pthread_mutex_lock(&lock);
+    free(prim_wait.data);
+    prim_wait.data = NULL;
+    prim_wait.len = 0;
+    prim_wait.msg = confirm;
+    prim_wait.module = module;
+    prim_wait.access = access;
+    prim_wait.done = 0;
+    prim_wait.active = 1;
+    pthread_mutex_unlock(&lock);
+    int rc = -1;
+    *why = "no answer from the modem";
+    if (send_dhl(command, message, n) != 0) {
+        *why = "the message could not be sent";
+    } else {
+        int64_t until = mono_ms() + timeout_ms;
+        while (!quit) {
+            pthread_mutex_lock(&lock);
+            int done = prim_wait.done;
+            if (done) { *record = prim_wait.data; *record_len = prim_wait.len; prim_wait.data = NULL; }
+            pthread_mutex_unlock(&lock);
+            if (done) { rc = 0; break; }
+            int left = (int)(until - mono_ms());
+            if (left <= 0) break;
+            struct pollfd pf = {log_fd, POLLIN, 0};
+            if (poll(&pf, 1, left < 100 ? left : 100) > 0) {
+                if (pf.revents & (POLLERR | POLLHUP | POLLNVAL)) { *why = "the log closed"; break; }
+                drain_log();
+            }
+        }
+    }
+    pthread_mutex_lock(&lock);
+    prim_wait.active = 0;
+    free(prim_wait.data);
+    prim_wait.data = NULL;
+    pthread_mutex_unlock(&lock);
+    return rc;
 }
 
 /* The ID ranges the modem has for a filter kind (request 5). */
@@ -1793,9 +2052,6 @@ static void wait_previous(void) {
     if (!quit) note("%s", "the helper before this one has not left", 0, 0);
 }
 
-/* Whether a log that flowed is restarted when it stops (the agent answered once). */
-static volatile int agent = 0;
-
 static void close_log(void) {
     stop_pty();
     stop_wwan();
@@ -1905,7 +2161,7 @@ static pthread_mutex_t at_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ── The other SIM ──
  * A modem's AT channel speaks for one protocol stack (the first: the phone's main SIM) until switched: `AT+ESUO=5` to
- * the second stack, `=4` back to the first (verified on a Helio A22 with `+COPS?`). The channel is switched only
+ * the second stack, `=4` back to the first. The channel is switched only
  * when a command targets another stack, under the channel's lock, so the
  * helper's own commands (EINFO, first stack) switch it back themselves; the app ends its commands for the other SIM
  * with one for the first. Not around every command: on a Helio A22, switching back and forth per command leaves a
@@ -2137,20 +2393,10 @@ static void *einfo_watch(void *unused) {
  * omits. */
 static pthread_t einfo_thread;
 
-static void start_einfo(void) {
-    char reply[256], final[64], why[160], command[64];
-    int any = 0;
-    for (int k = 0; k < EINFO_COUNT; k++) any |= einfo_types[k] > 0;
-    if (!any || at_command("AT+EINFO?", reply, sizeof reply, final, sizeof final, why, sizeof why) || strcmp(final, "OK")) return;
-    const char *at = strstr(reply, "+EINFO:");
-    if (!at) return;
-    einfo_was = (int)strtol(at + 7, NULL, 10);
-    einfo_flag = einfo_was | 8; /* the engineering mode's bit: EM indications on */
-    (void)command;
-    int on = einfo_arm();
-    if (!on) return;
+/* Follows rild's log from its last line on, in a child; -1 when it could not start. */
+static int einfo_follow(void) {
     int fds[2];
-    if (pipe(fds)) return;
+    if (pipe(fds)) return -1;
     pid_t pid = fork();
     if (pid == 0) {
         dup2(fds[1], 1);
@@ -2161,10 +2407,39 @@ static void start_einfo(void) {
         _exit(127);
     }
     close(fds[1]);
-    if (pid < 0) { close(fds[0]); return; }
+    if (pid < 0) { close(fds[0]); return -1; }
     fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK | O_CLOEXEC);
     einfo_logcat = pid;
+    einfo_len = 0;
     einfo_fd = fds[0];
+    return 0;
+}
+
+/* The child ends when logd restarts (seen on a Helio A22 7 minutes after the phone started): reaped, and rild's log
+ * followed anew after EINFO_AGAIN_MS, since the modem goes on telling the RIL. */
+#define EINFO_AGAIN_MS 5000
+static int64_t einfo_again = 0;
+static int einfo_closes = 0;
+
+static void einfo_closed(int64_t now) {
+    if (einfo_fd >= 0) close(einfo_fd);
+    einfo_fd = -1;
+    if (einfo_logcat > 0) { kill(einfo_logcat, SIGKILL); waitpid(einfo_logcat, NULL, 0); }
+    einfo_logcat = -1;
+    einfo_again = now + EINFO_AGAIN_MS;
+}
+
+static void start_einfo(void) {
+    char reply[256], final[64], why[160];
+    int any = 0;
+    for (int k = 0; k < EINFO_COUNT; k++) any |= einfo_types[k] > 0;
+    if (!any || at_command("AT+EINFO?", reply, sizeof reply, final, sizeof final, why, sizeof why) || strcmp(final, "OK")) return;
+    const char *at = strstr(reply, "+EINFO:");
+    if (!at) return;
+    einfo_was = (int)strtol(at + 7, NULL, 10);
+    einfo_flag = einfo_was | 8; /* the engineering mode's bit: EM indications on */
+    int on = einfo_arm();
+    if (!on || einfo_follow()) return;
     einfo_running = 1;
     if (pthread_create(&einfo_thread, NULL, einfo_watch, NULL)) einfo_running = 0;
     note("%s: %d messages of SIM 1 through the RIL (flag %d)", "einfo", on, einfo_flag);
@@ -2348,16 +2623,22 @@ static int write_all(int fd, const char *p, size_t n) {
     return 0;
 }
 
-/* The logcodes a request names ("codes":[…]); 0 when it names none. */
-static int codes_of(const char *line, uint16_t *want, int max) {
+/* Numbers in a JSON array field (e.g. "codes":[…], "em":[…]); 0 when absent. */
+static int u16s_of(const char *line, const char *key, uint16_t *want, int max) {
     int wanted = 0;
-    const char *codes = strstr(line, "\"codes\"");
-    if (!codes || !(codes = strchr(codes, '['))) return 0;
+    const char *p = strstr(line, key);
+    if (!p) return 0;
+    p += strlen(key);
+    while (*p == ' ') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ') p++;
+    if (*p != '[') return 0;
     char *end;
-    for (codes++; wanted < max; codes = end) {
-        while (*codes == ' ' || *codes == ',') codes++;
-        long v = strtol(codes, &end, 10);
-        if (end == codes) break;
+    for (p++; wanted < max; p = end) {
+        while (*p == ' ' || *p == ',') p++;
+        long v = strtol(p, &end, 10);
+        if (end == p) break;
         want[wanted++] = (uint16_t)v;
     }
     return wanted;
@@ -2457,8 +2738,8 @@ static int answer(int fd, const char *line) {
         out_json(&o, sw_name);
         out_str(&o, ",\"start\":");
         out_json(&o, start_note);
-        snprintf(tmp, sizeof tmp, ",\"classic\":%s,\"em\":%lld,\"ota\":%lld,\"einfo\":%lld,\"agent\":%s,\"dhl\":%lld,\"dhl_odd\":%lld,\"restarts\":%d", classic ? "true" : "false",
-                 (long long)em_total, (long long)(ota_next - 1), (long long)einfo_total, agent ? "true" : "false", (long long)dhl_total, (long long)dhl_odd, restarts);
+        snprintf(tmp, sizeof tmp, ",\"classic\":%s,\"em\":%lld,\"ota\":%lld,\"einfo\":%lld,\"einfo_closes\":%d,\"agent\":%s,\"dhl\":%lld,\"dhl_odd\":%lld,\"restarts\":%d", classic ? "true" : "false",
+                 (long long)em_total, (long long)(ota_next - 1), (long long)einfo_total, einfo_closes, agent ? "true" : "false", (long long)dhl_total, (long long)dhl_odd, restarts);
         out_str(&o, tmp);
         out_str(&o, ",\"types\":{");
         for (int t = 0, any = 0; t < 256; t++) if (type_counts[t]) { snprintf(tmp, sizeof tmp, "%s\"%d\":%u", any++ ? "," : "", t, type_counts[t]); out_str(&o, tmp); }
@@ -2489,18 +2770,8 @@ static int answer(int fd, const char *line) {
         out_str(&o, "\"}\n");
     } else if (strstr(line, "\"cmd\":\"em\"")) {
         /* {"cmd":"em","ids":[16370,…]}: the last of each of these engineering messages, by source module. */
-        uint16_t want[64];
-        int wanted = 0;
-        const char *ids = strstr(line, "\"ids\"");
-        if (ids && (ids = strchr(ids, '['))) {
-            char *end;
-            for (ids++; wanted < 64; ids = end) {
-                while (*ids == ' ' || *ids == ',') ids++;
-                long v = strtol(ids, &end, 10);
-                if (end == ids) break;
-                want[wanted++] = (uint16_t)v;
-            }
-        }
+        uint16_t want[128];
+        int wanted = u16s_of(line, "\"ids\"", want, 128);
         int64_t mono = mono_ms();
         out_str(&o, "{\"ok\":true,\"em\":[");
         pthread_mutex_lock(&lock);
@@ -2517,6 +2788,49 @@ static int answer(int fd, const char *line) {
         }
         pthread_mutex_unlock(&lock);
         out_str(&o, "]}\n");
+    } else if (strstr(line, "\"cmd\":\"nvram\"")) {
+        uint8_t *message = malloc(NVRAM_MESSAGE_BYTES);
+        int n = message ? hex_after(line, "\"hex\"", message, NVRAM_MESSAGE_BYTES) : -1;
+        int64_t command = number_after(line, "\"dhl\"", -1), confirm = number_after(line, "\"cnf\"", -1);
+        int64_t module = number_after(line, "\"module\"", -1), access = number_after(line, "\"access\"", -1);
+        uint8_t *record = NULL;
+        int record_len = 0;
+        const char *why = "a malformed request";
+        int r = -1;
+        if (n > 0 && command > 0 && command < 256 && confirm > 0 && confirm < 65536 && module >= 0 && module < 65536 && access >= 0 && access < 256) {
+            r = inject_wait((uint8_t)command, message, n, (uint16_t)confirm, (uint16_t)module, (uint8_t)access,
+                            (int)number_after(line, "\"modfilter\"", -1), (int)number_after(line, "\"sapfilter\"", -1),
+                            (int)number_after(line, "\"sap\"", -1), 6000, &record, &record_len, &why);
+        }
+        if (r == 0) {
+            out_str(&o, "{\"ok\":true,\"hex\":\"");
+            out_hex(&o, record, record_len);
+            out_str(&o, "\"}\n");
+        } else {
+            out_str(&o, "{\"ok\":false,\"error\":");
+            out_json(&o, why);
+            out_str(&o, "}\n");
+        }
+        free(record);
+        free(message);
+    } else if (strstr(line, "\"cmd\":\"mddb\"")) {
+        /* {"cmd":"mddb"} → {"ok":true,"path":…,"size":N,"images":"name:length,…"}: the modem's database, beside the
+         * helper and readable by the app; "images" only when the partition had to be read for it. */
+        char path[200] = "/data/local/tmp/efira-md1_mddb.edb", self[160], images[1536];
+        ssize_t l = readlink("/proc/self/exe", self, sizeof self - 1);
+        if (l > 0) { self[l] = 0; char *slash = strrchr(self, '/'); if (slash) { *slash = 0; snprintf(path, sizeof path, "%s/md1_mddb.edb", self); } }
+        int r = restore_database(path, images, sizeof images);
+        struct stat st;
+        if (r == 0 && stat(path, &st) == 0) {
+            snprintf(tmp, sizeof tmp, "{\"ok\":true,\"size\":%lld,\"path\":", (long long)st.st_size);
+            out_str(&o, tmp);
+            out_json(&o, path);
+        } else {
+            out_str(&o, "{\"ok\":false,\"error\":\"no database in the modem partition\"");
+        }
+        out_str(&o, ",\"images\":");
+        out_json(&o, images);
+        out_str(&o, "}\n");
     } else if (strstr(line, "\"cmd\":\"filter\"")) {
         /* {"cmd":"filter","name":"md1_emfilter"}: resends one of the modem's own filter images (md1_filter* carry the
          * CD AB 54 24 header, md1_emfilter is the commands themselves). */
@@ -2571,9 +2885,10 @@ static int answer(int fd, const char *line) {
         pthread_mutex_unlock(&lock);
         out_str(&o, tmp);
     } else if (strstr(line, "\"cmd\":\"recent\"")) {
-        /* {"cmd":"recent","since":N[,"codes":[…]]}: v19 only these logcodes (all without, for the debug archive). */
-        uint16_t want[32];
-        int wanted = codes_of(line, want, 32);
+        /* {"cmd":"recent","since":N[,"codes":[…]][,"em":[…]]}: v19 logcodes, v34 0x13 em_info fallback (all without). */
+        uint16_t want[64], em_want[32];
+        int wanted = u16s_of(line, "\"codes\"", want, 64);
+        int em_wanted = u16s_of(line, "\"em\"", em_want, 32);
         int64_t since = number_after(line, "\"since\"", 0);
         out_str(&o, "{\"ok\":true,\"msgs\":[");
         pthread_mutex_lock(&lock);
@@ -2584,11 +2899,17 @@ static int answer(int fd, const char *line) {
         for (int64_t k = first; k < recent_next; k++) {
             Recent *r = &recent[k % RECENT];
             if (r->n != k) continue;
-            if (wanted) {
+            if (wanted || em_wanted) {
                 int hit = 0;
-                uint16_t code = r->len >= 8 && (r->data[0] == 0x11 || r->data[0] == 0x20) ? rd16le(r->data + 6)
-                    : r->len >= 28 && r->data[0] == 0x13 ? rd16le(r->data + 20) : 0;
-                for (int c = 0; c < wanted; c++) if (want[c] == code) hit = 1;
+                if (wanted) {
+                    uint16_t code = r->len >= 8 && (r->data[0] == 0x11 || r->data[0] == 0x20) ? rd16le(r->data + 6)
+                        : r->len >= 28 && r->data[0] == 0x13 ? rd16le(r->data + 20) : 0;
+                    for (int c = 0; c < wanted; c++) if (want[c] == code) { hit = 1; break; }
+                }
+                if (!hit && em_wanted && r->len >= 60 && r->data[0] == 0x13) {
+                    uint32_t em = rd32le(r->data + 56);
+                    for (int c = 0; c < em_wanted; c++) if (em_want[c] == em) { hit = 1; break; }
+                }
                 if (!hit) continue;
             }
             snprintf(tmp, sizeof tmp, "%s{\"n\":%lld,\"t\":%lld,\"hex\":\"", any++ ? "," : "", (long long)r->n, (long long)r->at);
@@ -2600,19 +2921,26 @@ static int answer(int fd, const char *line) {
         pthread_mutex_unlock(&lock);
         out_str(&o, tmp);
     } else if (strstr(line, "\"records\"")) {
-        /* {"cmd":"records"}: all of them, for the debug archive; {"cmd":"records","codes":[36865,…]} (v17): only these
-         * logcodes, the app's poll every second. */
-        uint16_t want[64];
-        int wanted = codes_of(line, want, 64);
+        /* {"cmd":"records"}: all of them, for the debug archive; {"cmd":"records","codes":[…],"em":[…]} (v17/v34): only
+         * these logcodes or 0x13 em_info values, the app's poll every second. */
+        uint16_t want[128], em_want[32];
+        int wanted = u16s_of(line, "\"codes\"", want, 128);
+        int em_wanted = u16s_of(line, "\"em\"", em_want, 32);
         int64_t mono = mono_ms();
         out_str(&o, "{\"ok\":true,\"records\":[");
         pthread_mutex_lock(&lock);
         int any = 0;
         for (int i = 0; i < rec_count; i++) {
             Rec *r = &recs[i];
-            if (wanted) {
+            if (wanted || em_wanted) {
                 int hit = 0;
-                for (int k = 0; k < wanted; k++) if (want[k] == r->code) hit = 1;
+                if (wanted) {
+                    for (int k = 0; k < wanted; k++) if (want[k] == r->code) { hit = 1; break; }
+                }
+                if (!hit && em_wanted && r->type == 0x13 && r->len >= 60) {
+                    uint32_t em = rd32le(r->data + 56);
+                    for (int k = 0; k < em_wanted; k++) if (em_want[k] == em) { hit = 1; break; }
+                }
                 if (!hit) continue;
             }
             if (by_carrier(r->code) && r->hist_next > 0) {
@@ -2749,8 +3077,11 @@ int main(int argc, char **argv) {
     if (!starter_running) start_log(NULL);
 
     int clients[MAX_CLIENTS];
-    char lines[MAX_CLIENTS][1024];
+    /* A request is one line; an NVRAM record written is in it as hex (up to 64 KB of record, 128 KB of text). */
+    static char lines[MAX_CLIENTS][LINE_BYTES];
     int line_len[MAX_CLIENTS];
+    /* A line longer than that is refused whole: cut short, a write would carry part of its record. */
+    int line_over[MAX_CLIENTS];
     for (int i = 0; i < MAX_CLIENTS; i++) clients[i] = -1;
     int64_t last_request = mono_ms(), last_start = last_request;
     rate_mark_at = mono_ms();
@@ -2804,6 +3135,7 @@ int main(int argc, char **argv) {
             mode = "legacy";
             note("%s: %d KB kept, the logger paused", "trace", (int)(total >> 10), 0);
         }
+        if (log_ready && einfo_running && einfo_fd < 0 && mono >= einfo_again && einfo_follow()) einfo_again = mono + EINFO_AGAIN_MS;
         if (mono - rate_mark_at >= 5000) {
             rate = (double)(total - rate_mark_bytes) * 1000.0 / (double)(mono - rate_mark_at);
             rate_mark_at = mono;
@@ -2821,31 +3153,35 @@ int main(int argc, char **argv) {
                 } else {
                     clients[slot] = fd;
                     line_len[slot] = 0;
+                    line_over[slot] = 0;
                 }
             }
         }
         if (log_ready && einfo_fd >= 0 && (pf[3].revents & (POLLIN | POLLHUP | POLLERR)) && drain_einfo() < 0) {
-            /* rild's log ended (logd restarted): the RIL's L1 stops coming, md_monitor's goes on. */
-            close(einfo_fd);
-            einfo_fd = -1;
-            note("%s: the radio log closed (%d)", "einfo", (int)einfo_total, 0);
+            einfo_closed(mono);
+            if (!einfo_closes++) note("%s: the radio log closed (%d), followed anew", "einfo", (int)einfo_total, 0);
         }
         for (int k = 4; k < np; k++) {
             if (!(pf[k].revents & (POLLIN | POLLHUP | POLLERR))) continue;
             int i;
             for (i = 0; i < MAX_CLIENTS; i++) if (clients[i] == pf[k].fd) break;
             if (i == MAX_CLIENTS) continue;
-            char buf[512];
+            char buf[8192];
             ssize_t got = read(clients[i], buf, sizeof buf);
             if (got <= 0) { close(clients[i]); clients[i] = -1; continue; }
             for (ssize_t j = 0; j < got; j++) {
                 if (buf[j] == '\n') {
                     lines[i][line_len[i]] = 0;
                     last_request = mono_ms();
-                    if (answer(clients[i], lines[i]) < 0) { close(clients[i]); clients[i] = -1; break; }
+                    static const char too_long[] = "{\"ok\":false,\"error\":\"request too long\"}\n";
+                    int failed = line_over[i] ? write_all(clients[i], too_long, sizeof too_long - 1) < 0 : answer(clients[i], lines[i]) < 0;
                     line_len[i] = 0;
+                    line_over[i] = 0;
+                    if (failed) { close(clients[i]); clients[i] = -1; break; }
                 } else if (line_len[i] < (int)sizeof lines[i] - 1) {
                     lines[i][line_len[i]++] = buf[j];
+                } else {
+                    line_over[i] = 1;
                 }
             }
         }

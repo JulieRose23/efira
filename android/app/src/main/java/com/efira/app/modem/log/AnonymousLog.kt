@@ -7,10 +7,14 @@ import com.efira.app.modem.Rat
 import com.efira.app.modem.Reading
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.asn1.MessageDecoder
+import com.efira.app.modem.asn1.MessageFacts
+import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.QcDecode
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.qc.toJson
 import com.efira.app.modem.sec.SdmDecode
+import com.efira.app.modem.sec.SdmIdentity
+import com.efira.app.modem.sec.ShannonSource
 import com.efira.app.modem.sec.SdmState
 import java.io.File
 import java.io.IOException
@@ -67,7 +71,7 @@ object AnonymousLog {
                 progress(++done / parts)
             }
             val names = networks.mapValues { (_, counts) -> counts.maxBy { it.value }.key }
-            val writing = Copy(IdMask(random, known, BEGINNING - first), known, signals, names)
+            val writing = Copy(IdMask(random, known, BEGINNING - first), known, signals, names, decoder, ShannonSource.likely(opened.meta.chip, opened.meta.baseband))
             write(source, target, opened, writing) { progress(++done / parts) }
             check(target, known, signals) { progress((opened.chunks.size * 2 + opened.chunks.size * it) / parts) }
         } catch (failure: Throwable) {
@@ -122,6 +126,9 @@ object AnonymousLog {
     /** Builds the copy's records. */
     private class Copy(
         val mask: IdMask, private val known: KnownIds, private val signals: SignalMask, private val networks: Map<Int, String>,
+        private val decoder: MessageDecoder,
+        /** Written on a phone with a Shannon modem. */
+        onShannon: Boolean,
     ) {
         private val shift = mask.shift
         private val long = long(known)
@@ -144,21 +151,26 @@ object AnonymousLog {
         }
 
         private fun signal(raw: QcLogRaw): SignalRecord? {
-            val out = signals.masked(hearing.of(raw) ?: return null, mask) ?: return null
+            val heard = hearing.of(raw) ?: return null
+            (heard.log as? L3Message)?.takeIf(SdmIdentity::heeds)?.let { message ->
+                val told = runCatching { facts.of(message, decoder::decode) }.getOrDefault(emptyList())
+                identity.on(message.with(null, null, told))
+            }
+            val out = signals.masked(heard, mask) ?: return null
             val moved = QcLogRaw(out.number, out.at + shift, out.sim, out.code, out.payload)
             // Checked as it will appear in the copy: a match (a cell identity, or the phone's own number among others
             // by chance) drops the message, not the copy.
             return SignalRecord(moved).takeIf { signals.leak(moved, bits) == null }
         }
 
-        /** Tracks stale NR identities in Shannon readings, in order, as a session does. */
-        private val nrIdentity = com.efira.app.modem.sec.SdmNrIdentity()
+        /** Names the cells of Shannon readings, and of Android's on a Shannon phone, in order, as a session does. */
+        private val identity = SdmIdentity(android = onShannon)
+        private val facts = MessageFacts()
 
         private fun reading(record: LogRecord): LogRecord {
             val decoded = snapshot(record, shannon) ?: return StoppedRecord(record.at + shift, com.efira.app.modem.Blocked.NO_SIM)
-            // Readings as the session showed them: without an NR identity left over from an earlier cell.
-            val snapshot = if (record !is SdmRoundRecord) decoded else Reading.Cells(decoded, sdm = record.raw)
-                .let { com.efira.app.modem.sec.SdmNrIdentity.without(it, nrIdentity.stale(it)).snapshot }
+            // Readings as the session showed them: each cell with its own identity.
+            val snapshot = Reading.Cells(decoded, sdm = (record as? SdmRoundRecord)?.raw).let { SdmIdentity.with(it, identity.of(it)).snapshot }
             val stats = HashMap<Int, String>()
             val sims = snapshot.sims.map { sim ->
                 // A counter that happens to equal a cell identity would look like one: drop that reading's statistics.

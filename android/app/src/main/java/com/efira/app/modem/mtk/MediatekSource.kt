@@ -18,7 +18,7 @@ import com.efira.app.modem.Reading
 import com.efira.app.modem.SourceKind
 import com.efira.app.modem.qc.RootHelper
 import com.efira.app.modem.qc.hexToBytes
-import com.efira.app.modem.qc.nrBandForArfcn
+import com.efira.app.modem.qc.soleNrBand
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -133,7 +133,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                     )
                 }
             }
-            android.readings(intervalMs().coerceAtLeast(500)).collect { reading ->
+            android.readings(intervalMs).collect { reading ->
                 // Polled every round: keeps the helper alive (it exits once nobody asks) and the status current.
                 poll()
                 // The raw stream, whichever way the helper reads the modem (the agent, md_monitor, the classic trace).
@@ -190,8 +190,8 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     private var otaSince = 0L
     private var emSince = 0L
 
-    /** The lowest source module of each trace and message family, for a layout that doesn't list SIM 2's. */
-    private val firstModule = HashMap<String, Int>()
+    /** The source modules seen in each trace and message family, for a layout that doesn't list SIM 2's. */
+    private val familyModules = HashMap<String, HashSet<Int>>()
 
     /**
      * Recent messages (code, content) → time: two traces of one message (ERRC_RRC_SIB1, ERRC_SYS_SIB1_PEER) go once.
@@ -212,9 +212,15 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         return simOfFamily(family, module)
     }
 
+    /**
+     * Without the layout's list: SIM 2's module is the one right after SIM 1's (a Dimensity 8400's list: 213, 215, 218…
+     * beside 212, 214, 217…), so a module whose number less one came in its family serves SIM 2. Other modules of one family
+     * are SIM 1's: a Dimensity 1050 with one SIM sends NR RRC's connection from 890 and its broadcast from 902.
+     */
     private fun simOfFamily(family: String, module: Int): Int {
-        val first = firstModule.merge(family, module) { a, b -> minOf(a, b) } ?: module
-        return (module - first).coerceIn(0, 1) + 1
+        val seen = familyModules.getOrPut(family) { HashSet() }
+        seen += module
+        return if (module - 1 in seen) 2 else 1
     }
 
     /**
@@ -262,40 +268,70 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         runCatching { agentEvents() }
         if (reading !is Reading.Cells || reading.snapshot.sims.isEmpty()) return reading
         val speech = layout?.let { l -> l.idOf(MtkCall.SPEECH)?.let { id -> id to l.message(id)!! } }
-        // GSM and 3G engineering messages: the last of each, as the modem sent them.
-        val gsmMessages = layout?.let { l -> (MtkGsm.MESSAGES + MtkWcdma.MESSAGES).mapNotNull { name -> l.idOf(name)?.let { it to l.message(it)!! } }.toMap() }.orEmpty()
+        // The registered cell's, GSM, 3G and C2K engineering messages: the last of each, as the modem sent them (by
+        // layout, else MtkEmFallback).
+        val gsmMessages = layout?.let { l -> (MtkGsm.MESSAGES + MtkWcdma.MESSAGES + MtkCdma.MESSAGES + MtkPlaces.MESSAGE).mapNotNull { name -> l.idOf(name)?.let { it to l.message(it)!! } }.toMap() }.orEmpty()
         val codes = MtkNr.CODES + MtkLte.CODES + listOfNotNull(speech?.first) + gsmMessages.keys
-        val reply = request(JSONObject().put("cmd", "records").put("codes", org.json.JSONArray(codes)))
+        val reply = request(
+            JSONObject().put("cmd", "records")
+                .put("codes", org.json.JSONArray(codes))
+                .put("em", org.json.JSONArray(MtkEmFallback.RECORD_EM_INFOS)),
+        )
         val list = reply.optJSONArray("records") ?: return reading
         val gsm = HashMap<Int, HashMap<String, Pair<MtkLayout.Message, ByteArray>>>()
-        val records = (0 until list.length()).mapNotNull { index ->
+        val selectedAt = HashMap<Int, Long>()
+        val now = System.currentTimeMillis()
+        fun known(bytes: ByteArray): MtkLayout.Message? {
+            if (bytes.size < 28) return null
+            val msgId = MtkSignal.u32(bytes, 20).toInt()
+            return speech?.takeIf { msgId == it.first }?.second ?: gsmMessages[msgId] ?: MtkEmFallback.resolveAgent(bytes)
+        }
+        val items = (0 until list.length()).mapNotNull { index ->
             val item = list.optJSONObject(index) ?: return@mapNotNull null
-            val bytes = runCatching { hexToBytes(item.optString("hex")) }.getOrNull() ?: return@mapNotNull null
+            runCatching { hexToBytes(item.optString("hex")) }.getOrNull()?.let { item to it }
+        }
+        // The stacks' numbering first: the messages that tell it may come after those it is for.
+        if (stacks.first == null) for ((_, bytes) in items) if (bytes.firstOrNull()?.toInt() == EM_RECORD) known(bytes)?.let { learn(it, bytes) }
+        val records = items.mapNotNull { (item, bytes) ->
             if (bytes.firstOrNull()?.toInt() == EM_RECORD) {
-                if (bytes.size < 28) return@mapNotNull null
-                if (speech != null && MtkSignal.u32(bytes, 20).toInt() == speech.first) {
-                    for (sim in engineeringSims(bytes)) call(sim).speech(speech.second, bytes)
+                val resolved = known(bytes) ?: return@mapNotNull null
+                if (resolved.name == MtkCall.SPEECH) {
+                    for (sim in engineeringSims(bytes)) call(sim).speech(resolved, bytes)
+                    return@mapNotNull null
                 }
+                if (resolved.name == MtkPlaces.MESSAGE) {
+                    places.on(resolved, bytes, engineeringSims(bytes), MtkStacks.of(bytes))
+                    return@mapNotNull null
+                }
+                if (resolved.name !in MtkGsm.MESSAGES && resolved.name !in MtkWcdma.MESSAGES && resolved.name !in MtkCdma.MESSAGES) return@mapNotNull null
                 // The radio link counter is reported on change: it holds for the call it came in; the cell identity for
                 // its cell, while the SIM is on GSM (withGsm).
-                gsmMessages[MtkSignal.u32(bytes, 20).toInt()]?.takeIf {
-                    item.optLong("age") <= when (it.name) {
-                        MtkGsm.RADIO_LINK -> RADIO_LINK_FRESH_MS
-                        MtkGsm.LAI -> Long.MAX_VALUE
-                        in MtkWcdma.MESSAGES -> MtkWcdma.freshMs(it.name)
-                        else -> EM_FRESH_MS
+                val fresh = when (resolved.name) {
+                    MtkGsm.RADIO_LINK -> RADIO_LINK_FRESH_MS
+                    MtkGsm.LAI, MtkGsm.CELL_SELECT -> Long.MAX_VALUE
+                    in MtkWcdma.MESSAGES -> MtkWcdma.freshMs(resolved.name)
+                    in MtkCdma.MESSAGES -> MtkCdma.freshMs(resolved.name)
+                    else -> EM_FRESH_MS
+                }
+                if (item.optLong("age") <= fresh) {
+                    for (sim in engineeringSims(bytes)) {
+                        gsm.getOrPut(sim) { HashMap() }[resolved.name] = resolved to bytes
+                        if (resolved.name == MtkGsm.CELL_SELECT) selectedAt[sim] = now - item.optLong("age")
                     }
-                }?.let { message ->
-                    for (sim in engineeringSims(bytes)) gsm.getOrPut(sim) { HashMap() }[message.name] = message to bytes
                 }
                 return@mapNotNull null
             }
             MtkNr.record(item.optLong("age"), bytes)
         }
+        for ((sim, at) in selectedAt) gsm[sim]?.let { selections.getOrPut(sim) { MtkGsm.Selected() }.check(it, at) }
         if (records.any { it.protocol == 0 }) stacksFromZero = true
-        val cells = withRecords(reading, records, nrAdvance, timingAdvance, heard, stacksFromZero, ims, calls, measured = measurings, legEnded = legEnded, identities = identities)
-        return withWcdma(withGsm(cells, gsm, calls), gsm)
+        val cells = withRecords(reading, records, nrAdvance, timingAdvance, heard, stacksFromZero, ims, calls, now, measured = measurings, legEnded = legEnded, identities = identities)
+        return placed(withCdma(withWcdma(withGsm(cells, gsm, calls, now), gsm, calls, now), gsm, calls, now))
     }
+
+    /** [reading] with the serving cells that have no identity named by NAS ([places]). */
+    private fun placed(reading: Reading.Cells): Reading.Cells =
+        reading.copy(snapshot = reading.snapshot.copy(sims = reading.snapshot.sims.map(places::fill)))
 
     /** When each protocol stack's SCells were measured, across rounds ([MtkNr.Measurings]). */
     private val measurings = HashMap<Int, MtkNr.Measurings>()
@@ -308,6 +344,9 @@ class MediatekSource(private val context: Context, private val android: AndroidS
 
     /** True if the modem passes NAS messages in the clear: the ciphered copies next to them are then skipped. */
     private var plainNasSeen = false
+
+    /** True if the modem passes NR paging messages themselves: its paging events are then skipped. */
+    private var nrPagingTraced = false
 
     /** The agent's over-the-air messages since the last round (MtkSignal.OTA). */
     private fun agentSignalling() {
@@ -335,6 +374,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             val sim = agentSim(id, item.optInt("mod"))
             // The end of an NR leg beside LTE, as signalled: the connection released, the secondary group failed.
             if (told.layer == com.efira.app.modem.qc.L3Layer.LTE_RRC && told.name in LEG_ENDS) legEnded[sim] = maxOf(legEnded[sim] ?: 0, item.optLong("t"))
+            if (told.layer == com.efira.app.modem.qc.L3Layer.NR_RRC && told.channel == "PCCH") nrPagingTraced = true
             if (MtkSignal.plainNas(payload)) plainNasSeen = true
             if (plainNasSeen && MtkSignal.ciphered(payload)) continue
             // Broadcast messages may come twice, as two traces; each connection message is its own (even one equal
@@ -363,13 +403,28 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     /** What each SIM's events last said about NR: RRC state, timing advance, power headroom. */
     private val heard = HashMap<Int, MtkNr.Heard>()
 
-    /** Records handled one by one as they pass: random access (MtkAccess) as RACH logs, SIP as signalling. */
+    /** How engineering messages number the protocol stacks. */
+    private val stacks = MtkStacks()
+
+    /** Where the modem's NAS says each SIM is registered. */
+    private val places = MtkPlaces(stacks)
+
+    /** Which GSM channel each SIM's last cell selection parameters belong to. */
+    private val selections = HashMap<Int, MtkGsm.Selected>()
+
+    /** Records handled one by one as they pass: random access (MtkAccess) as RACH logs, SIP and NR paging as signalling. */
     private fun agentEvents() {
         val sip = layout?.let { l -> l.idOf(MtkSignal.SIP_MESSAGE)?.let { id -> id to l.message(id)!! } }
         val registrations = layout?.let { l -> MtkDebug.Ims.MESSAGES.mapNotNull { name -> l.idOf(name)?.let { it to l.message(it)!! } }.toMap() }.orEmpty()
         if (registrations.isNotEmpty()) earlierRegistration(registrations)
-        val codes = MtkAccess.CODES + MtkSignal.SIP_RECORD + MtkNr.Heard.CODES + MtkCall.CODES + listOfNotNull(sip?.first) + registrations.keys
-        val reply = runCatching { request(JSONObject().put("cmd", "recent").put("since", eventsSince).put("codes", org.json.JSONArray(codes))) }.getOrNull() ?: return
+        val codes = MtkAccess.CODES + MtkSignal.SIP_RECORD + MtkIcdLayouts.NR_PAGING + MtkNr.Heard.CODES + MtkCall.CODES + listOfNotNull(sip?.first) + registrations.keys
+        val reply = runCatching {
+            request(
+                JSONObject().put("cmd", "recent").put("since", eventsSince)
+                    .put("codes", org.json.JSONArray(codes))
+                    .put("em", org.json.JSONArray(MtkEmFallback.EVENT_EM_INFOS)),
+            )
+        }.getOrNull() ?: return
         val messages = reply.optJSONArray("msgs") ?: return
         eventsSince = reply.optLong("last", eventsSince)
         val fresh = ArrayList<QcLogRaw>()
@@ -378,7 +433,10 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             val bytes = runCatching { hexToBytes(item.optString("hex")) }.getOrNull() ?: continue
             if (bytes.firstOrNull()?.toInt() == EM_RECORD) {
                 if (registration(registrations, bytes, item.optLong("t"))) continue
-                val (number, payload) = sip?.let { MtkSignal.sipMessage(it.second, bytes) } ?: continue
+                val sipMsg = sip?.takeIf { bytes.size >= 28 && MtkSignal.u32(bytes, 20).toInt() == it.first }?.second
+                    ?: MtkEmFallback.resolveAgent(bytes)?.takeIf { it.name == MtkSignal.SIP_MESSAGE }
+                    ?: continue
+                val (number, payload) = MtkSignal.sipMessage(sipMsg, bytes) ?: continue
                 wholeSip = true
                 if (item.optLong("t") >= readingSince - BACKLOG_MS) fresh += QcLogRaw(item.optLong("n"), item.optLong("t"), number, MtkSignal.SIP, payload)
                 continue
@@ -387,14 +445,23 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             val sim = if (MtkNr.slotOf(record.protocol, stacksFromZero) == 1) 2 else 1
             // Their values hold until the next one, including from before the reading began.
             if (record.code in MtkNr.Heard.CODES) {
-                heard.getOrPut(sim) { MtkNr.Heard() }.on(record.code, record.body, item.optLong("t"), record.timeMs)
+                val state = heard.getOrPut(sim) { MtkNr.Heard() }
+                val at = item.optLong("t")
+                state.on(record.code, record.body, at, record.timeMs)
+                if (record.code == MtkIcdLayouts.NR_SCG_FAILURE) legEnded[sim] = maxOf(legEnded[sim] ?: 0, at)
                 continue
             }
             if (record.code in MtkCall.CODES) {
                 call(sim).on(record.code, record.body, item.optLong("t"))
+                // A call's state changes go to the log too, for its events.
+                if (item.optLong("t") >= readingSince - BACKLOG_MS) MtkCall.stateLog(record.code, record.body, item.optLong("n"), item.optLong("t"), sim)?.let { fresh += it }
                 continue
             }
             if (item.optLong("t") < readingSince - BACKLOG_MS) continue
+            if (record.code == MtkIcdLayouts.NR_PAGING) {
+                if (!nrPagingTraced) fresh += QcLogRaw(item.optLong("n"), item.optLong("t"), sim, MtkSignal.NR_PAGING, record.body)
+                continue
+            }
             if (record.code == MtkSignal.SIP_RECORD) {
                 if (!wholeSip) MtkSignal.sipPayload(record.body)?.let { fresh += QcLogRaw(item.optLong("n"), item.optLong("t"), sim, MtkSignal.SIP, it) }
                 continue
@@ -414,15 +481,17 @@ class MediatekSource(private val context: Context, private val android: AndroidS
 
     private fun call(sim: Int): MtkCall = calls.getOrPut(sim) { MtkCall().also { it.note = { text -> ModemJournal.add("MediaTek: $text", sim - 1) } } }
 
-    /**
-     * 1 or 2: the SIMs an engineering message serves, by its protocol stack, the high nibble of byte 4 as in an ICD
-     * record (a Dimensity 8400's GSM on SIM 2 came with 2, IMS on SIM 1 with 1); without one (the speech codec's, 0)
-     * both, since only one of them can be in a call. The u32 at 16 is not the source module (it is 17 in every one).
-     */
-    private fun engineeringSims(record: ByteArray): List<Int> {
-        val protocol = (record[4].toInt() shr 4) and 0x0F
-        if (protocol == 0) return listOf(1, 2)
-        return listOf(if (MtkNr.slotOf(protocol, stacksFromZero) == 1) 2 else 1)
+    /** 1 or 2: the SIMs an engineering message serves ([MtkStacks]). */
+    private fun engineeringSims(record: ByteArray): List<Int> = stacks.sims(MtkStacks.of(record), stacksFromZero)
+
+    /** Learns the stacks' numbering from [record]; what was kept across rounds for SIM 2 before it was known moves to SIM 1. */
+    private fun learn(message: MtkLayout.Message, record: ByteArray) {
+        val registered = message.name == MtkPlaces.MESSAGE
+        val sim = layout?.takeIf { registered && it.knowsSims }?.simOf(MtkStacks.moduleOf(record))
+        if (stacksFromZero || !stacks.heard(MtkStacks.of(record), registered, sim)) return
+        ims.remove(2)?.let { ims[1] = it }
+        selections.remove(2)?.let { selections[1] = it }
+        ModemJournal.add("MediaTek: engineering messages number the SIMs' stacks from 2")
     }
 
     /** Each SIM's IMS registration, from the engineering messages that report it. */
@@ -433,6 +502,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     private fun registration(registrations: Map<Int, MtkLayout.Message>, bytes: ByteArray, at: Long): Boolean {
         if (bytes.size < 28) return false
         val message = registrations[MtkSignal.u32(bytes, 20).toInt()] ?: return false
+        learn(message, bytes)
         for (sim in engineeringSims(bytes)) ims.getOrPut(sim) { MtkDebug.Ims() }.on(message, bytes, at)
         return true
     }
@@ -468,30 +538,52 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         signalling(layout)
         rach(layout)
         if (reading !is Reading.Cells) return reading
-        val names = (MtkEm.STATE + MtkWcdma.MESSAGES).mapNotNull { name -> layout.idOf(name)?.let { it to name } }.toMap()
+        val names = (MtkEm.STATE + MtkGsm.MESSAGES + MtkWcdma.MESSAGES + MtkCdma.MESSAGES + MtkCall.SPEECH + MtkPlaces.MESSAGE).mapNotNull { name -> layout.idOf(name)?.let { it to name } }.toMap()
         if (names.isEmpty()) return reading
         val reply = runCatching { request(JSONObject().put("cmd", "em").put("ids", org.json.JSONArray(names.keys.toList()))) }.getOrNull() ?: return reading
         val list = reply.optJSONArray("em") ?: return reading
         // SIM (1, 2) → message → its bytes, the freshest of each.
         val got = HashMap<Int, HashMap<String, ByteArray>>()
         val whole = HashSet<Pair<Int, String>>()
+        val selectedAt = HashMap<Int, Long>()
+        val now = System.currentTimeMillis()
         for (index in 0 until list.length()) {
             val item = list.optJSONObject(index) ?: continue
             val name = names[item.optInt("m")] ?: continue
-            // What the modem hasn't repeated for a while no longer holds (a carrier dropped, the SIM's radio off).
-            if (item.optLong("age") > (FRESH_MS[name] ?: if (name in MtkWcdma.MESSAGES) MtkWcdma.freshMs(name) else EM_FRESH_MS)) continue
             val bytes = runCatching { hexToBytes(item.optString("hex")) }.getOrNull() ?: continue
             val module = item.optInt("mod")
             val sim = simOf(layout, name, module)
+            if (name == MtkCall.SPEECH) {
+                layout.idOf(name)?.let(layout::message)?.let { call(sim).speech(it, bytes) }
+                continue
+            }
+            if (name == MtkPlaces.MESSAGE) {
+                layout.idOf(name)?.let(layout::message)?.let { places.on(it, bytes, listOf(sim)) }
+                continue
+            }
+            // What the modem hasn't repeated for a while no longer holds (a carrier dropped, the SIM's radio off).
+            val fresh = FRESH_MS[name] ?: when (name) {
+                MtkGsm.RADIO_LINK -> RADIO_LINK_FRESH_MS
+                MtkGsm.LAI, MtkGsm.CELL_SELECT -> Long.MAX_VALUE
+                in MtkWcdma.MESSAGES -> MtkWcdma.freshMs(name)
+                in MtkCdma.MESSAGES -> MtkCdma.freshMs(name)
+                else -> EM_FRESH_MS
+            }
+            if (item.optLong("age") > fresh) continue
             // Module 0: the helper's truncated copy from the RIL's log; md_monitor's own, where present, is complete.
             if (module == 0 && (sim to name) in whole) continue
             if (module != 0) whole += sim to name
             got.getOrPut(sim) { HashMap() }[name] = bytes
+            if (name == MtkGsm.CELL_SELECT) selectedAt[sim] = now - item.optLong("age")
         }
-        if (got.isEmpty()) return reading
-        // 3G by the same layout, like the agent's (withWcdma).
-        val wcdma = got.mapValues { (_, mine) -> mine.filterKeys { it in MtkWcdma.MESSAGES }.mapNotNull { (name, bytes) -> layout.idOf(name)?.let(layout::message)?.let { name to (it to bytes) } }.toMap() }
-        return withWcdma(withEm(reading, layout, got, timingAdvance), wcdma)
+        if (got.isEmpty()) return placed(reading)
+        // 2G, 3G and C2K by the same layout, like the agent's (withGsm, withWcdma, withCdma).
+        val legacy = got.mapValues { (_, mine) ->
+            mine.filterKeys { it in MtkGsm.MESSAGES || it in MtkWcdma.MESSAGES || it in MtkCdma.MESSAGES }
+                .mapNotNull { (name, bytes) -> layout.idOf(name)?.let(layout::message)?.let { name to (it to bytes) } }.toMap(HashMap())
+        }
+        for ((sim, at) in selectedAt) legacy[sim]?.let { selections.getOrPut(sim) { MtkGsm.Selected() }.check(it, at) }
+        return placed(withCdma(withWcdma(withGsm(withEm(reading, layout, got, timingAdvance), legacy, calls, now), legacy, calls, now), legacy, calls, now))
     }
 
     /**
@@ -516,8 +608,16 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             // BACKLOG_MS is skipped.
             if (item.optLong("t") < readingSince - BACKLOG_MS) { skipped++; continue }
             val name = layout.ota[item.optLong("id").toInt()] ?: continue
-            val code = MtkSignal.code(name) ?: continue
             val pdu = runCatching { hexToBytes(item.optString("hex")) }.getOrNull()?.takeIf { it.isNotEmpty() } ?: continue
+            // 2G by the channel the record names, as the agent's: a trace has messages of several channels.
+            val channel = item.optInt("ch").let { MtkSignal.channel(it, layout.channels[it]) }?.takeIf(MtkSignal::gsm)
+            if (channel != null) {
+                val payload = MtkSignal.otaPayload(channel, ByteArray(0), pdu)
+                if (MtkSignal.log(QcLogRaw(0, 0, 1, MtkSignal.OTA, payload)) == null) continue
+                fresh += QcLogRaw(item.optLong("n"), item.optLong("t"), simOf(layout, "OTA ${channel / 100}", item.optInt("mod")), MtkSignal.OTA, payload)
+                continue
+            }
+            val code = MtkSignal.code(name) ?: continue
             val key = code to pdu.contentHashCode()
             if (key in lately) continue
             lately[key] = now
@@ -552,7 +652,10 @@ class MediatekSource(private val context: Context, private val android: AndroidS
 
     private fun rachLog(sim: Int, at: Long, code: Int, json: JSONObject): QcLogRaw {
         if (code == MtkRach.CODE_MSG2 && json.has("ta")) lastAnswer[sim] = json.getInt("ta")
-        if (code == MtkRach.CODE_NR_TRY && json.optInt("result", -1) == 0 && json.has("ta")) nrAdvance[sim] = (if (json.has("pci")) json.getInt("pci") else null) to json.getInt("ta")
+        if (code == MtkRach.CODE_NR_TRY && json.optInt("result", -1) == 0 && json.has("ta")) {
+            nrAdvance[sim] = (if (json.has("pci")) json.getInt("pci") else null) to json.getInt("ta")
+            heard[sim]?.resetMacTaDelta()
+        }
         if (code == MtkRach.CODE_END && json.has("ta")) lastAnswer[sim] = json.getInt("ta")
         // A successful access's cell keeps the TA its answer gave.
         if (code == MtkRach.CODE_END && json.optInt("result", -1) == 0 && json.has("earfcn") && json.has("pci")) {
@@ -664,6 +767,26 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         return reply.optString("reply")
     }
 
+    // ── NVRAM (MtkNvram) ──
+
+    /** The modem's database, restored by the helper beside itself from the modem's partition. */
+    fun database(): java.io.File {
+        val reply = request(JSONObject().put("cmd", "mddb"))
+        if (!reply.optBoolean("ok")) throw IOException(reply.optString("error").ifEmpty { "no database" })
+        return java.io.File(reply.getString("path"))
+    }
+
+    /** Injects [message] by [protocol] and returns the log record of its confirm, message [confirm] tagged [access]. */
+    fun nvramExchange(protocol: MtkNvramProtocol, message: ByteArray, access: Int, confirm: Int): ByteArray {
+        val reply = request(
+            JSONObject().put("cmd", "nvram").put("dhl", protocol.inject).put("hex", message.joinToString("") { "%02x".format(it) })
+                .put("cnf", confirm).put("module", protocol.module).put("access", access)
+                .put("modfilter", protocol.moduleFilter).put("sapfilter", protocol.sapFilter).put("sap", protocol.sap),
+        )
+        if (!reply.optBoolean("ok")) throw IOException(reply.optString("error").ifEmpty { "no answer" })
+        return com.efira.app.modem.qc.hexToBytes(reply.getString("hex"))
+    }
+
     /** Switches the channel back to the main SIM after commands for the other (any first-stack command does it). */
     private fun home() {
         runCatching { at("AT+ESUO?") }
@@ -744,6 +867,12 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         return com.efira.app.modem.shizuku.ShellSim.read(MediatekSim(::at))
     }
 
+    /** The other SIM's card (not [mainSlot]'s), read by [otherCard]. */
+    fun otherSim(): com.efira.app.modem.qc.SimFiles? {
+        synchronized(helper) { helper.ensure() }
+        return otherCard(::at, ::home)
+    }
+
     /** The MediaTek properties read for the archive and status. */
     private fun props(): JSONObject {
         val out = JSONObject()
@@ -753,7 +882,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
 
     companion object {
         /** modemd/efira-mtkd.c's VERSION. */
-        const val HELPER_VERSION = "31"
+        const val HELPER_VERSION = "39"
 
         /** An engineering message older than this is a carrier the L1 no longer reports. */
         private const val EM_FRESH_MS = 5_000L
@@ -814,18 +943,23 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                     }
                 }
                 val slot = MtkNr.slotOf(protocol, stacksFromZero)
-                val target = sims.indexOfFirst { it.slot == slot && on(rat, it) }.takeIf { it >= 0 } ?: sims.indexOfFirst { on(rat, it) }.takeIf { it >= 0 }
-                    ?: sims.indexOfFirst { it.slot == slot }.takeIf { it >= 0 } ?: 0
-                if (sims[target].diag != null) continue
+                // Only unclaimed SIMs: a previous stack in this loop already gave its SIM modem cells, which must not
+                // pull the next stack onto the same slot when Android had no cells on either.
+                val target = sims.indexOfFirst { it.diag == null && it.slot == slot && on(rat, it) }.takeIf { it >= 0 }
+                    ?: sims.indexOfFirst { it.diag == null && on(rat, it) }.takeIf { it >= 0 }
+                    ?: sims.indexOfFirst { it.diag == null && it.slot == slot }.takeIf { it >= 0 }
+                    ?: sims.indexOfFirst { it.diag == null }.takeIf { it >= 0 } ?: continue
                 val number = sims[target].slot.takeIf { it in 0..1 }?.plus(1) ?: 1
                 val said = heard[number]
                 val cells = json.optJSONArray("nr")
                 val primary = cells?.optJSONObject(0)
                 // NR's TA as the modem last set it, else from its last access to this cell (an SCell's access gives
                 // another); LTE's from the last access while its cell is the serving one.
-                (said?.advance(primary?.optInt("scs", 15)) ?: nrAdvance[number]?.takeIf { (pci, _) -> pci == null || pci == primary?.optInt("pci") }?.second)
+                (said?.advance(primary?.optInt("scs", 15))
+                    ?: nrAdvance[number]?.takeIf { (pci, _) -> pci == null || pci == primary?.optInt("pci") }?.second?.let { (it + (said?.macTaDelta() ?: 0)).coerceIn(0, 4095) })
                     ?.takeIf { primary != null }?.let { json.put("nr_ta", it) }
                 if (primary != null) said?.rrc?.let { json.put("nr_rrc", it) }
+                if (rat == Rat.LTE) said?.lteRrc?.let { json.put("lte_rrc", it) }
                 for (k in 0 until (cells?.length() ?: 0)) cells!!.getJSONObject(k).let { c -> said?.headroom(c.optInt("cc"), now)?.let { c.put("ul_phr", it) } }
                 // NR-DC's PSCell as the modem names it.
                 if (rat == Rat.NR && cells != null) said?.nrdcCell?.let { MtkNr.markNrdc(cells, it) }
@@ -851,7 +985,8 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                 var radio = sims[target].withModemPrimary(rat, diag, named, said?.nrCell, if (rat == Rat.LTE) lteRssi[0] else nrRssi, csiRsrp, lteTa)
                 // The NR leg beside LTE as the modem reports it, where its log has NR at all (NR serving cell records
                 // of any age).
-                if (rat == Rat.LTE && mine.any { it.code == MtkNrLayouts.SERVING }) radio = radio.withModemLeg(seen.leg(legEnded[number]), diag)
+                val ended = listOfNotNull(legEnded[number], said?.scgFailedAt?.takeIf { it > 0 }).maxOrNull()
+                if (rat == Rat.LTE && mine.any { it.code == MtkNrLayouts.SERVING }) radio = radio.withModemLeg(seen.leg(ended), diag)
                 // LTE-A with an active SCell; 5G NSA as the leg says ([withModemLeg]), or as Android says where the log
                 // has no NR.
                 radio = radio.copy(mode = when {
@@ -875,7 +1010,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                 // NR alone: its SCells as the modem measures them (Android names only the primary cell).
                 val nrScells = if (rat != Rat.NR) emptyList() else diag.nr.filter { c -> c.pcell != true && known.none { it.rat == Rat.NR && it.role != CellRole.NEIGHBOUR && it.pci == c.pci && it.arfcn?.toLong() == c.arfcn } }.map { c ->
                     RadioCell(
-                        rat = Rat.NR, role = CellRole.SECONDARY, pci = c.pci, arfcn = c.arfcn.toInt(), band = c.band ?: nrBandForArfcn(c.arfcn),
+                        rat = Rat.NR, role = CellRole.SECONDARY, pci = c.pci, arfcn = c.arfcn.toInt(), band = c.band ?: soleNrBand(c.arfcn),
                         bandwidthKhz = c.bandwidthMhz?.let { it * 1000 }, rsrp = c.rsrp, rsrq = c.rsrq, sinr = c.sinr, beam = c.ssb,
                     )
                 }
@@ -946,7 +1081,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                     (same ?: RadioCell(rat = Rat.NR, role = CellRole.PRIMARY, pci = c.pci, arfcn = c.arfcn.toInt())).copy(
                         arfcn = c.arfcn.toInt(),
                         mcc = told?.mcc ?: same?.mcc, mnc = told?.mnc ?: same?.mnc, tac = told?.tac ?: same?.tac, cellId = told?.nci ?: same?.cellId,
-                        band = c.band ?: told?.band ?: same?.band ?: nrBandForArfcn(c.arfcn),
+                        band = c.band ?: told?.band ?: same?.band ?: soleNrBand(c.arfcn),
                         bandwidthKhz = c.bandwidthMhz?.let { it * 1000 } ?: told?.bandwidthMhz?.let { it * 1000 } ?: same?.bandwidthKhz,
                         rsrp = c.rsrp ?: same?.rsrp, rsrq = c.rsrq ?: same?.rsrq, sinr = c.sinr ?: same?.sinr, beam = c.ssb ?: same?.beam,
                         rssi = rssi ?: same?.rssi, csiRsrp = csiRsrp ?: same?.csiRsrp,
@@ -1116,6 +1251,31 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         }
 
         /**
+         * For offline logs without Android's cells: seeds a GSM or WCDMA primary placeholder on a SIM that had no
+         * LTE/NR records so [withGsm] and [withWcdma] can populate it from engineering messages.
+         */
+        internal fun seedLegacy(
+            reading: Reading.Cells,
+            messages: Map<Int, Map<String, Pair<MtkLayout.Message, ByteArray>>>,
+        ): Reading.Cells {
+            if (messages.isEmpty()) return reading
+            val sims = reading.snapshot.sims.map { sim ->
+                if (sim.cells.isNotEmpty()) return@map sim
+                val number = sim.slot.takeIf { it in 0..1 }?.plus(1) ?: 1
+                val mine = messages[number] ?: return@map sim
+                when {
+                    MtkGsm.MEASUREMENT in mine -> sim.copy(mode = NetworkMode.GSM, cells = listOf(RadioCell(rat = Rat.GSM, role = CellRole.PRIMARY)))
+                    mine.keys.any { it in MtkWcdma.MESSAGES } -> sim.copy(mode = NetworkMode.WCDMA, cells = listOf(RadioCell(rat = Rat.WCDMA, role = CellRole.PRIMARY)))
+                    MtkCdma.EVL3_SERVING in mine && mine.keys.none { it in setOf(MtkCdma.XL1_TAS_V2, MtkCdma.XL1_RXAGC) } ->
+                        sim.copy(mode = NetworkMode.EVDO, cells = listOf(RadioCell(rat = Rat.EVDO, role = CellRole.PRIMARY)))
+                    mine.keys.any { it in MtkCdma.MESSAGES } -> sim.copy(mode = NetworkMode.CDMA, cells = listOf(RadioCell(rat = Rat.CDMA, role = CellRole.PRIMARY)))
+                    else -> sim
+                }
+            }
+            return reading.copy(snapshot = reading.snapshot.copy(sims = sims))
+        }
+
+        /**
          * GSM from the modem's engineering messages ([MtkGsm]; each SIM's, 1 or 2, by name): the statistics' "gsm"
          * (with a 2G call's codec, [calls]), the serving cell's level, BSIC and, as RR last named it, network, LAC and
          * CI, and the measured neighbours in place of Android's. Only on a SIM Android has on GSM: the report lingers
@@ -1131,10 +1291,14 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                 val primary = sim.cells.firstOrNull { it.role == CellRole.PRIMARY && it.rat == Rat.GSM } ?: return@map sim
                 val number = sim.slot.takeIf { it in 0..1 }?.plus(1) ?: 1
                 val mine = messages[number] ?: return@map sim
-                val told = mine[MtkGsm.MEASUREMENT]?.let { MtkGsm.read(it, mine[MtkGsm.RADIO_LINK]) } ?: return@map sim
+                val told = mine[MtkGsm.MEASUREMENT]?.let {
+                    MtkGsm.read(it, mine[MtkGsm.RADIO_LINK], mine[MtkGsm.BLK_INFO], mine[MtkGsm.TBF_INFO], mine[MtkGsm.L1_RX], mine[MtkGsm.L1_TAS])
+                } ?: return@map sim
                 // A report for another cell (Android's is a moment behind, or ahead): not this one's.
                 if (primary.arfcn != null && primary.arfcn != told.arfcn) return@map sim
+                mine[MtkGsm.CELL_SELECT]?.let(MtkGsm::selection)?.let { told.gsm.put("select", it) }
                 val json = JSONObject().put("ms", 1_000).put("carriers", org.json.JSONArray()).put("gsm", told.gsm)
+                told.gprs?.let { json.put("gprs", it) }
                 calls[number]?.put(json, now)
                 val line = json.toString()
                 val diag = runCatching { com.efira.app.modem.qc.DiagStats.parse(JSONObject(line)) }.getOrNull() ?: return@map sim
@@ -1157,17 +1321,63 @@ class MediatekSource(private val context: Context, private val android: AndroidS
          * connection, the pilot set as neighbours; the statistics' "wcdma" (RRC state, transmit power). Only on a SIM
          * Android has on WCDMA: on this modem the technology comes from Android where no LTE or NR measurements arrive.
          */
-        internal fun withWcdma(reading: Reading.Cells, messages: Map<Int, Map<String, Pair<MtkLayout.Message, ByteArray>>>): Reading.Cells {
+        @JvmOverloads
+        internal fun withWcdma(
+            reading: Reading.Cells,
+            messages: Map<Int, Map<String, Pair<MtkLayout.Message, ByteArray>>>,
+            calls: Map<Int, MtkCall> = emptyMap(),
+            now: Long = System.currentTimeMillis(),
+        ): Reading.Cells {
             if (messages.isEmpty()) return reading
             val stats = HashMap<Int, String>()
             val sims = reading.snapshot.sims.map { sim ->
                 val primary = sim.cells.firstOrNull { it.role == CellRole.PRIMARY && it.rat == Rat.WCDMA } ?: return@map sim
                 val number = sim.slot.takeIf { it in 0..1 }?.plus(1) ?: 1
                 val told = messages[number]?.let(MtkWcdma::read) ?: return@map sim
-                val line = JSONObject().put("ms", 1_000).put("carriers", org.json.JSONArray()).put("wcdma", told.wcdma).toString()
+                val json = JSONObject().put("ms", 1_000).put("carriers", org.json.JSONArray()).put("wcdma", told.wcdma)
+                calls[number]?.put(json, now)
+                val line = json.toString()
                 val diag = runCatching { com.efira.app.modem.qc.DiagStats.parse(JSONObject(line)) }.getOrNull() ?: return@map sim
                 stats[sim.slot] = line
                 sim.copy(diag = diag, cells = MtkWcdma.cells(sim.cells, primary, told).ordered())
+            }
+            if (stats.isEmpty()) return reading
+            return reading.copy(snapshot = reading.snapshot.copy(sims = sims), stats = reading.stats + stats)
+        }
+
+        /**
+         * CDMA2000 1xRTT / 1xEV-DO from MediaTek C2K engineering messages ([MtkCdma]; each SIM's, 1 or 2): the
+         * statistics' `"cdma"` / `"evdo"` and serving/neighbour pilot cells. Only on a SIM on CDMA or EV-DO.
+         */
+        @JvmOverloads
+        internal fun withCdma(
+            reading: Reading.Cells,
+            messages: Map<Int, Map<String, Pair<MtkLayout.Message, ByteArray>>>,
+            calls: Map<Int, MtkCall> = emptyMap(),
+            now: Long = System.currentTimeMillis(),
+        ): Reading.Cells {
+            if (messages.isEmpty()) return reading
+            val stats = HashMap<Int, String>()
+            val sims = reading.snapshot.sims.map { sim ->
+                val primary = sim.cells.firstOrNull { it.role == CellRole.PRIMARY && (it.rat == Rat.CDMA || it.rat == Rat.EVDO) } ?: return@map sim
+                val number = sim.slot.takeIf { it in 0..1 }?.plus(1) ?: 1
+                val told = messages[number]?.let(MtkCdma::read) ?: return@map sim
+                val json = JSONObject().put("ms", 1_000).put("carriers", org.json.JSONArray())
+                told.cdma?.let { json.put("cdma", it) }
+                told.evdo?.let { json.put("evdo", it) }
+                calls[number]?.put(json, now)
+                val line = json.toString()
+                val diag = runCatching { com.efira.app.modem.qc.DiagStats.parse(JSONObject(line)) }.getOrNull() ?: return@map sim
+                stats[sim.slot] = line
+                val cells = sim.cells.filter { (it.rat != Rat.CDMA && it.rat != Rat.EVDO) || it.role != CellRole.NEIGHBOUR }.toMutableList()
+                told.serving?.let { s ->
+                    cells[cells.indexOf(primary)] = primary.copy(
+                        rat = s.rat, pci = s.pci ?: primary.pci, arfcn = s.arfcn ?: primary.arfcn,
+                        band = s.band ?: primary.band, rssi = s.rssi ?: primary.rssi, rsrq = s.rsrq ?: primary.rsrq,
+                    )
+                }
+                cells += told.neighbours
+                sim.copy(diag = diag, cells = cells.ordered())
             }
             if (stats.isEmpty()) return reading
             return reading.copy(snapshot = reading.snapshot.copy(sims = sims), stats = reading.stats + stats)
@@ -1201,6 +1411,20 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             "vendor.ril.mtk", "vendor.ril.mtkversion", "ro.vendor.mtk_protocol1_rat_config", "ro.vendor.mediatek.version.release",
             "vendor.mtk.md1.status", "init.svc.emdlogger1", "init.svc.mdl_coll", "init.svc.atcid-daemon-u", "gsm.version.ril-impl",
         )
+
+        /**
+         * The other SIM's card: [sim]'s commands on the second protocol stack through [at] (command, stack), then [home]
+         * turns the channel back. A bare `AT` there first, so a channel that doesn't turn fails at once rather than file
+         * by file: the RIL's sockets speak for one SIM, and a modem with one protocol stack has no other side.
+         */
+        internal fun otherCard(at: (String, Int) -> String, home: () -> Unit): com.efira.app.modem.qc.SimFiles? {
+            try {
+                at("AT", 1)
+                return com.efira.app.modem.shizuku.ShellSim.read(MediatekSim { command -> at(command, 1) })
+            } finally {
+                home()
+            }
+        }
 
         /**
          * The slot (0-based) the main AT channels serve (the helper's pttynwcmd, and telephony's OEM request without a

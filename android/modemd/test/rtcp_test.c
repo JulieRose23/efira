@@ -150,15 +150,15 @@ int main(void) {
     feed(2, RTCP_LOG, t0 + 3000000, p, 13 + 2 * 30);
     stats(2);
     check("v10, the second block", "rtt", "120");
-    /* v2 is read but has no round trip; v19 is not known. */
+    /* v2 is read but has no round trip; v20 is not known. */
     uint8_t old[42] = { 2, 0, 1, 0 };
     feed(2, RTCP_LOG, t0, old, sizeof old);
-    uint8_t odd[60] = { 19 };
+    uint8_t odd[60] = { 20 };
     feed(2, RTCP_LOG, t0, odd, sizeof odd);
     speech(2, t0 + 4000000);
     stats(2);
-    check("v2, v19", "rtcp_logs", "[10,1,19]");
-    check("v2, v19", "rtt", "120");
+    check("v2, v20", "rtcp_logs", "[10,1,20]");
+    check("v2, v20", "rtt", "120");
     /* Nothing on SIM 1. */
     stats(1);
     check("the other SIM", "rtt", "none");
@@ -189,5 +189,26 @@ int main(void) {
     }
     for (int w = 0; w < 4; w++) stats(1);
     check("RoHC gone", "rohc", "none");
+
+    /* Real 0x156A v4 (SD865/X55 VoLTE/ViLTE call logged without 0x1568 RTP): direction 0, RAT 1 (LTE), Rdtrip Time 90 ms;
+     * the SDES CNAME IP is replaced by x's. Without 0x1568, rtt and rtp_rat must still report while RTCP flows, stay
+     * alive across a 5 s RTCP interval, and clear once RTCP stops. */
+    static const char *const RTCP_ONLY =
+        "040800010001c80c006efd5ceb531f0300b29defc770260200aa000000782c0000"
+        "2176dd6e00000000a6000000180000006ca78123dd2400005a000001ca056efd"
+        "5ceb000d78787878787878787878787878";
+    n = unhex(RTCP_ONLY, p);
+    feed(1, RTCP_LOG, t0 + 30000000, p, n);
+    stats(1);
+    check("v4 RTCP without RTP, rtt", "rtt", "90");
+    check("v4 RTCP without RTP, rat", "rtp_rat", "1");
+    /* Five quiet windows keep the RTT across a 5 s RFC 3550 interval; the sixth clears it. */
+    for (int w = 0; w < 5; w++) {
+        stats(1);
+        check("v4 RTCP quiet hold", "rtt", "90");
+    }
+    stats(1);
+    check("v4 RTCP gone", "rtt", "none");
+    check("v4 RTCP rat gone", "rtp_rat", "none");
     return failed;
 }

@@ -71,9 +71,21 @@ internal fun ShotPopupRows(settings: Settings) {
     }
 }
 
+/** Rows that matter only while the screenshot button is [shown]: one card child, folded away with it. */
+@Composable
+internal fun ShotButtonRows(shown: Boolean, rows: @Composable () -> Unit) {
+    AnimatedVisibility(
+        shown,
+        enter = expandVertically(tween(OPEN_MS, easing = FastOutSlowInEasing)) + fadeIn(tween(OPEN_MS - 60)),
+        exit = shrinkVertically(tween(CLOSE_MS, easing = FastOutSlowInEasing)) + fadeOut(tween(CLOSE_MS - 60)),
+    ) {
+        Column { rows() }
+    }
+}
+
 /** A hairline between rows inside one card child, inset as CardRows' own. */
 @Composable
-private fun InsetLine() {
+internal fun InsetLine() {
     Box(Modifier.padding(horizontal = 16.dp).fillMaxWidth().height(1.dp).background(appColors.border))
 }
 

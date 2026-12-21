@@ -22,7 +22,7 @@ class HeardCell(
         fun of(sib1Log: ByteArray?, mibLog: ByteArray?): HeardCell? {
             val (frame, cell) = sib1(sib1Log ?: return null) ?: return null
             val mib = mibLog?.let(L3::mibLog)?.takeIf { it.pci == frame.pci && it.earfcn == frame.arfcn }
-            return HeardCell(frame.pci, frame.arfcn, cell.cellId, cell.tac, mib?.let { mhz(it.prbs) }, cell.network)
+            return HeardCell(frame.pci, frame.arfcn, cell.cellId, cell.tac, mib?.prbs?.let(::mhz), cell.network)
         }
 
         /** The log header and the SIB1 fields (TAC, cell identity, first PLMN); null for anything else. */

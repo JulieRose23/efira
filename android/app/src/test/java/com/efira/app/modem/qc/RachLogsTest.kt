@@ -200,6 +200,183 @@ class RachLogsTest {
         assertEquals(19300, handoverTry.uplinkEarfcn)  // band 3's uplink of 1300
     }
 
+    /**
+     * Legacy Snapdragon 835 / 845 LTE RACH logs (settings subpacket 4, try subpacket 3, ML1 Msg1 version 25;
+     * contention identities zeroed): a contention-based setup and a handover on an MSM8998 (matching the handover
+     * reconfiguration's RACH parameters and the paired Msg2 log), a blank settings subpacket on an SDM845, and failed
+     * Msg2 attempts whose RAR-matched flag is zero (0xA5A5 / 0x005A RNTI and 0xFFFF TA sentinels, plus 0xFF preamble on
+     * v0x31).
+     */
+    @Test
+    fun legacySdm835And845AccessesAndUnmatchedMsg2() {
+        val handoverTrigger = parse(
+            RachLogs.MAC_TRIGGER,
+            "010220000304200000010098ff021c340a400007000417000400000590010c00040a030005021800000004000000000000003f00000068d0be000000",
+        ) as RachTrigger
+        assertEquals(4, handoverTrigger.reason)
+        assertEquals(false, handoverTrigger.contention)
+        assertEquals(104, handoverTrigger.pathLoss)
+        val config = handoverTrigger.config!!
+        assertEquals(-104, config.targetPower)
+        assertEquals(2, config.rampingStep)
+        assertEquals(28, config.groupASize)
+        assertEquals(52, config.preambles)
+        assertEquals(10, config.maxPreambles)
+        assertEquals(64, config.contentionTimerMs)
+        assertEquals(7, config.groupAMessageBytes)
+        assertEquals(23, config.maxPower)
+        assertEquals(4, config.msg3Offset)
+        assertEquals(0, config.prachConfigIndex)
+        assertEquals(5, config.zeroCorrelationZone)
+        assertEquals(400, config.rootSequence)
+        assertEquals(12, config.frequencyOffset)
+        assertEquals(false, config.highSpeed)
+        assertEquals(4, config.maxMsg3Transmissions)
+        assertEquals(10, config.responseWindow)
+
+        // SDM845 writes subpacket 3 version 4 with an all-zero config body: keep reason/path loss, drop blank config.
+        val blankTrigger = parse(
+            RachLogs.MAC_TRIGGER,
+            "01022c620304200001010000000000000000000000000000000000000000000000000000050218000100000000000000000100ff0600758020000000",
+        ) as RachTrigger
+        assertEquals(0, blankTrigger.reason)
+        assertEquals(true, blankTrigger.contention)
+        assertEquals(117, blankTrigger.pathLoss)
+        assertNull(blankTrigger.config)
+
+        // ML1 Msg1 version 25: same 32-byte layout as version 40.
+        val msg1 = parse(
+            RachLogs.ML1_MSG1,
+            "190000009086a00effc3668008015a205a505b5003001197ff68e100c90a0000",
+        ) as RachMsg1
+        assertEquals(18, msg1.preamble)
+        assertEquals(67, msg1.root)
+        assertEquals(468, msg1.cyclicShift)
+        assertEquals(-1, msg1.txPower)
+        assertEquals(-1, msg1.actualTxPower)
+        assertEquals(RadioTick(90, 2), msg1.sent)
+        assertEquals(RadioTick(90, 5), msg1.windowStart)
+        assertEquals(RadioTick(91, 5), msg1.windowEnd)
+        assertEquals(3, msg1.raRnti)
+
+        // ML1 Msg1 version 24 (MSM8996, 28 bytes): same offsets as 25/40; normal quiet preamble and power-clamped ramp.
+        val msg1V24 = parse(
+            RachLogs.ML1_MSG1,
+            "1800000018900400ee0dd30600006d416d816e8105000000ee000000",
+        ) as RachMsg1
+        assertEquals(3, msg1V24.preamble)
+        assertEquals(584, msg1V24.root)
+        assertEquals(0, msg1V24.cyclicShift)
+        assertEquals(-18, msg1V24.txPower)
+        assertEquals(-18, msg1V24.actualTxPower)
+        assertEquals(RadioTick(365, 4), msg1V24.sent)
+        assertEquals(RadioTick(365, 8), msg1V24.windowStart)
+        assertEquals(RadioTick(366, 8), msg1V24.windowEnd)
+        assertEquals(5, msg1V24.raRnti)
+
+        val clampedV24 = parse(
+            RachLogs.ML1_MSG1,
+            "181b1000b03b03401d0d1b040000f312f352f4520200740216000000",
+        ) as RachMsg1
+        assertEquals(29, clampedV24.txPower)
+        assertEquals(22, clampedV24.actualTxPower)
+        assertEquals(RadioTick(755, 1), clampedV24.sent)
+        assertEquals(2, clampedV24.raRnti)
+
+        // MAC attempt subpacket 6 version 3: contention-based success matching Msg1 (preamble 18) and Msg2 (0xC28E, TA 1).
+        val cbraTry = parse(
+            RachLogs.MAC_ATTEMPT,
+            "010102000603280000000100010712ff98ff0000018ec201000c380200070000000000000000000000000000",
+        ) as RachAttemptEnd
+        assertEquals(1, cbraTry.counter)
+        assertEquals(0, cbraTry.result)
+        assertEquals(true, cbraTry.contention)
+        assertEquals(18, cbraTry.preamble)
+        assertEquals(-104, cbraTry.targetPower)
+        assertEquals(0, cbraTry.backoffMs)
+        assertEquals(0xC28E, cbraTry.temporaryRnti)
+        assertEquals(1, cbraTry.timingAdvance)
+        assertEquals(7, cbraTry.grantBytes)
+        assertEquals(0, cbraTry.grant!!.mcs)
+        assertEquals(0, cbraTry.grant.tpcDb)
+        assertNull(cbraTry.uplinkEarfcn)
+
+        // Handover try in version 3 ends at Msg2 (mask 0x03): no grant read.
+        val handoverTry = parse(
+            RachLogs.MAC_ATTEMPT,
+            "0101a4db060328000000010000033f0098ff000001d0be03004c160600070000000000000000000000000000",
+        ) as RachAttemptEnd
+        assertEquals(false, handoverTry.contention)
+        assertEquals(63, handoverTry.preamble)
+        assertEquals(0xBED0, handoverTry.temporaryRnti)
+        assertEquals(3, handoverTry.timingAdvance)
+        assertNull(handoverTry.grant)
+        assertNull(handoverTry.grantBytes)
+
+        // Failed Msg2 (result 1, mask 0x03, RAR-matched flag 0): keep backoff, reject uninitialized RNTI and 0xFFFF TA.
+        val noAnswerV3 = parse(
+            RachLogs.MAC_ATTEMPT,
+            "0101383a060328000000010101031c0f98ff000000a5a5ffff0000000007000000000000000000000000ff13",
+        ) as RachAttemptEnd
+        assertEquals(1, noAnswerV3.result)
+        assertEquals(28, noAnswerV3.preamble)
+        assertEquals(0, noAnswerV3.backoffMs)
+        assertNull(noAnswerV3.temporaryRnti)
+        assertNull(noAnswerV3.timingAdvance)
+        assertNull(noAnswerV3.grant)
+
+        // Same unmatched Msg2 in version 0x31, plus 0xFF placeholder preamble.
+        val noAnswerV49 = parse(
+            RachLogs.MAC_ATTEMPT,
+            "0101240806313400010001010103ffff92ff0000005a00ffff00000000090001000000000000000000001e5f0000170000000000ffffff0f",
+        ) as RachAttemptEnd
+        assertEquals(1, noAnswerV49.result)
+        assertNull(noAnswerV49.preamble)
+        assertEquals(-110, noAnswerV49.targetPower)
+        assertEquals(0, noAnswerV49.backoffMs)
+        assertNull(noAnswerV49.temporaryRnti)
+        assertNull(noAnswerV49.timingAdvance)
+        assertEquals(24350, noAnswerV49.uplinkEarfcn)
+    }
+
+    /**
+     * Try subpacket 50 as an X75 wrote it (contention identity zeroed): Msg1's part is seven bytes (power limit and
+     * group after the target power), so Msg2's part starts at 13; the grant is big-endian. The temporary RNTI and TA
+     * are the paired RAR log's, the grant's MCS the Msg3 log's.
+     */
+    @Test
+    fun tryVersion50() {
+        val end = parse(
+            RachLogs.MAC_ATTEMPT,
+            "010110000632380002000100010708ff92ff2201000000018b2802000001884c09000700000000000000000000644b00001d0001000000ce06000000",
+        ) as RachAttemptEnd
+        assertEquals(1, end.counter)
+        assertEquals(0, end.result)
+        assertEquals(true, end.contention)
+        assertEquals(8, end.preamble)
+        assertEquals(-110, end.targetPower)
+        assertEquals(0, end.backoffMs)
+        assertEquals(0x288B, end.temporaryRnti)
+        assertEquals(2, end.timingAdvance)
+        assertEquals(9, end.grantBytes)
+        assertEquals(19300, end.uplinkEarfcn)
+        val grant = end.grant!!
+        assertEquals(2, grant.mcs)
+        assertEquals(0, grant.tpcDb)
+        assertFalse(grant.hopping)
+    }
+
+    /** Msg3 version 24 (MSM8937): the HARQ process one bit later than in 40; RIV 304 = 4 RBs from RB 4. */
+    @Test
+    fun msg3Version24() {
+        val third = parse(RachLogs.ML1_MSG3, "1800000040c0045580400861") as RachMsg3
+        assertEquals(RadioTick(340, 0), third.sent)
+        assertEquals(4, third.rbStart)
+        assertEquals(4, third.rbCount)
+        assertEquals(1, third.mcs)
+        assertEquals(6, third.harq)
+    }
+
     @Test
     fun aVersionNotKnownStillCountsAsTheLog() {
         // Msg1 of another version: an event without fields rather than fields from the wrong offsets.

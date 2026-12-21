@@ -100,7 +100,7 @@ internal object TrackCsv {
     private fun split(id: Long, rat: Rat?, mcc: String?, mnc: String?, nci: NciShow, ids: IdFormats): String? = when (rat) {
         Rat.NR -> nci.split(id, mcc, mnc)
         Rat.WCDMA -> (if (ids.wcdmaCell.hex) CellIdFormat.SPLIT_HEX else CellIdFormat.SPLIT).write(id, IdFormats.WCDMA_CELL_BITS)
-        Rat.GSM -> null
+        Rat.GSM, Rat.CDMA, Rat.EVDO -> null
         // A bare ID without a technology is taken as LTE when it fits in 28 bits, as cellIdentity does.
         null -> if (id < (1L shl 28)) ids.lteSplit(id) else null
         Rat.LTE -> ids.lteSplit(id)

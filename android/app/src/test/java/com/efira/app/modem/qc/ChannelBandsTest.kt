@@ -26,6 +26,45 @@ class ChannelBandsTest {
     }
 
     @Test
+    fun uplinkEarfcnPairsOnlyWithItsDownlink() {
+        // TS 36.101 table 5.7.3-1: each paired band's uplink list starts where its downlink's does.
+        assertTrue(lteUplinkPairs(0, 18_000))
+        assertTrue(lteUplinkPairs(1275, 19_275))
+        assertTrue(lteUplinkPairs(3599, 21_599))
+        assertTrue(lteUplinkPairs(9659, 27_659))
+        assertTrue(lteUplinkPairs(65_536, 131_072))
+        assertTrue(lteUplinkPairs(67_036, 132_572))
+        assertTrue(lteUplinkPairs(68_661, 133_197))
+        assertTrue(lteUplinkPairs(70_700, 134_336))
+        // B66 and B70 have more downlink than uplink channels: the top ones pair with none.
+        assertFalse(lteUplinkPairs(67_200, 132_736))
+        assertFalse(lteUplinkPairs(68_500, 133_136))
+        // TDD: the same channel; a band without an uplink (B29, B32): none.
+        assertTrue(lteUplinkPairs(39_348, 39_348))
+        assertFalse(lteUplinkPairs(39_348, 3934))
+        assertFalse(lteUplinkPairs(9_700, 27_700))
+        assertFalse(lteUplinkPairs(10_000, 28_000))
+        // A cut uplink, or another band's.
+        assertFalse(lteUplinkPairs(67_036, 1325))
+        assertFalse(lteUplinkPairs(100, 18_101))
+        assertFalse(lteUplinkPairs(5_500, 23_500))
+    }
+
+    @Test
+    fun ssbSpacingsByBandOrByTheBandsHoldingTheChannel() {
+        assertEquals(setOf(15), nrSsbSpacingsKhz(3, null))
+        assertEquals(setOf(30), nrSsbSpacingsKhz(78, null))
+        assertEquals(setOf(15, 30), nrSsbSpacingsKhz(41, null))
+        assertEquals(setOf(30), nrSsbSpacingsKhz(null, 641_760L))
+        assertEquals(setOf(15), nrSsbSpacingsKhz(null, 372_750L))
+        assertEquals(setOf(120, 240), nrSsbSpacingsKhz(261, null))
+        assertEquals(setOf(120, 240), nrSsbSpacingsKhz(null, 2_071_387L))
+        // A band missing from the table: its range's.
+        assertEquals(setOf(15, 30), nrSsbSpacingsKhz(255, null))
+        assertEquals(emptySet<Int>(), nrSsbSpacingsKhz(null, null))
+    }
+
+    @Test
     fun aCarrierIsInEveryBandThatHoldsItTheSameWay() {
         // 850 MHz: B5's carriers are also B26's, and B18's, B6's and B19's where they overlap (all 45 MHz duplex).
         assertEquals(listOf(5, 18, 26), lteBandsForEarfcn(2400))
@@ -123,6 +162,19 @@ class ChannelBandsTest {
         // Bands only in the table's later part.
         assertEquals(24, nrBandForArfcn(306_000))
         assertEquals(96, nrBandForArfcn(800_000))
+    }
+
+    @Test
+    fun aChannelOnlyOneBandHolds() {
+        assertEquals(40, soleNrBand(466_090))
+        assertEquals(28, soleNrBand(156_510))
+        assertEquals(3, soleNrBand(372_750))
+        // Shared: n1/n65/n66, n77/n78, n257/n261, n5 inside n26.
+        assertNull(soleNrBand(431_070))
+        assertNull(soleNrBand(645_024))
+        assertNull(soleNrBand(2_074_267))
+        assertNull(soleNrBand(176_910))
+        assertNull(soleNrBand(50_000))
     }
 
     @Test

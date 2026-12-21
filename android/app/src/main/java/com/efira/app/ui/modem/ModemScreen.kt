@@ -2,7 +2,6 @@ package com.efira.app.ui.modem
 
 import com.efira.app.core.Highlight
 import com.efira.app.core.HighlightPlace
-import androidx.compose.animation.animateContentSize
 
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.animation.AnimatedVisibility
@@ -31,6 +30,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
@@ -75,6 +75,8 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.runtime.produceState
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
@@ -190,7 +192,10 @@ import com.efira.app.ui.components.FingerOn
 import com.efira.app.ui.components.GlassModalSheet
 import com.efira.app.ui.components.AppButton
 import com.efira.app.ui.components.AppIcon
+import com.efira.app.ui.components.acrossSides
+import com.efira.app.ui.components.clearOfSides
 import com.efira.app.ui.components.pressable
+import com.efira.app.ui.components.sideInsets
 import com.efira.app.ui.components.watchFinger
 import com.efira.app.ui.glass.GlassState
 import com.efira.app.ui.glass.LocalGlass
@@ -204,7 +209,9 @@ import com.efira.app.ui.settings.SliderField
 import com.efira.app.ui.settings.Spinner
 import com.efira.app.ui.settings.StackedRow
 import com.efira.app.ui.settings.AppSwitch
+import com.efira.app.ui.settings.coversFade
 import com.efira.app.ui.settings.hideId
+import com.efira.app.ui.settings.hideCaption
 import com.efira.app.ui.settings.togglesHiddenIds // Efira
 import com.efira.app.ui.settings.plain
 import com.efira.app.ui.statistics.Hairline
@@ -262,6 +269,7 @@ private fun ModemPage(
     val replayStash = rememberSaveable(saver = PopupStash.Saver) { PopupStash() }
     val updateStash = rememberSaveable(saver = PopupStash.Saver) { PopupStash() }
     val stashes = remember(speedStash, scriptStash, replayStash, updateStash) { listOf(speedStash, scriptStash, replayStash, updateStash) }
+    val replayOnly = remember(replayStash) { listOf(replayStash) }
     val liveState by remember(services, stashes) { services.modem.state.between(stashes) }.collectAsStateWithLifecycle(services.modem.state.value)
     val player = services.modemPlayer
     val cursor by player.cursor.collectAsStateWithLifecycle()
@@ -294,20 +302,26 @@ private fun ModemPage(
         val spring = FrameSpring(SCALE_STIFFNESS, 1f).apply { value = shownScale.floatValue * 100 }
         follow(spring, { scaleSet.value * 100 }) { shownScale.floatValue = it / 100 }
     }
-    // A wide window (a tablet, a desktop window, a phone on its side) puts the pages in columns (WideColumns).
-    val windowDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
-    val wanted = arrangement(windowDp.toFloat(), scale, mapOffered)
+    // A wide window (a tablet, an unfolded foldable, a phone on its side) puts the pages in columns (WideColumns).
+    val window = androidx.compose.ui.platform.LocalConfiguration.current
+    val sides = sideInsets
+    val covered = with(LocalDensity.current) {
+        val direction = androidx.compose.ui.platform.LocalLayoutDirection.current
+        (sides.getLeft(this, direction) + sides.getRight(this, direction)).toDp().value
+    }
+    val wanted = arrangement(window.screenWidthDp.toFloat(), scale, mapOffered, covered)
     val columns = remember { WideColumns(wanted) { shownScale.floatValue } }
+    columns.leap(window.screenWidthDp, window.screenHeightDp, covered, wanted)
     // A new column count with the same arrangement only moves the columns' widths.
-    SideEffect { if (columns.shown.like(wanted)) columns.columns = wanted.columns }
-    LaunchedEffect(wanted.wide, wanted.map, wanted.pinned) {
-        if (columns.shown.like(wanted)) return@LaunchedEffect
-        columns.fade.animateTo(0f, tween(COLUMNS_SWITCH_MS / 2))
-        // Out of sight, so the columns take their number at once.
-        columns.columnsShown.floatValue = wanted.columns.toFloat()
-        columns.columns = wanted.columns
-        columns.shown = wanted
-        columns.fade.animateTo(1f, tween(COLUMNS_SWITCH_MS / 2))
+    SideEffect { if (columns.shown.form == wanted.form) columns.columns = wanted.columns }
+    LaunchedEffect(wanted.form) {
+        if (columns.shown.form != wanted.form) {
+            columns.fade.animateTo(0f, tween(COLUMNS_SWITCH_MS / 2))
+            // Out of sight, so the columns take their number at once.
+            columns.take(wanted)
+        }
+        // Also when a fade was cut short by the window leaping or coming back.
+        if (columns.fade.value < 1f) columns.fade.animateTo(1f, tween(COLUMNS_SWITCH_MS / 2))
     }
     SideEffect { nav.mapBeside = columns.map }
     LaunchedEffect(columns) {
@@ -329,6 +343,8 @@ private fun ModemPage(
     LaunchedEffect(Unit) { if (simSlot != simPicked) simSlot = simPicked }
     // Kept here so the page survives holding, opening or closing a log, and mode changes.
     var onScreen by rememberSaveable { mutableStateOf(ModemPage.CELLS) }
+    // In columns (WideColumns) the column at the left has a page of its own; onScreen is the pager's beside it.
+    var leftOnScreen by rememberSaveable { mutableStateOf(ModemPage.CELLS) }
     // Once the pages have been shown, adjacent pages compose later on return (sidePages).
     val pagesShown = remember { booleanArrayOf(false) }
     var options by remember { mutableStateOf(false) }
@@ -485,6 +501,8 @@ private fun ModemPage(
     // Own screenshots (ui/shot), where bars may be left out; barNow: the bars' height there too, px.
     val inShot = com.efira.app.ui.shot.inShotFrame()
     var barNow by remember { mutableIntStateOf(0) }
+    // Where the widest bar ends, px from the window's left; kept while they leave.
+    var barsEnd by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
         follow(FrameSpring(stiffness = 1200f, damping = 1f), { if (barsShown) barHeight.value else 0f }) { barRoom.value = it.dp }
     }
@@ -676,11 +694,15 @@ private fun ModemPage(
     val headAlpha = remember(head) { { headShown.value * androidx.compose.ui.util.lerp(1f, head.mapChrome(), headMorph.value) } }
     // What the shown SIM's IMS voice is registered over, from the reading or log moment on screen.
     fun voiceOf(shown: ResolvedSim?): String? = shown?.takeIf { custom.titleVoice }?.let { view?.android?.get(it.sim.slot)?.ims?.labelOn(it.primary?.cell?.rat) }
+    // Whether the shown SIM is served from a satellite, by its cell's network or Android's word.
+    fun satelliteOf(shown: ResolvedSim?): Boolean =
+        shown != null && com.efira.app.modem.Satellite.serves(shown.primary?.cell, view?.android?.get(shown.sim.slot)?.network)
     val pageTitle: @Composable () -> Unit = {
         TopBar(
             // With no service, the title uses the SIM's last mode.
             stale?.first ?: sim, state.source, (stale?.first ?: sim)?.let { view?.gsm?.get(it.sim.slot) }, sims, simPicked, ::pickSim,
             voice = voiceOf(stale?.first ?: sim),
+            satellite = satelliteOf(stale?.first ?: sim),
             noServiceSince = stale?.second,
             noServiceAt = if (holding) frame?.cursor?.at else null,
             unserved = unserved,
@@ -716,10 +738,12 @@ private fun ModemPage(
     fun MapPage(host: ModemMapHost, embedded: Boolean) = ModemMapPage(
         host, services, state, sims, sim, simPicked, ::pickSim,
         voice = voiceOf(sim),
+        satellite = satelliteOf(sim),
         session = cursor?.session ?: liveSession,
         cursor = cursor,
         overBar = overBar,
         onLive = { player.release() },
+        onLogs = { logs = true },
         onHold = if (cursor == null && liveSession?.lastReadingAt != null) ({ player.hold(mark = services.settings.modemMarkOnHold.value) }) else null,
         bare = !embedded && (nav.mapBare || car.on),
         onBare = { bare ->
@@ -737,9 +761,11 @@ private fun ModemPage(
         bars = { top, height ->
             if (!embedded) ReplayBars(loading, cursor, revision, player, services, replayStash, StashPlace(scope, listOf(replayStash), top, tabBottom, height), logName = true)
         },
-        replayStash = replayStash,
+        tabs = if (embedded) stashes else replayOnly,
         head = head,
         embedded = embedded,
+        barEnd = { nav.barEnd },
+        barsEnd = { barsEnd },
         lift = { if (!embedded) 0 else if (inShot()) barNow else with(density) { barRoom.value.roundToPx() } },
         onFullscreen = if (!columns.map) null else if (embedded) ({ nav.section = ModemSection.MAP }) else ({ nav.section = ModemSection.MODEM }),
         fullscreen = !embedded,
@@ -749,28 +775,32 @@ private fun ModemPage(
     val mapUp = mapBeside && (nav.section == ModemSection.MODEM || nav.section == ModemSection.MAP)
     val mapAlpha = androidx.compose.animation.core.animateFloatAsState(if (mapUp) 1f else 0f, androidx.compose.animation.core.tween(160), label = "map beside")
     val mapThere by remember { derivedStateOf { mapAlpha.value > 0f } }
+    // The speed test and scripts pages are glass over the page, which the map is not part of: unblurred, it would show
+    // through them. It goes as they unfold; read in draw only.
+    val mapSeen = { mapAlpha.value * minOf(speedFold, scriptPopup.fold).coerceIn(0f, 1f) }
     val mapExpand = androidx.compose.animation.core.animateFloatAsState(
         if (nav.section == ModemSection.MAP) 1f else 0f, androidx.compose.animation.core.tween(HEAD_MORPH_MS, easing = HEAD_EASE), label = "map expand",
     )
-    Box(Modifier.fillMaxSize().onGloballyPositioned { origin = it.positionInRoot() }.onSizeChanged { screenHeight = it.height; columns.width = it.width }) {
+    Box(Modifier.fillMaxSize().clearOfSides().measuredFor(columns).onGloballyPositioned { origin = it.positionInRoot() }.onSizeChanged { screenHeight = it.height }) {
         // The page is the glass source, so no glass may sit inside it (it would blur itself); transparent over the map.
         val opaque by androidx.compose.animation.core.animateFloatAsState(
             if (nav.section == ModemSection.MAP && mapHost != null) 0f else 1f, androidx.compose.animation.core.tween(160), label = "modem-page",
         )
         val page = colors.background
         Box(
-            Modifier.fillMaxSize().glassSource(pageGlass).drawBehind {
-                // Over the map's column the page thins out as the map comes, in the modem section.
-                val map = columns.mapPx(this).toFloat()
+            Modifier.fillMaxSize().acrossSides().glassSource(pageGlass).drawBehind {
+                // Over the map's column, and the system's bar beyond it, the page thins out as the map comes, in the
+                // modem section.
+                val map = columns.mapPx(this).let { if (it > 0) it + sides.getRight(this, layoutDirection) else 0 }.toFloat()
                 drawRect(page, size = Size(size.width - map, size.height), alpha = page.alpha * opaque)
-                if (map > 0f) drawRect(page, Offset(size.width - map, 0f), Size(map, size.height), alpha = page.alpha * opaque * (1f - mapAlpha.value))
-            }.windowInsetsPadding(WindowInsets.statusBars),
+                if (map > 0f) drawRect(page, Offset(size.width - map, 0f), Size(map, size.height), alpha = page.alpha * opaque * (1f - mapSeen()))
+            }.clearOfSides().windowInsetsPadding(WindowInsets.statusBars),
         ) {
             // Held: mark the SIM that carried mobile data at that moment, not now.
             val loggedData = if (holding) LoggedDataSim(view?.android.orEmpty().entries.firstOrNull { it.value.carries }?.key ?: -1) else null
             CompositionLocalProvider(LocalSimFade provides simFade, LocalSimMenu provides simHost, LocalPageTap provides pageTap, LocalLoggedDataSim provides loggedData) {
             // The indoor floor plan (supplied by the map page) goes under the head and fades with the map.
-            head.under?.let { under -> Box(Modifier.fillMaxSize().graphicsLayer { alpha = 1f - opaque }) { under() } }
+            head.under?.let { under -> Box(Modifier.fillMaxSize().acrossSides().graphicsLayer { alpha = 1f - opaque }) { under() } }
             // Under the sections so the map's menus drop over it; laid out first, it sets the page's top room.
             if (headOn || headThere) {
                 if (!(mapForm && atMap && !head.mapDressed)) ModemHeadView(
@@ -784,9 +814,9 @@ private fun ModemPage(
                     panel = headPanel?.let { shown ->
                         shown.primary?.let { primary -> { ModemSized(shownScale.floatValue, custom, taStepM) { ServingPanel(shown, primary, modifier = if (mapForm) Modifier else Modifier.emptyTap(pageTap), card = false, hidable = !mapForm) } } }
                     },
-                    panelLook = if (mapForm) Modifier else simFade.content.staleLook { staleness.value }.graphicsLayer { alpha = columns.fade.value },
+                    panelLook = if (mapForm) Modifier else simFade.content.staleLook { staleness.value }.graphicsLayer { alpha = columns.fade.value }.coversFade { columns.fade.value },
                     pageWidth = { columns.contentPx(density) },
-                    panelWidth = { columns.modemPx(density) },
+                    panelWidth = { columns.panelPx(density) },
                     cardWidth = { columns.cardPx(density) },
                 )
             }
@@ -808,7 +838,8 @@ private fun ModemPage(
                         Spacer(Modifier.headRoom { head.titleHeight })
                         // The panel's room is outside the tap area: the panel lies below the sections and takes its own taps.
                         // Also above the notice cards, so they move as the panel comes and goes.
-                        Column(Modifier.fillMaxWidth().weight(1f).graphicsLayer { alpha = columns.fade.value }.then(simFade.content).staleLook { staleness.value }.roomAbove { if (columns.pinned) 0 else head.panelHeight }.emptyTap(pageTap)) {
+                        // CoversFade
+                        Column(Modifier.fillMaxWidth().weight(1f).graphicsLayer { alpha = columns.fade.value }.coversFade { columns.fade.value }.then(simFade.content).staleLook { staleness.value }.roomAbove { if (columns.panelBeside) 0 else head.panelHeight }.emptyTap(pageTap)) {
                             when {
                                 state.blocked == Blocked.PERMISSION -> Notice {
                                     CardMessage(stringResource(R.string.modem_permission_title), stringResource(R.string.modem_permission_text))
@@ -861,22 +892,38 @@ private fun ModemPage(
                                     val capabilityBands = view?.bands.orEmpty()
                                     val enbVendors = view?.vendors.orEmpty()
                                     val nrFrames = view?.frames.orEmpty()
-                                    // In columns (WideColumns) the cell table stands at the left, apart from the pager.
-                                    val pinned = columns.pinned && ModemPage.CELLS in pages
-                                    val paged = if (pinned) pages.filter { it != ModemPage.CELLS } else pages
-                                    // Beside the cell table, the pages around it: from the one before it on.
-                                    val besideCells = (pages.indexOf(ModemPage.CELLS) - 1).coerceIn(0, (paged.size - columns.columns).coerceAtLeast(0))
-                                    // Where the pager was put beside the cell table: settling there keeps the cell table
-                                    // as the page shown, so a narrow window (a phone turned back) opens on it again.
-                                    val placed = remember { intArrayOf(-1) }
+                                    // In columns (WideColumns) the column at the left turns its own pages, the cell table
+                                    // first, apart from the pager beside it; a page stands in one of them at a time.
+                                    val pinned = columns.pinned && pages.size >= 2
+                                    val leftPage = if (!pinned) null else leftOnScreen.takeIf { it in pages } ?: ModemPage.CELLS.takeIf { it in pages } ?: pages.first()
+                                    val paged = if (pinned) pages.filter { it != leftPage } else pages
+                                    // Beside the left column, the pages around its page: from the one before it on.
+                                    val besideLeft = (pages.indexOf(leftPage) - 1).coerceIn(0, (paged.size - columns.columns).coerceAtLeast(0))
+                                    // The page the pager was put on beside the left column: settling there keeps the page
+                                    // shown before, so a narrow window (a phone turned back) opens on it again.
+                                    // Kept as a page: the pager follows its page by key when the set changes, so its
+                                    // index moves without a swipe (a few pages until the first serving cell, then all;
+                                    // the left column's page leaving the pager's and coming back).
+                                    val placed = remember { arrayOfNulls<ModemPage>(1) }
                                     // Cell table at first, then the last page shown, kept across set changes.
                                     val pager = key(state.source) {
                                         rememberPagerState(
                                             initialPage = paged.indexOf(onScreen).takeIf { it >= 0 }
-                                                ?: if (pinned) besideCells.also { placed[0] = it } else paged.indexOf(ModemPage.CELLS).coerceAtLeast(0),
+                                                ?: if (pinned) besideLeft.also { placed[0] = paged.getOrNull(it) } else paged.indexOf(ModemPage.CELLS).coerceAtLeast(0),
                                         ) { paged.size }
                                     }
                                     val currentPages by rememberUpdatedState(paged)
+                                    // The pager's first page in view, as a page; until it has settled, its first page.
+                                    var pagerFirst by remember(pager) { mutableStateOf<ModemPage?>(null) }
+                                    val pagerShown = if (!pinned) emptyList() else paged.indexOf(pagerFirst ?: paged.getOrNull(pager.currentPage)).let { at ->
+                                        if (at < 0) emptyList() else paged.subList(at, minOf(at + columns.columns, paged.size))
+                                    }
+                                    // The left column's pages: its own and those not in the pager's view.
+                                    val leftPaged = if (pinned) pages.filter { it == leftPage || it !in pagerShown } else emptyList()
+                                    val currentLeft by rememberUpdatedState(leftPaged)
+                                    val left = if (!pinned) null else key(state.source) {
+                                        rememberPagerState(initialPage = leftPaged.indexOf(leftPage).coerceAtLeast(0)) { leftPaged.size }
+                                    }
                                     // On return from another section, adjacent pages compose only after the page
                                     // appears: composing them up front doubles its first frame (45–55 ms on a Tensor G4)
                                     // and stalls the crossfade.
@@ -889,60 +936,78 @@ private fun ModemPage(
                                     }
                                     LaunchedEffect(pager) {
                                         snapshotFlow { pager.settledPage }.collect { index ->
-                                            if (columns.pinned && index == placed[0]) return@collect
-                                            placed[0] = -1
-                                            currentPages.getOrNull(index)?.let { onScreen = it; com.efira.app.modem.CrashLog.page = it.name }
+                                            val page = currentPages.getOrNull(index) ?: return@collect
+                                            pagerFirst = page
+                                            if (columns.pinned && page == placed[0]) return@collect
+                                            placed[0] = null
+                                            onScreen = page
+                                            com.efira.app.modem.CrashLog.page = page.name
                                         }
                                     }
+                                    if (left != null) LaunchedEffect(left) {
+                                        snapshotFlow { left.settledPage }.collect { index -> currentLeft.getOrNull(index)?.let { leftOnScreen = it } }
+                                    }
                                     // Per-message updates only while Signaling or Events is near (listsNear).
-                                    LaunchedEffect(pager) {
-                                        snapshotFlow { pager.currentPage.let { at -> (at - 1..at + columns.columns).any { currentPages.getOrNull(it).let { page -> page == ModemPage.SIGNALLING || page == ModemPage.EVENTS } } } }
+                                    LaunchedEffect(pager, left) {
+                                        fun near(pages: List<ModemPage>, at: Int, span: Int) = (at - 1..at + span).any { pages.getOrNull(it).let { page -> page == ModemPage.SIGNALLING || page == ModemPage.EVENTS } }
+                                        snapshotFlow { near(currentPages, pager.currentPage, columns.columns) || left != null && near(currentLeft, left.currentPage, 1) }
                                             .collect { listsNear = it }
                                     }
                                     DisposableEffect(Unit) { onDispose { listsNear = false } }
-                                    LaunchedEffect(paged) {
-                                        val wanted = paged.indexOf(onScreen).takeIf { it >= 0 } ?: if (pinned) besideCells.also { placed[0] = it } else -1
+                                    // A new set of pages, or columns coming or going: back on the pages shown. Not when the
+                                    // left column turns: the pager keeps its page by key.
+                                    LaunchedEffect(pages, pinned) {
+                                        if (!pinned) placed[0] = null
+                                        val wanted = placed[0]?.let(paged::indexOf)?.takeIf { it >= 0 } ?: paged.indexOf(onScreen).takeIf { it >= 0 }
+                                            ?: if (pinned) besideLeft.also { placed[0] = paged.getOrNull(it) } else -1
                                         if (wanted >= 0 && wanted != pager.currentPage) pager.scrollToPage(wanted)
                                     }
-                                    Row(Modifier.weight(1f)) {
+                                    if (left != null) LaunchedEffect(left, pages) {
+                                        val wanted = leftPaged.indexOf(leftPage)
+                                        if (wanted >= 0 && wanted != left.currentPage) left.scrollToPage(wanted)
+                                    }
+                                    // Under a panel over both columns the two clip as one: the panel has corners at its ends only.
+                                    Row(Modifier.weight(1f).then(if (pinned && !columns.panelBeside) Modifier.underPanel(head) else Modifier)) {
                                         val screenDensity = LocalDensity.current
                                         // Fixed on screen at any page scale, hence divided by it.
                                         val bottomAt = remember { { at: Float -> (150.dp - 48.dp * barGone + barRoom.value) / at } }
-                                        // One page: the pager's at [index], or with [index] -1 the cell table in the modem column.
+                                        // One page: the pager's at [index], or with [inLeft] the left column's.
                                         @Composable
-                                        fun PageFrame(index: Int, page: ModemPage) {
+                                        fun PageFrame(index: Int, page: ModemPage, inLeft: Boolean = false) {
+                                                val own = if (inLeft) left!! else pager
                                                 // While the size moves, only the pages in view follow it frame by frame;
                                                 // those beside them, out of sight, take the new size at once: laying out
                                                 // three on every frame costs ~2.5× and drops frames.
-                                                val inView by remember(index) { derivedStateOf { index < 0 || index - pager.currentPage in 0 until columns.columns } }
+                                                val inView by remember(index, own) { derivedStateOf { index - own.currentPage in 0 until if (inLeft) 1 else columns.columns } }
                                                 val drawn = if (inView) shownScale.floatValue else scale
                                                 val pageDensity = remember(screenDensity, drawn) { Density(screenDensity.density * drawn, screenDensity.fontScale) }
                                                 val side = 12.dp / drawn
                                                 // The same gap above every heading, so it doesn't jump in a swipe; the cell
                                                 // table starts with rows, so it gets more. Both below the room the pages
-                                                // reach up under the panel (underPanel); in columns the pager has no panel over it.
-                                                val under = if (pinned && index >= 0) 0.dp else UNDER_PANEL / drawn
+                                                // reach up under the panel (underPanel); a pager beside the panel has none over it.
+                                                val under = if (pinned && columns.panelBeside && !inLeft) 0.dp else UNDER_PANEL / drawn
                                                 val pageTop = 8.dp + under
                                                 val cellsTop = 14.dp + under
                                                 val pageBottom = remember(inView) { if (inView) ({ bottomAt(shownScale.floatValue) }) else ({ bottomAt(scaleSet.value) }) }
                                                 val listPadding = remember(side, pageTop, pageBottom) { RoomPadding(side, pageTop, pageBottom) }
-                                                val arrow = remember(index) { { at: ListAt, on: Boolean -> if (on) listArrows[index] = at else if (listArrows[index] === at) listArrows.remove(index) } }
+                                                val listKey = arrowKey(page, inLeft)
+                                                val arrow = remember(listKey) { { at: ListAt, on: Boolean -> if (on) listArrows[listKey] = at else if (listArrows[listKey] === at) listArrows.remove(listKey) } }
                                                 CompositionLocalProvider(LocalDensity provides pageDensity, LocalPageResizing provides (kotlin.math.abs(drawn - scale) > 0.0005f)) { MatrixNamesPage {
                                                 when (page) {
                                                     // These two lists scroll themselves.
-                                                    ModemPage.SIGNALLING -> SignallingPage(view?.messages?.get(slot).orEmpty(), services.modem.decoder::decode, moment, services.settings.modemMessageZoom, services.settings.modemSignallingHidden, services.settings.modemSignallingTemplates, listPadding, newestLast, custom.signallingHints, custom.signallingHeaders, follow = custom.signallingFollow && holding, firstPane = custom.messagePane, logs = services.modem.logs, originOf = { message -> (cursor?.session ?: liveSession)?.let { capabilityOrigin(it, slot, message.at) } }, wholeList = { (cursor?.session ?: liveSession)?.messagesUpTo(slot) }, containersOf = services.modem.decoder::capabilityContainers, arrow = arrow)
+                                                    ModemPage.SIGNALLING -> SignallingPage(view?.messages?.get(slot).orEmpty(), services.modem.decoder::decode, moment, services.settings.modemMessageZoom, services.settings.modemMessageBytes, services.settings.modemSignallingHidden, services.settings.modemSignallingTemplates, listPadding, newestLast, custom.signallingHints, custom.signallingHeaders, follow = custom.signallingFollow && holding, firstPane = custom.messagePane, logs = services.modem.logs, originOf = { message -> (cursor?.session ?: liveSession)?.let { capabilityOrigin(it, slot, message.at) } }, wholeList = { (cursor?.session ?: liveSession)?.messagesUpTo(slot) }, containersOf = services.modem.decoder::capabilityContainers, arrow = arrow, stations = rememberMessageStations(services, cursor?.session ?: liveSession, slot))
                                                     ModemPage.EVENTS -> EventsPage(view?.events?.get(slot).orEmpty(), moment, listPadding, newestLast, arrow)
                                                     else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState().also { scroll ->
                                                         // A page left for another starts at its top when swiped back to; the
                                                         // jump is made once the swipe has settled elsewhere, out of sight.
-                                                        LaunchedEffect(pager.settledPage) { if (index >= 0 && index - pager.settledPage !in 0 until columns.columns && scroll.value != 0) scroll.scrollTo(0) }
+                                                        LaunchedEffect(own.settledPage) { if (index - own.settledPage !in 0 until (if (inLeft) 1 else columns.columns) && scroll.value != 0) scroll.scrollTo(0) }
                                                     }).padding(horizontal = side).padding(top = if (page == ModemPage.CELLS) cellsTop else pageTop).bottomRoom(pageBottom)) {
                                                         // Why diagnostics are missing is only known for the live modem.
                                                         val problem = if (holding) null else services.modem.diagProblem
                                                         // Adjacent pages keep their reading until a swipe starts
                                                         // instead of redrawing four times a second (root), and drop
                                                         // it with its session (a closed log's tracks).
-                                                        val live = inView || pager.isScrollInProgress
+                                                        val live = inView || own.isScrollInProgress
                                                         val kept = remember(pagesFrom) { arrayOfNulls<Any>(3) }
                                                         if (live || kept[0] == null) {
                                                             kept[0] = sim
@@ -988,7 +1053,7 @@ private fun ModemPage(
                                                                         link = diag?.callLink?.takeIf { ours }, registered = registered,
                                                                     )
                                                                 } else {
-                                                                    RachPage(mine.filter { it.nr == null }, call, diag?.rtpDown?.takeIf { ours }, diag?.rtpUp?.takeIf { ours }, false, diag?.speech?.takeIf { ours }, diag?.callLink?.takeIf { ours }, registered)
+                                                                    RachPage(mine.filter { it.nr == null }, call, diag?.rtpDown?.takeIf { ours }, diag?.rtpUp?.takeIf { ours }, false, diag?.speech?.takeIf { ours }, diag?.callLink?.takeIf { ours }, registered, diag?.lteRrcState)
                                                                 }
                                                             }
                                                             ModemPage.SESSIONS -> when {
@@ -1009,7 +1074,7 @@ private fun ModemPage(
                                                                 if (shown.primary?.cell?.rat == Rat.GSM) GsmConfigPage(shown, gsmCells[shown.sim.slot])
                                                                 else ConfigPage(
                                                                     shown, agreed, androidSides[shown.sim.slot]?.network, capabilityBands[shown.sim.slot],
-                                                                    signalled = state.source == SourceKind.QUALCOMM || state.source == SourceKind.SHANNON || state.source == SourceKind.MEDIATEK,
+                                                                    signalled = state.source?.rooted == true,
                                                                     vendor = shown.primary?.cell?.let(com.efira.app.modem.VendorTracker::keyOf)?.let(enbVendors::get),
                                                                     frame = nrFrames[shown.sim.slot],
                                                                 )
@@ -1022,6 +1087,9 @@ private fun ModemPage(
                                                                 // Mobile traffic and Android's link estimate.
                                                                 state.source == SourceKind.ANDROID -> ShellDataPage(null, rates = androidSides[shown.sim.slot]?.rates)
                                                                 shown.primary?.cell?.rat == Rat.GSM -> GprsDataPage(shown, gsmCells[shown.sim.slot], problem)
+                                                                shown.primary?.cell?.rat == Rat.WCDMA -> WcdmaDataPage(shown, past, problem, next, umtsCells[shown.sim.slot])
+                                                                shown.primary?.cell?.rat == Rat.CDMA -> CdmaDataPage(shown, problem)
+                                                                shown.primary?.cell?.rat == Rat.EVDO -> EvdoDataPage(shown, problem)
                                                                 else -> DataMetricsPage(shown, past, problem, next)
                                                             }
                                                             // The GNSS receiver runs only while its page is on screen.
@@ -1030,11 +1098,16 @@ private fun ModemPage(
                                                                 val serving = shown.primary?.cell?.takeIf { it.rat == Rat.LTE && it.arfcn != null && it.pci != null }
                                                                 SiteCarriersPage(serving?.let { siteCarriers[BroadcastTracker.key(shown.sim.slot, it.arfcn!!, it.pci!!)] }.orEmpty(), serving?.arfcn)
                                                             }
-                                                            ModemPage.DEDICATED -> if (shown.primary?.cell?.rat == Rat.GSM) GsmDedicatedPage(shown, gsmCells[shown.sim.slot])
-                                                            else if (shown.primary?.cell?.rat == Rat.WCDMA) WcdmaDedicatedPage(shown, umtsCells[shown.sim.slot]) else {
-                                                                val serving = shown.primary?.cell
-                                                                val known = if (serving?.arfcn != null && serving.pci != null) uplinkPrefixes[BroadcastTracker.key(shown.sim.slot, serving.arfcn, serving.pci)] else null
-                                                                DedicatedPage(shown, past, problem, known, next)
+                                                            ModemPage.DEDICATED -> when (shown.primary?.cell?.rat) {
+                                                                Rat.GSM -> GsmDedicatedPage(shown, gsmCells[shown.sim.slot])
+                                                                Rat.WCDMA -> WcdmaDedicatedPage(shown, umtsCells[shown.sim.slot])
+                                                                Rat.CDMA -> CdmaDedicatedPage(shown)
+                                                                Rat.EVDO -> EvdoDedicatedPage(shown)
+                                                                else -> {
+                                                                    val serving = shown.primary?.cell
+                                                                    val known = if (serving?.arfcn != null && serving.pci != null) uplinkPrefixes[BroadcastTracker.key(shown.sim.slot, serving.arfcn, serving.pci)] else null
+                                                                    DedicatedPage(shown, past, problem, known, next)
+                                                                }
                                                             }
                                                             // Without a serving cell: the reason, and the cells heard while searching.
                                                             // Keyed by having a cell, so the side fading out keeps its own reading.
@@ -1074,28 +1147,33 @@ private fun ModemPage(
                                                     }
                                                 }
                                             } } }
-                                        if (pinned) {
+                                        if (left != null) {
                                             val line = colors.border
                                             Box(
-                                                Modifier.modemColumn(columns).fillMaxHeight().roomAbove { head.panelHeight }.underPanel(head).drawBehind {
+                                                Modifier.modemColumn(columns).fillMaxHeight().then(if (columns.panelBeside) Modifier.roomAbove { head.panelHeight }.underPanel(head) else Modifier).clipToBounds().drawBehind {
                                                     // The border to the pages, as Efira Viewer's; from under the panel's corners down.
                                                     val stroke = 1.dp.toPx()
                                                     drawRect(line, Offset(size.width - stroke, UNDER_PANEL.toPx()), Size(stroke, size.height))
                                                 },
                                             ) {
-                                                ModemSized(scale, custom, taStepM, chartSpan) { PageFrame(-1, ModemPage.CELLS) }
+                                                ModemSized(scale, custom, taStepM, chartSpan) {
+                                                    HorizontalPager(
+                                                        left, Modifier.fillMaxSize(), beyondViewportPageCount = sidePages,
+                                                        key = { leftPaged.getOrElse(it) { ModemPage.CELLS } }, overscrollEffect = androidx.compose.foundation.rememberOverscrollEffect(),
+                                                    ) { index -> PageFrame(index, leftPaged.getOrElse(index) { ModemPage.CELLS }, inLeft = true) }
+                                                }
                                             }
                                         }
                                         Box(Modifier.weight(1f).fillMaxHeight().then(if (pinned) Modifier.clipToBounds() else Modifier.underPanel(head))) {
                                             ModemSized(scale, custom, taStepM, chartSpan) {
                                                 HorizontalPager(
                                                     pager, Modifier.fillMaxSize(), pageSize = if (pinned) columns.pageSize else PageSize.Fill,
-                                                    beyondViewportPageCount = sidePages, key = { paged.getOrElse(it) { ModemPage.CELLS } },
+                                                    beyondViewportPageCount = sidePages, key = { paged.getOrElse(it) { ModemPage.CELLS } }, overscrollEffect = androidx.compose.foundation.rememberOverscrollEffect(),
                                                 ) { index -> PageFrame(index, paged.getOrElse(index) { ModemPage.CELLS }) }
                                             }
                                         }
                                     }
-                                    val pageDots = PageDots(paged.size, pager, pageSetOf(state.source, sim, l1), state.source, l1, span = columns.columns)
+                                    val pageDots = PageDots(pages, pager, paged, pageSetOf(state.source, sim, l1), state.source, l1, span = columns.columns, beside = left)
                                     SideEffect { dots = pageDots }
                                     DisposableEffect(Unit) { onDispose { dots = null } }
                                 }
@@ -1107,7 +1185,7 @@ private fun ModemPage(
             // Beside the pages (WideColumns): one map page in the map's column, widening over the window as the map section
             // opens and back; it fades with the page's map column when another section comes.
             if (mapHost != null && mapBeside && (mapThere || nav.section == ModemSection.MAP)) {
-                Box(Modifier.fillMaxSize().mapRegion(columns) { mapExpand.value }.graphicsLayer { alpha = if (nav.section == ModemSection.MAP) 1f else mapAlpha.value }) {
+                Box(Modifier.fillMaxSize().mapRegion(columns) { mapExpand.value }.graphicsLayer { alpha = if (nav.section == ModemSection.MAP) 1f else mapSeen() }) {
                     MapPage(mapHost, embedded = nav.section != ModemSection.MAP)
                 }
             }
@@ -1123,20 +1201,21 @@ private fun ModemPage(
                 }
                 NewestArrow(
                     listArrows, it.pager, Modifier.align(Alignment.BottomEnd).padding(end = ARROW_END, bottom = overBar + ARROW_RISE).offset { IntOffset(0, -barRoom.value.roundToPx()) },
-                    span = it.span,
+                    span = it.span, beside = it.beside, rise = { end -> clearOfDots(end, columns.width, it.pages.size) },
                 ) { left -> columns.mapPx(this) + (columns.pagerPx(this) / columns.columnsShown.floatValue * left).roundToInt() }
             }
             val barModifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 12.dp)
                 .padding(bottom = overBar)
+                .onGloballyPositioned { if (it.size.width > 0) barsEnd = (it.positionInRoot().x + it.size.width).toInt() }
                 // Not the shot's own layout (ui/shot)
                 .onSizeChanged {
                     barNow = it.height
                     if (!inShot()) barHeight = with(density) { it.height.toDp() }
                 }
                 .then(com.efira.app.ui.shot.popupColumn(overBar))
-            Column(barModifier) {
+            Column(barModifier, horizontalAlignment = Alignment.CenterHorizontally) {
                 // Each bar's room opens and closes with it, so bars above don't jump; a stashed bar leaves a tab.
                 val place = StashPlace(
                     scope, stashes,
@@ -1149,6 +1228,7 @@ private fun ModemPage(
                 AnimatedVisibility(scriptShown, com.efira.app.ui.shot.shotPopup(com.efira.app.ui.shot.ShotPopup.SCRIPT), enter = POPUP_ENTER, exit = POPUP_EXIT) {
                     StashedPopup(
                         scriptStash, scriptShown, place, stringResource(R.string.popup_back, stringResource(R.string.script_title)), R.drawable.ic_task_daily,
+                        pulls = true,
                         hidden = { scriptPopup.fold < 1f },
                         inPlace = com.efira.app.ui.shot.keptInShot(com.efira.app.ui.shot.ShotPopup.SCRIPT),
                         tint = { com.efira.app.ui.speedtest.scriptTint(services) },
@@ -1168,6 +1248,7 @@ private fun ModemPage(
                 AnimatedVisibility(speedShown, com.efira.app.ui.shot.shotPopup(com.efira.app.ui.shot.ShotPopup.SPEED_TEST), enter = POPUP_ENTER, exit = POPUP_EXIT) {
                     StashedPopup(
                         speedStash, speedShown, place, stringResource(R.string.popup_back, stringResource(R.string.speed_title)), R.drawable.ic_speed,
+                        pulls = true,
                         hidden = { speedFold < 1f },
                         inPlace = com.efira.app.ui.shot.keptInShot(com.efira.app.ui.shot.ShotPopup.SPEED_TEST),
                         tint = { com.efira.app.ui.speedtest.speedTint(services) },
@@ -1320,7 +1401,7 @@ private fun ModemPage(
                     nav.mapBare = false
                 }
             }
-            AnimatedVisibility(car.on, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
+            AnimatedVisibility(car.on, Modifier.acrossSides(), enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
                 CarMode(
                     services, car, state, sims,
                     picked = simSlot,
@@ -1368,7 +1449,7 @@ private fun ModemPage(
                     ModemService.exit(context)
                 }
             }
-            AnimatedVisibility(accessPage, enter = fadeIn(), exit = fadeOut(tween(260)) + slideOutVertically(tween(320)) { it / 12 }) {
+            AnimatedVisibility(accessPage, Modifier.acrossSides(), enter = fadeIn(), exit = fadeOut(tween(260)) + slideOutVertically(tween(320)) { it / 12 }) {
                 ModemAccessPage(services) {
                     services.settings.modemAccessShown.set(true)
                     accessPage = false
@@ -1514,10 +1595,15 @@ internal fun ColumnScope.ReplayBars(
     logName: Boolean = false,
 ) {
     val lastOpening = remember { FloatArray(1) }
+    val lastRaw = remember { BooleanArray(1) }
     val lastShown = remember { arrayOfNulls<Cursor>(1) }
-    if (opening != null) lastOpening[0] = opening
+    val raw by player.loadingRaw.collectAsStateWithLifecycle()
+    if (opening != null) {
+        lastOpening[0] = opening
+        lastRaw[0] = raw
+    }
     if (cursor != null) lastShown[0] = cursor
-    AnimatedVisibility(opening != null, com.efira.app.ui.shot.shotPopup(com.efira.app.ui.shot.ShotPopup.NEVER), enter = BAR_ENTER, exit = BAR_EXIT) { Gapped { LoadingBar(opening ?: lastOpening[0]) } }
+    AnimatedVisibility(opening != null, com.efira.app.ui.shot.shotPopup(com.efira.app.ui.shot.ShotPopup.NEVER), enter = BAR_ENTER, exit = BAR_EXIT) { Gapped { LoadingBar(opening ?: lastOpening[0], raw = if (opening != null) raw else lastRaw[0], onStop = { player.stopLoading() }) } }
     val shown = opening == null && cursor != null
     AnimatedVisibility(shown, com.efira.app.ui.shot.shotPopup(com.efira.app.ui.shot.ShotPopup.REPLAY), enter = POPUP_ENTER, exit = POPUP_EXIT) {
         // The cursor holds its session (an 8-hour log is ~150 MB of heap): dropped once the bar has gone.
@@ -1527,6 +1613,8 @@ internal fun ColumnScope.ReplayBars(
             stash, shown, place, stringResource(R.string.popup_back, stringResource(R.string.modem_replay_timeline)),
             if ((cursor ?: lastShown[0])?.log != null) R.drawable.ic_folder else R.drawable.ic_lock,
             tint = { if (cursor?.playing == true) appColors.primary else Color.Transparent },
+            // The longer its timeline, the finer it is to scrub.
+            most = Dp.Unspecified,
             inPlace = com.efira.app.ui.shot.keptInShot(com.efira.app.ui.shot.ShotPopup.REPLAY),
         ) {
             (cursor ?: lastShown[0])?.let { ReplayBar(it, revision, player, services, logName = logName) }
@@ -1603,6 +1691,8 @@ internal fun sourceTitle(source: SourceKind?): String = when (source) {
     SourceKind.QUALCOMM -> stringResource(R.string.modem_source_qualcomm)
     SourceKind.SHANNON -> stringResource(R.string.modem_source_shannon)
     SourceKind.MEDIATEK -> stringResource(R.string.modem_source_mediatek)
+    SourceKind.UNISOC -> stringResource(R.string.modem_source_unisoc)
+    SourceKind.RECORDED -> stringResource(R.string.modem_source_recorded)
     SourceKind.SCRIPT -> stringResource(R.string.modem_source_script)
     SourceKind.SHIZUKU -> stringResource(R.string.modem_source_shizuku)
     else -> stringResource(R.string.modem_source_android)
@@ -1625,6 +1715,8 @@ private fun TopBar(
     onSim: (Int) -> Unit,
     /** What IMS voice is registered over (VoLTE…), after the network; null leaves it out. */
     voice: String?,
+    /** Served from a satellite: a satellite before the network type. */
+    satellite: Boolean,
     /** With no service: when the SIM last had a serving cell. */
     noServiceSince: Long?,
     /** Held or in a log: the moment the age is measured to. Live (null), it counts up to now. */
@@ -1642,7 +1734,7 @@ private fun TopBar(
     val title = sim?.let { modeTitle(it, source, gsm) }
     val read = sims.map { it.sim.slot }
     TitleBar(
-        title?.mode, title?.aggregation, sim?.sim?.limited == true, sim?.let(::networkName), voice, remember(read) { read }, picked, onSim,
+        title?.mode, title?.aggregation, sim?.sim?.limited == true, sim?.let(::networkName), voice, satellite, remember(read) { read }, picked, onSim,
         noServiceSince, noServiceAt, unserved, onOptions, onMore, held, lock?.held, lock?.onClick, modifier,
     )
 }
@@ -1655,6 +1747,7 @@ private fun TitleBar(
     limited: Boolean,
     network: String?,
     voice: String?,
+    satellite: Boolean,
     slots: List<Int>,
     picked: Int,
     onSim: (Int) -> Unit,
@@ -1719,7 +1812,10 @@ private fun TitleBar(
                     if (lost) {
                         Text(stringResource(R.string.modem_no_service_title), style = AppType.xxl, color = colors.destructive, maxLines = 1)
                     } else {
-                        Text(text, style = AppType.xxl, color = colors.foreground, maxLines = 1)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            SatelliteMark(satellite, 21.dp)
+                            Text(text, style = AppType.xxl, color = colors.foreground, maxLines = 1)
+                        }
                     }
                 }
             },
@@ -1773,9 +1869,16 @@ private const val STALE_FADE_MS = 600
 
 internal class ModeTitle(val mode: String, val aggregation: String?)
 
-/** The known operator for the PLMN, else the carrier name, else "MCC / MNC". */
+/**
+ * The known operator for the PLMN, else the carrier name, else the serving network's name by its PLMN (a log read from
+ * the modem names no carrier; the table loads with the cell files, until then the digits), else "MCC / MNC".
+ */
 internal fun networkName(sim: ResolvedSim): String? = sim.operator?.title ?: sim.sim.carrier.ifEmpty { null }
-    ?: sim.primary?.cell?.let { cell -> if (cell.mcc != null && cell.mnc != null) "${cell.mcc} / ${cell.mnc}" else null }
+    ?: sim.primary?.cell?.let { cell ->
+        val mcc = cell.mcc
+        val mnc = cell.mnc
+        if (mcc == null || mnc == null) null else com.efira.app.modem.PlmnNames.ready?.network(mcc, mnc) ?: "$mcc / $mnc"
+    }
 
 /**
  * The mode and current aggregation, e.g. "LTE 3xCA". NSA counts its two cell groups separately, NR first:
@@ -1809,7 +1912,12 @@ internal fun modeTitle(sim: ResolvedSim, source: SourceKind?, gsm: GsmCellInfo? 
             val nrText = if (source == SourceKind.ANDROID && nr < 2 && split == null) "?" else "$nr"
             ModeTitle("NR-NSA", if (lte >= 2 || nr >= 2) "$nrText+${lte}CA" else null)
         }
-        sim.primary?.cell?.rat == Rat.LTE -> ModeTitle("LTE", maxOf(carrierCount(sim, Rat.LTE), told).takeIf { it >= 2 }?.let { "${it}xCA" })
+        sim.primary?.cell?.rat == Rat.LTE -> when {
+            nbiotActive(sim) -> ModeTitle("NB-IoT", sim.sim.diag?.nbiot?.operationMode?.let(::shortNbiotOpMode))
+            sim.sim.diag?.carriers?.any { it.ceMode != null || it.dlRepetitions != null } == true ->
+                ModeTitle("LTE-M", sim.sim.diag.carriers.firstNotNullOfOrNull { it.ceMode }?.let { "CE $it" })
+            else -> ModeTitle("LTE", maxOf(carrierCount(sim, Rat.LTE), told).takeIf { it >= 2 }?.let { "${it}xCA" })
+        }
         mode == NetworkMode.GSM -> ModeTitle(gsmTitle(sim.sim, gsm), null)
         else -> ModeTitle(plainModeTitle(mode), null)
     }
@@ -1822,6 +1930,8 @@ private fun plainModeTitle(mode: NetworkMode): String = when (mode) {
     NetworkMode.LTE, NetworkMode.LTE_CA -> "LTE"
     NetworkMode.NR_NSA -> "NR-NSA"
     NetworkMode.NR_SA -> "NR-SA"
+    NetworkMode.CDMA -> "CDMA"
+    NetworkMode.EVDO -> "1xEV"
 }
 
 /**
@@ -1858,7 +1968,7 @@ internal fun MoreMenu(
         androidx.compose.animation.AnimatedVisibility(
             visible,
             // Long menus (the map's layers with files) scroll above the floating bar instead of under it.
-            Modifier.align(Alignment.TopEnd).offset { IntOffset(-endRoom(), 0) }.padding(top = top, end = 12.dp).windowInsetsPadding(WindowInsets.navigationBars).padding(bottom = 56.dp),
+            Modifier.align(Alignment.TopEnd).offset { IntOffset(-endRoom(), 0) }.padding(top = top, end = 12.dp).windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).padding(bottom = 56.dp),
             enter = androidx.compose.animation.scaleIn(androidx.compose.animation.core.tween(100), initialScale = 0.95f, transformOrigin = androidx.compose.ui.graphics.TransformOrigin(1f, 0f)) +
                 androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(100)) +
                 androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(100)) { with(density) { -8.dp.roundToPx() } },
@@ -1868,8 +1978,7 @@ internal fun MoreMenu(
         ) {
             com.efira.app.ui.components.GlassBox(colors.glassSheet, RoundedCornerShape(10.dp), shadow = 8.dp) {
                 Column(
-                    Modifier.animateContentSize(androidx.compose.animation.core.tween(220)).widthIn(min = 200.dp).verticalScroll(rememberScrollState()).padding(4.dp)
-                        .width(androidx.compose.foundation.layout.IntrinsicSize.Max),
+                    Modifier.clipToBounds().menuSize().widthIn(min = 200.dp).verticalScroll(rememberScrollState()).padding(4.dp),
                     content = content,
                 )
             }
@@ -1963,9 +2072,13 @@ internal fun ServingPanel(sim: ResolvedSim, primary: ResolvedCell, modifier: Mod
                         ink = LocalHighlights.current.at(HighlightPlace.PANEL).marked(null, bandKey(leg ?: anchor)),
                     )
                     Cell(ids.areaLabel(anchor.rat), hideId(anchor.tac?.let { ids.area(anchor.rat, it) }), 1.3f, hides)
+                    // A Starlink satellite's cell names the satellite and a beam of it (Satellite.starlink), in decimal.
+                    val beam = com.efira.app.modem.Satellite.starlink(anchor)
+                    val identity = if (beam != null) "${beam.satellite} / ${beam.beam}"
+                    else anchor.cellId?.let { if (anchor.rat == Rat.NR) nci.write(it, anchor.mcc, anchor.mnc) else ids.cell(anchor.rat, it) }
                     Cell(
-                        if (anchor.rat == Rat.NR) nci.title else ids.cellLabel(anchor.rat),
-                        hideId(anchor.cellId?.let { if (anchor.rat == Rat.NR) nci.write(it, anchor.mcc, anchor.mnc) else ids.cell(anchor.rat, it) }),
+                        if (beam != null) "Sat / Beam" else if (anchor.rat == Rat.NR) nci.title else ids.cellLabel(anchor.rat),
+                        hideId(identity),
                         1.1f,
                         hides, // Efira
                     )
@@ -1991,7 +2104,7 @@ private fun FileStationRow(file: com.efira.app.modem.FileMatch, azimuth: Azimuth
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        com.efira.app.ui.files.FileMark(com.efira.app.ui.files.fileColor(file.site.operator), hollow = fileLegacy(file), size = 16.dp)
+        com.efira.app.ui.files.FileMark(file.site, size = 16.dp)
         val parts = listOfNotNull(hideId(fileCellName(file)), azimuth?.let(::azimuthText))
         // One text, not two weighted ones, which would leave a gap at the row's end and push the distance inward.
         Text(
@@ -2002,16 +2115,18 @@ private fun FileStationRow(file: com.efira.app.modem.FileMatch, azimuth: Azimuth
             },
             style = AppType.smSemibold, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
         )
-        file.distanceM?.let { Text(distanceText(it), style = AppType.number, color = colors.foreground) }
+        distanceText(file)?.let { Text(it, style = AppType.number, color = colors.foreground) }
         if (open != null) AppIcon(R.drawable.ic_arrow_right, tint = colors.mutedForeground, size = 16.dp)
     }
 }
 
-/** True for a site with only 2G and 3G. */
-private fun fileLegacy(file: com.efira.app.modem.FileMatch): Boolean = file.site.techs and com.efira.app.core.CellTech.LEGACY.inv() == 0
-
-/** The cell's own name in the file, when it differs from the site's. */
-private fun fileCellName(file: com.efira.app.modem.FileMatch): String? = file.cell.name.takeIf { it.isNotEmpty() && it != file.site.name }
+/** The cell's own name in the file, without the site's in front of it («SITE_0001_L18» of SITE_0001 is «L18»); none if it is the site's. */
+private fun fileCellName(file: com.efira.app.modem.FileMatch): String? {
+    val name = file.cell.name
+    val site = file.site.name
+    val own = if (name.length > site.length && name.startsWith(site) && !name[site.length].isLetterOrDigit()) name.substring(site.length).trimStart { !it.isLetterOrDigit() } else name
+    return own.takeIf { it.isNotEmpty() && it != site }
+}
 
 /** Opens a file-named cell's site on the modem map; provided by MainScreen. */
 internal val LocalOpenFileSite = androidx.compose.runtime.staticCompositionLocalOf<((com.efira.app.modem.FileMatch) -> Unit)?> { null }
@@ -2039,6 +2154,8 @@ private fun CellsPage(
         cell.rat == Rat.LTE -> LteHead(sim, cell)
         cell.rat == Rat.GSM -> GsmHead(sim, cell, gsm)
         cell.rat == Rat.WCDMA -> WcdmaHead(sim, cell, umts)
+        cell.rat == Rat.CDMA -> CdmaHead(sim, cell)
+        cell.rat == Rat.EVDO -> EvdoHead(sim, cell)
         else -> Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val band = cell.bandName
             val frequency = band?.let { bandFrequency(it) }
@@ -2054,7 +2171,7 @@ private fun CellsPage(
     val most = LocalTableRows.current
     // Whether something sits above a table's heading: the head for the first table, the previous table after.
     var under = cell != null && !headless
-    for (rat in listOf(Rat.NR, Rat.LTE, Rat.WCDMA, Rat.GSM)) {
+    for (rat in listOf(Rat.NR, Rat.LTE, Rat.WCDMA, Rat.EVDO, Rat.CDMA, Rat.GSM)) {
         val rows = fewest(all.filter { it.cell.rat == rat }, most.of(rat, standalone = cell?.rat == Rat.NR))
         if (rows.isEmpty()) continue
         PageHeading("${rat.label} Cell Table", under)
@@ -2073,6 +2190,7 @@ private fun CellsPage(
         val press = onLock?.takeIf { rat == Rat.LTE || rat == Rat.NR }?.let { menu -> { cell: RadioCell, bounds: Rect -> menu(rat, cell, bounds, lockable) } }
         CellTable(rat, rows, held, press, c1c2, pscell)
         if (rat == Rat.GSM) sim.sim.diag?.gsm?.channels?.takeIf { it.isNotEmpty() }?.let { GsmChannelsTable(it, cell?.mcc) }
+        if (rat == Rat.GSM) sim.sim.diag?.gsm?.frequencies?.takeIf { it.size > 1 }?.let { GsmFrequencyTable(it, cell?.mcc) }
     }
     if (sim.neighbours.isEmpty()) {
         Text(stringResource(R.string.modem_no_neighbours_text), style = AppType.xs, color = colors.mutedForeground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
@@ -2115,7 +2233,7 @@ private fun LteHead(sim: ResolvedSim, cell: RadioCell) {
                 far?.let { withStyle(quiet) { append("  $it") } }
             }
         },
-        toStation = primary?.file?.distanceM?.let { distanceText(it) },
+        toStation = primary?.file?.let { distanceText(it) },
     )
     when (LocalCellsHead.current) {
         CellsHead.CENTRED -> LteHeadLines(head, wide = false)
@@ -2207,12 +2325,13 @@ private fun HeadLines(lines: List<HeadRow>, wide: Boolean) {
 private fun WcdmaHead(sim: ResolvedSim, cell: RadioCell, umts: com.efira.app.modem.UmtsCellInfo?) {
     val wcdma = sim.sim.diag?.wcdma
     val power = wcdma?.txPower
-    val uplink = cell.arfcn?.let { com.efira.app.modem.qc.wcdmaUplinkForDownlink(it) }
+    val rssi = cell.rssi ?: wcdma?.rssi
+    val uplink = wcdma?.cell?.ulUarfcn ?: cell.arfcn?.let { com.efira.app.modem.qc.wcdmaUplinkForDownlink(it) }
     val lines = listOf(
         HeadRow("3GPP Band") { HeadText(cell.bandName?.let { AnnotatedString(bandLabel(it)) }) },
         HeadRow("RRC State") { HeadText((wcdma?.rrcState ?: umts?.rrcState)?.let(::AnnotatedString)) },
         HeadRow("UARFCN DL/UL", 2) { column -> HeadText((if (column == 0) cell.arfcn else uplink)?.let { AnnotatedString(it.toString()) }) },
-        HeadRow("Carrier RSSI") { LevelBar(Level.RSSI, cell.rssi, cell.rssi?.let { "${level(it)} dBm" }, HeadBar, Rat.WCDMA) },
+        HeadRow("Carrier RSSI") { LevelBar(Level.RSSI, rssi, rssi?.let { "${level(it)} dBm" }, HeadBar, Rat.WCDMA) },
         HeadRow("UE TxPower") { LevelBar(Level.TX_POWER, power, power?.let { "${level(it)} dBm" }, HeadBar, Rat.WCDMA) },
         HeadRow("UL Interference") { HeadText(umts?.ulInterference?.let { AnnotatedString("$it dBm".replace('-', '−')) }) },
         HeadRow("Uu SIR") { HeadText(wcdma?.sir?.let { AnnotatedString("${trim(it)} dB") }) },
@@ -2251,6 +2370,51 @@ private fun GsmHead(sim: ResolvedSim, cell: RadioCell, broadcast: GsmCellInfo?) 
             LevelBar(Level.RXQUAL, quality?.toDouble(), quality?.toString(), HeadBar, Rat.GSM)
         },
         HeadRow("RLT Current/Max", 2) { column -> HeadText(number(if (column == 0) dedicated?.radioLinkCounter else limit)) },
+    )
+    HeadLines(lines, wide = LocalCellsHead.current == CellsHead.WIDE)
+}
+
+@Composable
+private fun CdmaHead(sim: ResolvedSim, cell: RadioCell) {
+    val cdma = sim.sim.diag?.cdma
+    val band = cdma?.band ?: cell.band
+    val ch = cdma?.channel ?: cell.arfcn
+    val freq = if (band != null && ch != null) com.efira.app.modem.qc.cdmaDownlinkMhz(band, ch)?.let { "${mhzTenths(it)} MHz" } else null
+    val rssi = cdma?.rssi ?: cell.rssi
+    val ecio = cdma?.ecio ?: cell.rsrq
+    val lines = listOf(
+        HeadRow("Band Class") { HeadText(band?.let { b -> AnnotatedString(listOfNotNull("BC$b", com.efira.app.modem.qc.cdmaBandFrequency(b)).joinToString(" · ")) }) },
+        HeadRow("Ch / Freq DL") { HeadText(ch?.let { AnnotatedString(listOfNotNull(it.toString(), freq).joinToString(" / ")) }) },
+        HeadRow("Searcher State") { HeadText(cdma?.state?.let(::AnnotatedString)) },
+        HeadRow("Carrier RSSI") { LevelBar(Level.RSSI, rssi, rssi?.let { "${level(it)} dBm" }, HeadBar, Rat.CDMA) },
+        HeadRow("Ec/Io") { LevelBar(Level.ECN0, ecio, ecio?.let { "${level(it)} dB" }, HeadBar, Rat.CDMA) },
+        HeadRow("UE TxPower") { LevelBar(Level.TX_POWER, cdma?.txPower, cdma?.txPower?.let { "${level(it)} dBm" }, HeadBar, Rat.CDMA) },
+        HeadRow("Forward FER") { LevelBar(Level.BLER, cdma?.fer, cdma?.fer?.let { "${trim(it)} %" }, HeadBar, Rat.CDMA) },
+    )
+    HeadLines(lines, wide = LocalCellsHead.current == CellsHead.WIDE)
+}
+
+@Composable
+private fun EvdoHead(sim: ResolvedSim, cell: RadioCell) {
+    val evdo = sim.sim.diag?.evdo
+    val band = evdo?.band ?: cell.band
+    val ch = evdo?.channel ?: cell.arfcn
+    val freq = if (band != null && ch != null) com.efira.app.modem.qc.cdmaDownlinkMhz(band, ch)?.let { "${mhzTenths(it)} MHz" } else null
+    val rssi = evdo?.rssi ?: cell.rssi
+    val ecio = evdo?.ecio ?: cell.rsrq
+    val sinr = evdo?.sinr ?: cell.sinr
+    val lines = listOf(
+        HeadRow("Band Class") { HeadText(band?.let { b -> AnnotatedString(listOfNotNull("BC$b", com.efira.app.modem.qc.cdmaBandFrequency(b)).joinToString(" · ")) }) },
+        HeadRow("Ch / Freq DL") { HeadText(ch?.let { AnnotatedString(listOfNotNull(it.toString(), freq).joinToString(" / ")) }) },
+        HeadRow("AT / Session") { HeadText(listOfNotNull(evdo?.state, evdo?.sessionState).takeIf { it.isNotEmpty() }?.joinToString(" · ")?.let(::AnnotatedString)) },
+        HeadRow("Carrier RSSI") { LevelBar(Level.RSSI, rssi, rssi?.let { "${level(it)} dBm" }, HeadBar, Rat.EVDO) },
+        HeadRow("Ec/Io") { LevelBar(Level.ECN0, ecio, ecio?.let { "${level(it)} dB" }, HeadBar, Rat.EVDO) },
+        HeadRow("SINR") { LevelBar(Level.SINR, sinr, sinr?.let { "${level(it)} dB" }, HeadBar, Rat.EVDO) },
+        HeadRow("DRC / PER", 2) { col ->
+            if (col == 0) HeadText(evdo?.drc?.let { AnnotatedString("DRC $it") })
+            else LevelBar(Level.BLER, evdo?.per, evdo?.per?.let { "${trim(it)} %" }, HeadBar, Rat.EVDO)
+        },
+        HeadRow("UE TxPower") { LevelBar(Level.TX_POWER, evdo?.txPower, evdo?.txPower?.let { "${level(it)} dBm" }, HeadBar, Rat.EVDO) },
     )
     HeadLines(lines, wide = LocalCellsHead.current == CellsHead.WIDE)
 }
@@ -2428,8 +2592,8 @@ private fun CellTable(
     val pageTap = LocalPageTap.current
     // LTE: RSRP and RSRQ, plus SINR where measured (always for the serving cell, sometimes a neighbour). NR: RSRP, RSRQ
     // where known, SINR. WCDMA: Ec/No beside RSCP where available.
-    val withRsrq = rat == Rat.LTE || ((rat == Rat.NR || rat == Rat.WCDMA) && rows.any { it.cell.rsrq != null })
-    val withSinr = (rat == Rat.LTE || rat == Rat.NR) && rows.any { it.cell.sinr != null }
+    val withRsrq = rat == Rat.LTE || ((rat == Rat.NR || rat == Rat.WCDMA || rat == Rat.CDMA || rat == Rat.EVDO) && rows.any { it.cell.rsrq != null })
+    val withSinr = (rat == Rat.LTE || rat == Rat.NR || rat == Rat.EVDO) && rows.any { it.cell.sinr != null }
     val bars = 1 + (if (withRsrq) 1 else 0) + (if (withSinr) 1 else 0)
     val nr = rat == Rat.NR
     val withBeam = nr && rows.any { it.cell.beam != null }
@@ -2457,14 +2621,24 @@ private fun CellTable(
         if (!nr) Head(channelLabel(rat), CHANNEL_WEIGHT)
         Head(idLabel(rat), idWeight)
         if (withBeam) Head("Beam", BEAM_WEIGHT)
-        Head(if (rat == Rat.WCDMA) "RSCP" else if (rat == Rat.GSM) "RxLev" else "RSRP", levelWeight)
-        if (withRsrq) Head(if (rat == Rat.WCDMA) "Ec/No" else "RSRQ", levelWeight)
+        Head(
+            when (rat) {
+                Rat.WCDMA -> "RSCP"
+                Rat.GSM -> "RxLev"
+                Rat.CDMA, Rat.EVDO -> "RSSI"
+                else -> "RSRP"
+            },
+            levelWeight,
+        )
+        if (withRsrq) Head(if (rat == Rat.WCDMA) "Ec/No" else if (rat == Rat.CDMA || rat == Rat.EVDO) "Ec/Io" else "RSRQ", levelWeight)
         if (withSinr) Head("SINR", sinrWeight)
         if (c1c2.isNotEmpty()) {
             Head("C1", C_WEIGHT)
             Head("C2", C_WEIGHT)
         }
     }
+    // The town the phone is in, as near as the table can tell: the nearest file site's. The others say theirs.
+    val town = rows.mapNotNull { it.file }.filter { it.distanceM != null && it.site.address?.let(::townOf) != null }.minByOrNull { it.distanceM!! }?.site?.address?.let(::townOf)
     // In NSA the NR table has no serving cell of its own, so its first carrier (the NR leg) is its P.
     var primaryShown = rows.any { it.cell.role == CellRole.PRIMARY }
     Card {
@@ -2540,7 +2714,7 @@ private fun CellTable(
                     if (withBeam) Value(cell.beam?.toString(), BEAM_WEIGHT, ink, number)
                     val power = cell.rsrp ?: cell.rssi
                     LevelBar(levelOf(rat), power, power?.let(::level), Modifier.weight(levelWeight), rat)
-                    if (withRsrq) LevelBar(if (rat == Rat.WCDMA) Level.ECN0 else Level.RSRQ, cell.rsrq, cell.rsrq?.let(::level), Modifier.weight(levelWeight), rat)
+                    if (withRsrq) LevelBar(if (rat == Rat.WCDMA || rat == Rat.CDMA || rat == Rat.EVDO) Level.ECN0 else Level.RSRQ, cell.rsrq, cell.rsrq?.let(::level), Modifier.weight(levelWeight), rat)
                     if (withSinr) LevelBar(Level.SINR, cell.sinr, cell.sinr?.let { level(it) + if (cell.sinrReported) "*" else "" }, Modifier.weight(sinrWeight), rat)
                     if (c1c2.isNotEmpty()) {
                         val values = cell.arfcn?.let(c1c2::get)
@@ -2548,7 +2722,7 @@ private fun CellTable(
                         Value(values?.second?.toString(), C_WEIGHT, ink, number)
                     }
                 }
-                resolved.file?.let { FileStationLine(resolved, it, if (neighbour) ink else null) }
+                resolved.file?.let { FileStationLine(resolved, it, if (neighbour) ink else null, town) }
             }
         }
     }
@@ -2579,29 +2753,82 @@ private fun RowScope.LinkedId(text: String?, weight: Float, ink: Color, style: T
     }
 }
 
+/**
+ * A cell named by the person's file, under its row: the file's mark (hollow for a site of 2G and 3G only), the site's
+ * name and the cell's own, the site's address in the middle (its description where it has none), where the cell looks
+ * by the file and how far it is. The address goes on under its own start, without its town where that is [town].
+ */
 @Composable
-private fun FileStationLine(resolved: ResolvedCell, file: com.efira.app.modem.FileMatch, neighbourInk: Color?) {
+private fun FileStationLine(resolved: ResolvedCell, file: com.efira.app.modem.FileMatch, neighbourInk: Color?, town: String?) {
     val colors = appColors
     val ink = if (file.ambiguous) colors.mutedForeground else neighbourInk ?: colors.foreground.copy(alpha = 0.85f)
     val numbers = AppType.xs.copy(fontFeatureSettings = "tnum")
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Box(Modifier.width(ROLE_WIDTH), contentAlignment = Alignment.Center) {
+    val caption = hideCaption(siteCaption(file.site, town)?.let(::keepTogether))
+    // The mark, the azimuth and the distance stay on the first line.
+    val firstLine = with(LocalDensity.current) { AppType.xs.lineHeight.toDp() }
+    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(Modifier.width(ROLE_WIDTH).height(firstLine), contentAlignment = Alignment.Center) {
             Box(Modifier.alpha(if (neighbourInk != null) NEIGHBOUR_ICON_ALPHA else 1f)) {
-                com.efira.app.ui.files.FileMark(com.efira.app.ui.files.fileColor(file.site.operator), hollow = fileLegacy(file), size = 13.dp)
+                com.efira.app.ui.files.FileMark(file.site, size = 13.dp)
             }
         }
-        Text(
-            buildAnnotatedString {
-                withStyle(SpanStyle(fontWeight = FontWeight(600))) { append(hideId(file.site.name)) }
-                if (file.ambiguous) append(" ?")
-                hideId(fileCellName(file))?.let { name -> withStyle(SpanStyle(color = colors.mutedForeground)) { append("  $name") } }
-            },
-            style = AppType.xs, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
-        )
+        NameAndCaption(Modifier.weight(1f)) {
+            Text(
+                buildAnnotatedString {
+                    withStyle(SpanStyle(fontWeight = FontWeight(600))) { append(hideId(file.site.name)) }
+                    if (file.ambiguous) append(" ?")
+                    hideId(fileCellName(file))?.let { name -> withStyle(SpanStyle(color = colors.mutedForeground)) { append("  $name") } }
+                },
+                style = AppType.xs, color = ink, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
+            )
+            caption?.let { shown -> Text(shown, style = AppType.xs, color = colors.mutedForeground, maxLines = STATION_LINES, overflow = TextOverflow.Ellipsis) }
+        }
         FitText(resolved.azimuth?.let(::azimuthText).orEmpty(), numbers, colors.mutedForeground, Modifier.width(AZIMUTH_WIDTH), TextAlign.End)
-        FitText(file.distanceM?.let { distanceText(it) }.orEmpty(), numbers, colors.mutedForeground, Modifier.width(DISTANCE_WIDTH), TextAlign.End)
+        FitText(distanceText(file).orEmpty(), numbers, colors.mutedForeground, Modifier.width(DISTANCE_WIDTH), TextAlign.End)
     }
 }
+
+/**
+ * A name and, [ADDRESS_GAP] after it, a caption that goes on under its own start: the name takes what it needs up to
+ * [NAME_SHARE] of the width, the caption the rest. Without a caption the name has all of it.
+ */
+@Composable
+private fun NameAndCaption(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Layout(content, modifier) { parts, constraints ->
+        val width = constraints.maxWidth
+        val name = parts[0].measure(Constraints(maxWidth = if (parts.size > 1) (width * NAME_SHARE).roundToInt() else width))
+        val gap = ADDRESS_GAP.roundToPx()
+        val caption = parts.getOrNull(1)?.measure(Constraints(maxWidth = (width - name.width - gap).coerceAtLeast(0)))
+        layout(width, maxOf(name.height, caption?.height ?: 0)) {
+            name.place(0, 0)
+            caption?.place(name.width + gap, 0)
+        }
+    }
+}
+
+/**
+ * What the file says of a site under its cells: the address, without its town where that is [town], else the
+ * description.
+ */
+private fun siteCaption(site: com.efira.app.core.FileSite, town: String?): String? {
+    val address = site.address ?: return site.description
+    return if (town != null && townOf(address) == town) address.substringBeforeLast(',').trimEnd().ifEmpty { address } else address
+}
+
+/** An address's town: what follows its last comma, as most addresses are written. */
+private fun townOf(address: String): String? = address.substringAfterLast(',', "").trim().ifEmpty { null }
+
+/**
+ * An address that may go on under its own start: a house number stays with its street («Main Street, 11», «Hauptstraße
+ * 36») and a short prefix with the name it heads («St. Mary Road»), so neither is left alone at a line's end or start.
+ */
+private fun keepTogether(address: String): String =
+    address.replace(HOUSE_NUMBER, ",\u00A0").replace(NUMBER_AFTER, "\u00A0").replace(STREET_PREFIX, "$1\u00A0")
+
+private val HOUSE_NUMBER = Regex(""",\s+(?=\d)""")
+/** A number that ends its part of an address: «Hauptstraße 36», «Main Street 22a, …». */
+private val NUMBER_AFTER = Regex("""\s+(?=\d+[\p{L}\d/-]*(?:,|$))""")
+private val STREET_PREFIX = Regex("""(?<![\p{L}.])(\p{L}{1,6}\.)\s+""")
 
 /** "~" marks an estimated azimuth, as on the map. */
 private fun azimuthText(azimuth: Azimuth): String = (if (azimuth.estimated) "~" else "") + "${azimuth.degrees}°"
@@ -2620,6 +2847,12 @@ private const val BEAMS_FADE_MS = 220
 private const val LOCK_MARK_MS = 200
 /** A neighbour's operator icon, dimmed like its grey row. */
 private const val NEIGHBOUR_ICON_ALPHA = 0.7f
+/** The most lines a site's caption under its cell takes: a long street goes on under its own start, not cut. */
+private const val STATION_LINES = 3
+/** Between a site's name and its address: as two spaces. */
+private val ADDRESS_GAP = 7.dp
+/** The most of the line a site's name takes beside its address. */
+private const val NAME_SHARE = 0.55f
 /** Site line column widths for "~210°" and "28.9 km". */
 private val AZIMUTH_WIDTH = 38.dp
 private val DISTANCE_WIDTH = 54.dp
@@ -2663,6 +2896,7 @@ private fun levelOf(rat: Rat): Level = when (rat) {
     Rat.LTE, Rat.NR -> Level.RSRP
     Rat.WCDMA -> Level.RSCP
     Rat.GSM -> Level.RXLEV
+    Rat.CDMA, Rat.EVDO -> Level.RSSI
 }
 
 @Composable
@@ -2720,7 +2954,21 @@ private fun mhz(khz: Int): String = if (khz % 1000 == 0) (khz / 1000).toString()
 @Composable
 internal fun distanceText(metres: Double): String =
     if (metres < 1000) stringResource(R.string.modem_distance_m, metres.roundToInt())
-    else stringResource(R.string.modem_distance_km, NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }.format(metres / 1000))
+    else stringResource(R.string.modem_distance_km, kilometres(metres))
+
+/** The way to a file's site; «~» before it if the site's place is approximate. */
+@Composable
+internal fun distanceText(file: com.efira.app.modem.FileMatch): String? = file.distanceM?.let { (if (file.site.approximate) "~" else "") + distanceText(it) }
+
+/** The same for a text made outside composition. */
+internal fun distanceText(context: android.content.Context, file: com.efira.app.modem.FileMatch): String? =
+    file.distanceM?.let { (if (file.site.approximate) "~" else "") + distanceText(context, it) }
+
+internal fun distanceText(context: android.content.Context, metres: Double): String =
+    if (metres < 1000) context.getString(R.string.modem_distance_m, metres.roundToInt())
+    else context.getString(R.string.modem_distance_km, kilometres(metres))
+
+private fun kilometres(metres: Double): String = NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }.format(metres / 1000)
 
 /** "03" from "B3", "78" from "n78". */
 private fun bandNumber(band: String): String? = band.filter(Char::isDigit).toIntOrNull()?.let { "%02d".format(it) }
@@ -2729,8 +2977,12 @@ private fun bandNumber(band: String): String? = band.filter(Char::isDigit).toInt
  * A band's common frequency name: the map's names first, then that of the TS 36.101 / 38.101 band with the same number
  * (B20 and n20 are both 800).
  */
-internal fun bandFrequency(band: String): String? =
-    Bands.frequency(band) ?: band.filter(Char::isDigit).toIntOrNull()?.let(BAND_FREQUENCY::get)
+internal fun bandFrequency(band: String): String? {
+    if (band.startsWith("BC", ignoreCase = true)) {
+        return band.drop(2).toIntOrNull()?.let { com.efira.app.modem.qc.cdmaBandFrequency(it)?.removeSuffix(" MHz") }
+    }
+    return Bands.frequency(band) ?: band.filter(Char::isDigit).toIntOrNull()?.let(BAND_FREQUENCY::get)
+}
 
 private val BAND_FREQUENCY = mapOf(
     // LTE (3GPP TS 36.101), and NR where it shares the band number (TS 38.101-1); MHz, rounded as commonly named.
@@ -2764,12 +3016,14 @@ private fun channelLabel(rat: Rat): String = when (rat) {
     Rat.LTE -> "EARFCN"
     Rat.NR -> "ARFCN"
     Rat.WCDMA -> "UARFCN"
+    Rat.CDMA, Rat.EVDO -> "CH"
     Rat.GSM -> "ARFCN"
 }
 
 private fun idLabel(rat: Rat): String = when (rat) {
     Rat.LTE, Rat.NR -> "PCI"
     Rat.WCDMA -> "PSC"
+    Rat.CDMA, Rat.EVDO -> "PN"
     Rat.GSM -> "BSIC"
 }
 
@@ -2781,7 +3035,7 @@ private const val SPEED_THROW = 900f
 
 /**
  * The speed test bar grown into its page: one glass surface whose bounds go from the [bar]'s at [fold] 1 to full screen
- * at 0. The page, laid out at screen size with its top at the surface's top, fades in as the bar's content fades out.
+ * at 0, under the system's bars at the sides too ([bar] is in the sections' px, clear of them). The page, laid out at screen size with its top at the surface's top, fades in as the bar's content fades out.
  * Only a real finger folds it: a long screenshot scrolls the content like a finger and would otherwise pull the page
  * into its bar.
  */
@@ -2822,10 +3076,12 @@ private fun SpeedPage(
         }
     }
     val open = 1f - fold
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val left = sideInsets.getLeft(LocalDensity.current, androidx.compose.ui.platform.LocalLayoutDirection.current).toFloat()
+    BoxWithConstraints(Modifier.fillMaxSize().acrossSides()) {
         val full = Rect(0f, 0f, constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat())
         // If the bar was never laid out (page restored open), start from the bottom of the screen.
-        val from = if (bar.height > 0f) bar else Rect(full.width * 0.03f, full.height * 0.8f, full.width * 0.97f, full.height * 0.88f)
+        val half = minOf(full.width * 0.47f, with(LocalDensity.current) { POPUP_MOST.toPx() } / 2)
+        val from = if (bar.height > 0f) bar.translate(left, 0f) else Rect(full.width / 2 - half, full.height * 0.8f, full.width / 2 + half, full.height * 0.88f)
         val rect = androidx.compose.ui.geometry.lerp(from, full, open)
         val shape = RoundedCornerShape(androidx.compose.ui.unit.lerp(18.dp, 0.dp, open))
         val style = glassBetween(colors.glassControl, colors.glassPage, open)
@@ -2858,7 +3114,7 @@ private fun SpeedPage(
                         }
                         .graphicsLayer { alpha = pageAlpha },
                 ) {
-                    Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars)) { content() }
+                    Column(Modifier.fillMaxSize().clearOfSides().windowInsetsPadding(WindowInsets.statusBars)) { content() }
                 }
             }
             if (barAlpha > 0f) {

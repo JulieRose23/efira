@@ -6,6 +6,7 @@ import com.efira.app.modem.qc.NrRachTrigger
 import com.efira.app.modem.qc.NrRachTry
 import com.efira.app.modem.qc.RachAttemptEnd
 import com.efira.app.modem.qc.RachConfig
+import com.efira.app.modem.qc.RachDelay
 import com.efira.app.modem.qc.RachLogs
 import com.efira.app.modem.qc.RachMsg1
 import com.efira.app.modem.qc.RachMsg2
@@ -39,13 +40,14 @@ object MtkRach {
     const val CODE_MSG4 = 0x9122
     const val CODE_END = 0x9123
 
-    /** Dimensity only ([MtkAccess]): preamble and Msg3 as the L1 sent them, NR MAC start and attempts. */
+    /** Dimensity only ([MtkAccess]): preamble and Msg3 as the L1 sent them, NR MAC start and attempts, the delay. */
     const val CODE_MSG1 = 0x9124
     const val CODE_MSG3 = 0x9125
     const val CODE_NR_TRIGGER = 0x9126
     const val CODE_NR_TRY = 0x9127
+    const val CODE_DELAY = 0x9128
 
-    fun isRach(code: Int): Boolean = code in CODE_TRIGGER..CODE_NR_TRY
+    fun isRach(code: Int): Boolean = code in CODE_TRIGGER..CODE_DELAY
 
     /** Tracks one SIM's access across its messages, keeping what the end log needs from earlier steps. */
     class Builder {
@@ -182,6 +184,7 @@ object MtkRach {
                 raRnti = int("ra_rnti"), sentAt = tick(), answeredAt = int("rar_frame")?.let { frame -> int("rar_subframe")?.let { RadioTick(frame, it) } },
                 temporaryRnti = int("rnti"), timingAdvance = int("ta"), txPower = int("tx"), pci = int("pci"),
             )
+            CODE_DELAY -> int("ms")?.let { RachDelay(raw.number, raw.at, raw.sim, o.optBoolean("nr"), it) }
             else -> null
         }
     }

@@ -17,7 +17,8 @@ import com.efira.app.modem.qc.L3Message
  * The active downlink BWP is known only when no switch is possible: a reconfiguration starts on
  * firstActiveDownlinkBWP (RRC Setup on 0), and DCI or the inactivity timer can switch only to another configured BWP.
  * With a second BWP (vodafone.de n78 SA: a same-width power-saving one with PDCCH every 4th slot) or a timer it is
- * unknown. BWPs, with location and SCS for downlink and uplink, survive a handover.
+ * unknown here, and only the modem can tell ([com.efira.app.modem.qc.DiagNrCarrier.bwp]). BWPs, with location and SCS
+ * for downlink and uplink, survive a handover.
  *
  * Uplink ports (for [nrTxMode]) come from each uplink BWP's PUSCH and SRS: a codebook PUSCH uses the most ports among
  * the codebook set's SRS resources, a non-codebook one as many as its SRS set has resources. While BWPs disagree,
@@ -443,8 +444,9 @@ fun nrTxMode(layers: Double?, ports: Int?): String? = when {
 
 /**
  * Fills NR carriers from [CsiPorts]: CSI-RS ports; the band when the modem gave none (Qualcomm logs it only when the
- * carrier is configured); the active BWP when the modem does not report it (all but MediaTek); the BWP list; and an
- * uplink Tx mode from layers and PUSCH ports ([nrTxMode]) when the modem gives none (Shannon).
+ * carrier is configured); the active BWP when the modem does not report it (Shannon, and Qualcomm whose 0xB887 is
+ * before 3.11); the BWP list; and an uplink Tx mode from layers and PUSCH ports ([nrTxMode]) when the modem gives
+ * none (Shannon).
  *
  * In SA with NR RRC idle only a configuration matched by its cell counts (the released connection's, or a new one
  * whose RRC Setup named it before the reading caught up): a connection left without RRC Release (e.g. under a lock to

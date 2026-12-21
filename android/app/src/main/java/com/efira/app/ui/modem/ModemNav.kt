@@ -39,6 +39,9 @@ class ModemNav(section: ModemSection = ModemSection.MODEM) {
     /** The modem page leaves a column at the right to the map, which the host shows there in the modem section. */
     var mapBeside by mutableStateOf(false)
 
+    /** Where the floating bar ends, px from the window's left; set by the bar. 0: no bar. */
+    var barEnd by androidx.compose.runtime.mutableIntStateOf(0)
+
     companion object {
         val Saver: Saver<ModemNav, String> = Saver(save = { it.section.name }, restore = { name -> ModemNav(ModemSection.valueOf(name)) })
     }

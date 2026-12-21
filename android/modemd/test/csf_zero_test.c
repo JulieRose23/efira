@@ -83,6 +83,16 @@ int main(void) {
     report(0, 0);
     check("a zero alone", "0.0", "none");
     check("no report: the zero held", "0", "none");
+
+    /* Real B14E v142 Mode 3-0 (no PMI, single CW0) at rank 2 from an SD855: CW1 bits are 0 and must not report cqi1=0.
+     * */
+    feed(0xB14E, "8ea03f0013b404040073a9aabbaa99980000000000000000000000000000000000000000fa130000");
+    check("B14E v142 mode 3-0 rank 2", "9.0", "none");
+
+    /* Real B14E v163 Mode 3-1 (two codewords) at rank 2 from an X55: both codewords report. */
+    feed(0xB14E, "a3d4200014244e0300e4adb9cdba66668099b99a9975680000000000000000000000000068105b0000000000");
+    check("B14E v163 mode 3-1 rank 2", "12.0", "9.0");
+
     puts(failed ? "FAILED" : "all ok");
     return failed;
 }

@@ -1,6 +1,11 @@
 package com.efira.app.ui.modem
 
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -44,8 +49,10 @@ import com.efira.app.ui.theme.appColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -54,12 +61,17 @@ import java.util.Date
 import java.util.Locale
 
 /** A part of [session] to keep as a log of its own: [from]..[to] of [source], its file; [live] while it is recorded. */
-internal class CutRequest(val session: ModemSession, val source: File, val live: Boolean, val from: Long, val to: Long)
+internal class CutRequest(val session: ModemSession, val source: File, val live: Boolean, val from: Long, val to: Long) {
+    /** From the log's first reading or to its last one, the part has what comes before or after it too. */
+    val range: LongRange
+        get() = (if (from <= (session.firstReadingAt ?: from)) Long.MIN_VALUE else from)..(if (!live && to >= (session.lastReadingAt ?: to)) Long.MAX_VALUE else to)
+}
 
 /**
  * Saves a part of a log ([LogCut]) among the saved logs, by its source's folder unless another is picked; raw DIAG
  * can stay out. A saved log can be replaced by its part instead: the part takes its name and folder, and opens in
- * its place. Closing the sheet stops the saving. [onSaved] gets the new log's name.
+ * its place, but a log with unreadable places stays. Closing the sheet stops the saving. [onSaved] gets the new log's
+ * name.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -99,6 +111,9 @@ internal fun CutSheet(request: CutRequest?, services: EfiraApp.Services, onDismi
     var making by remember { mutableStateOf<Float?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     var failure by remember(request) { mutableStateOf<String?>(null) }
+    // Saved, but not whole ([LogCut.Gaps]): the new log's name, and what it lacks. Kept until the sheet has gone.
+    var lacking by remember(shown.value) { mutableStateOf<Pair<String, String>?>(null) }
+    val close = { lacking?.let { onSaved(it.first) } ?: onDismiss() }
 
     fun stop() {
         job?.cancel()
@@ -114,49 +129,62 @@ internal fun CutSheet(request: CutRequest?, services: EfiraApp.Services, onDismi
         val wanted = LogStore.clean(original?.name ?: name).ifEmpty { partName(cut) }
         val folder = if (original != null) original.folder else into
         val diag = keepDiag
+        val range = cut.range
         job = scope.launch {
+            var part: File? = null
             try {
-                val part = withContext(Dispatchers.IO) {
-                    // A log being recorded: what came so far goes to disk first, so it is read from the file.
-                    if (cut.live) cut.session.checkpoint()
-                    val target = store.partFile(wanted)
-                    LogCut.write(cut.source, target, cut.from, cut.to, cut.session.lead(cut.from, cut.to), diag, openEnd = !cut.live) {
+                // A log being recorded: what came so far goes to disk first, so it is read from the file.
+                val unwritten = withContext(Dispatchers.IO) { if (cut.live) cut.session.checkpoint() else null }
+                val gaps = withContext(Dispatchers.IO) {
+                    val target = store.partFile(wanted).also { part = it }
+                    val lead = if (range.first == Long.MIN_VALUE) emptyList() else cut.session.lead(cut.from, cut.to)
+                    LogCut.write(cut.source, target, range.first, range.last, lead, diag, openEnd = !cut.live) {
                         ensureActive()
                         making = it
                     }
-                    target
                 }
-                if (original == null) {
-                    withContext(Dispatchers.IO) { store.saveCopy(part, wanted, folder) }
-                    store.lastFolder = folder
-                    onSaved(wanted)
-                    return@launch
+                // Not stopped halfway from here on: the part is in its place, or nothing has changed.
+                withContext(NonCancellable) {
+                    if (original == null) {
+                        withContext(Dispatchers.IO) { store.saveCopy(part!!, wanted, folder) }
+                        store.lastFolder = folder
+                        val lacks = listOfNotNull(
+                            R.string.modem_trim_lacks.takeIf { gaps.damaged + gaps.lost > 0 },
+                            R.string.modem_trim_lacks_end.takeIf { gaps.unread > 0 },
+                            R.string.modem_trim_lacks_unwritten.takeIf { unwritten != null && unwritten <= cut.to },
+                        )
+                        if (lacks.isEmpty()) onSaved(wanted) else lacking = wanted to lacks.joinToString("\n") { context.getString(it) }
+                        return@withContext
+                    }
+                    // The part takes the original's place and opens instead.
+                    val opened = withContext(Dispatchers.IO) {
+                        if (!store.replace(original, part!!, gaps)) return@withContext null
+                        store.listing().entries.firstOrNull { it.saved && it.name.equals(wanted, ignoreCase = true) && it.folder.equals(folder, ignoreCase = true) }
+                            ?.let { store.readable(it, keep = null) }
+                    }
+                    if (opened == null) {
+                        onSaved(LogStore.nextName(original.name))
+                        return@withContext
+                    }
+                    onDismiss()
+                    player.open(opened, { wrong -> Toast.makeText(context, logFailure(context, wrong), Toast.LENGTH_LONG).show() })
                 }
-                // The original goes, then the part takes its place and opens instead.
-                val opened = withContext(Dispatchers.IO) {
-                    val gone = store.delete(original)
-                    store.saveCopy(part, wanted, folder)
-                    if (!gone) return@withContext null
-                    store.listing().entries.firstOrNull { it.saved && it.name.equals(wanted, ignoreCase = true) && it.folder.equals(folder, ignoreCase = true) }
-                        ?.let { store.readable(it, keep = null) }
-                }
-                if (opened == null) {
-                    onSaved(wanted)
-                    return@launch
-                }
-                onDismiss()
-                player.open(opened, { wrong -> Toast.makeText(context, logFailure(context, wrong), Toast.LENGTH_LONG).show() })
             } catch (stopped: CancellationException) {
                 throw stopped
             } catch (wrong: Exception) {
-                failure = if (wrong is LogStore.EmptyLog) context.getString(R.string.modem_trim_nothing) else context.getString(R.string.modem_trim_failed, wrong.message ?: wrong.javaClass.simpleName)
+                failure = when (wrong) {
+                    is LogStore.EmptyLog -> context.getString(if (cut.live && cut.session.writeFailed) R.string.modem_log_write_failed else R.string.modem_trim_nothing)
+                    is LogStore.NotWhole -> context.getString(R.string.modem_trim_not_replaced, original?.name.orEmpty())
+                    else -> context.getString(R.string.modem_trim_failed, wrong.message ?: wrong.javaClass.simpleName)
+                }
             } finally {
-                making = null
+                if (isActive) making = null
+                part?.let { withContext(NonCancellable + Dispatchers.IO) { store.dropPart(it) } }
             }
         }
     }
 
-    GlassModalSheet(request != null, onDismiss, cornerRadius = 14.dp) {
+    GlassModalSheet(request != null, close, cornerRadius = 14.dp) {
         val cut = shown.value ?: return@GlassModalSheet
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp)) {
             Text(stringResource(R.string.modem_trim_title), style = AppType.base.copy(fontWeight = FontWeight(500)), color = colors.foreground)
@@ -171,7 +199,8 @@ internal fun CutSheet(request: CutRequest?, services: EfiraApp.Services, onDismi
         }
         Hairline(colors.border)
         val canReplace = entry?.saved == true
-        com.efira.app.ui.filters.Reveal(!replace || !canReplace) {
+        val asking = lacking == null
+        com.efira.app.ui.filters.Reveal(asking && (!replace || !canReplace)) {
             Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 AppTextField(
                     name, { name = it }, stringResource(R.string.modem_log_name), Modifier.fillMaxWidth(),
@@ -187,34 +216,48 @@ internal fun CutSheet(request: CutRequest?, services: EfiraApp.Services, onDismi
             }
         }
         val diagBytes = size?.diag ?: 0L
-        com.efira.app.ui.filters.Reveal(diagBytes > 0) {
+        com.efira.app.ui.filters.Reveal(asking && diagBytes > 0) {
             SwitchRow(stringResource(R.string.modem_trim_diag), stringResource(R.string.modem_trim_diag_hint, sizeText(diagBytes)), keepDiag, enabled = making == null) { keepDiag = it }
         }
-        com.efira.app.ui.filters.Reveal(canReplace) {
+        com.efira.app.ui.filters.Reveal(asking && canReplace) {
             SwitchRow(
                 stringResource(R.string.modem_trim_replace), stringResource(R.string.modem_trim_replace_hint, entry?.name.orEmpty()), replace, enabled = making == null,
             ) { replace = it }
         }
-        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (cut.live) Text(stringResource(R.string.modem_trim_live), style = AppType.xs, color = colors.mutedForeground)
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 14.dp)) {
+            com.efira.app.ui.filters.Reveal(asking && cut.live) {
+                Text(stringResource(R.string.modem_trim_live), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(bottom = 10.dp))
+            }
+            com.efira.app.ui.filters.Reveal(!asking) {
+                val said = remember { mutableStateOf("" to "") }
+                lacking?.let { said.value = it }
+                Text(stringResource(R.string.modem_trim_saved, said.value.first), style = AppType.xsSemibold, color = colors.emerald)
+                Text(said.value.second, style = AppType.xs, color = colors.amber, modifier = Modifier.padding(top = 4.dp, bottom = 10.dp))
+            }
             com.efira.app.ui.filters.Reveal(failure != null) {
                 val said = remember { mutableStateOf("") }
                 failure?.let { said.value = it }
-                Text(said.value, style = AppType.xs, color = colors.destructive)
+                Text(said.value, style = AppType.xs, color = colors.destructive, modifier = Modifier.padding(bottom = 10.dp))
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AppButton(stringResource(R.string.modem_log_cancel), { if (making != null) stop() else onDismiss() }, Modifier.weight(1f), kind = ButtonKind.OUTLINE, height = 38.dp)
-                val progress = making
-                AppButton(
-                    when {
-                        progress != null -> stringResource(R.string.modem_trim_making, (progress * 100).toInt().coerceIn(0, 100))
-                        replace && canReplace -> stringResource(R.string.modem_trim_replace_button)
-                        else -> stringResource(R.string.modem_log_save)
-                    },
-                    { save(cut) },
-                    Modifier.weight(1f),
-                    enabled = progress == null && (replace && canReplace || LogStore.clean(name).isNotEmpty()), height = 38.dp,
-                )
+            AnimatedContent(asking, transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(200)) }, label = "trim-buttons") { ask ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (ask) {
+                        AppButton(stringResource(R.string.modem_log_cancel), { if (making != null) stop() else onDismiss() }, Modifier.weight(1f), kind = ButtonKind.OUTLINE, height = 38.dp)
+                        val progress = making
+                        AppButton(
+                            when {
+                                progress != null -> stringResource(R.string.modem_trim_making, (progress * 100).toInt().coerceIn(0, 100))
+                                replace && canReplace -> stringResource(R.string.modem_trim_replace_button)
+                                else -> stringResource(R.string.modem_log_save)
+                            },
+                            { save(cut) },
+                            Modifier.weight(1f),
+                            enabled = progress == null && (replace && canReplace || LogStore.clean(name).isNotEmpty()), height = 38.dp,
+                        )
+                    } else {
+                        AppButton(stringResource(R.string.modem_log_home_ok), close, Modifier.weight(1f), height = 38.dp)
+                    }
+                }
             }
         }
         Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.ime.exclude(WindowInsets.navigationBars)))

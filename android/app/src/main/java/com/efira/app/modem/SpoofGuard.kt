@@ -23,6 +23,7 @@ class Station(val id: String, val lat: Double, val lon: Double, val nearM: Doubl
                     Rat.NR -> nrArfcnMhz(channel)
                     // UARFCN: five per MHz, except band VIII (900 MHz) with its offset (TS 25.101, table 5.1).
                     Rat.WCDMA -> if (channel in 2_937..3_088) 340 + channel / 5.0 else (channel / 5.0).takeIf { it > 1_800 }
+                    Rat.CDMA, Rat.EVDO -> cell.band?.let { com.efira.app.modem.qc.cdmaDownlinkMhz(it, channel) }
                     Rat.GSM -> null
                 }
             }

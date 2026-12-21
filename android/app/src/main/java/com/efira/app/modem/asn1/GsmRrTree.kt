@@ -10,7 +10,7 @@ import com.efira.app.modem.qc.L3
  * past the described part are shown as bytes; a truncated message keeps what was read.
  *
  * Input is as the modem logs store it (L3.kt, SdmDecode): on BCCH and CCCH starting with the L2 pseudo length,
- * elsewhere with the protocol discriminator; a channel request is its single octet.
+ * elsewhere with the protocol discriminator; a channel request is its single octet, EGPRS's 11 bits two (high first).
  */
 internal object GsmRrTree {
     private fun u8(b: ByteArray, at: Int) = GsmWords.u8(b, at)
@@ -46,6 +46,11 @@ internal object GsmRrTree {
         if (pdu.isEmpty()) return null
         val fields = GsmFields(trace)
         try {
+            if (channel == "RACH" && pdu.size == 2) {
+                trace?.end(16)
+                packetChannelRequest(fields, (u8(pdu, 0) shl 8) or u8(pdu, 1))
+                return AsnNode("RR", null, fields.nodes)
+            }
             if (channel == "RACH" || (pdu.size == 1 && uplink == true)) {
                 trace?.end(8)
                 channelRequest(fields, u8(pdu, 0))
@@ -1302,9 +1307,17 @@ internal object GsmRrTree {
         }
     }
 
+    /** An EGPRS packet channel request: what it asks for, with the phone's multislot class in a one phase access. */
+    private fun packetChannelRequest(f: GsmFields, request: Int) {
+        f.leaf("messageType", L3.PACKET_CHANNEL_REQUEST)
+        f.leaf("randomAccess", "0x%03x".format(request))
+        f.leaf("establishmentCause", GsmRr.packetCause(request))
+        if (request shr 10 == 0) f.leaf("multislotClass", request shr 5)
+    }
+
     /** A channel request octet: establishment cause (depends on the cell's NECI) and random bits. */
     private fun channelRequest(f: GsmFields, ra: Int) {
-        f.leaf("messageType", "Channel Request")
+        f.leaf("messageType", L3.CHANNEL_REQUEST)
         f.leaf("randomAccess", "0x%02x".format(ra))
         val new = GsmRr.establishmentCause(ra, neci = true)
         val old = GsmRr.establishmentCause(ra, neci = false)

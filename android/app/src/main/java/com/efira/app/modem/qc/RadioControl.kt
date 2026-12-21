@@ -1,5 +1,6 @@
 package com.efira.app.modem.qc
 
+import com.efira.app.modem.ModemJournal
 import java.io.File
 
 /**
@@ -7,16 +8,17 @@ import java.io.File
  * first changed, its content (or absence, and whether it was an item file) is saved to [dir]/radio_backup.json, so an
  * undo restores exactly what the modem had, even after the app was closed.
  *
- * Applying: the modem goes to low power, a second later the live switches go over QMI NAS, the items are written, EFS
- * is synced and refreshed, and the modem goes online again, with the radio off for about 2 s (traced on an X52).
- * Switches act at once; a setting without one takes effect at the modem's next start ([Applied.needsRestart]).
- * The modem is always put back online, even when a step fails.
+ * Applying: the modem goes to low power, a second later the live switches go over QMI NAS on the SIM's own client,
+ * the items are written, EFS is synced and refreshed, and the modem goes online again, with the radio off for about
+ * 2 s (traced on an X52). Switches act at once; a setting without one takes effect at the modem's next start
+ * ([Applied.needsRestart]). The modem is always put back online, even when a step fails.
  *
- * Where the modem reports a setting's state itself (NR CA, NR UL MIMO: [RadioSetting.told]), a switch to the state it
- * already reports is not sent, and undo restores the first reported state. A refused switch is not a failure when the
- * setting has an item: the item is written and applies from the modem's next start (an SM8550 refuses NR UL MIMO
- * on with INVALID_OPERATION). Such a setting is [State.waiting] ([RadioWaiting], radio_waiting.json) until the modem
- * restarts ([restarted]), reports it done, or its items change.
+ * Where the modem reports a setting's state itself (NR CA, NR UL MIMO: [RadioSetting.told]), on the SIM's client, a
+ * switch to the state it already reports is not sent, and undo restores the first reported state. The second SIM's
+ * reported states and waiting settings are kept under the key with [SIM2] added. A refused switch is not a failure
+ * when the setting has an item: the item is written and applies from the modem's next start (an SM8550 refuses NR UL
+ * MIMO on with INVALID_OPERATION). Such a setting is [State.waiting] ([RadioWaiting], radio_waiting.json) until the
+ * modem restarts ([restarted]), reports it done, or its items change.
  *
  * Settings the modem keeps itself ([RadioSettings.switches]: EN-DC, Voice over NR…) are read from it and switched
  * over QMI with the radio on, before that window; when one changes the phone's capabilities, the SIM re-registers so
@@ -32,11 +34,20 @@ class RadioControl(private val source: QualcommSource, private val dir: File, pr
         val category: Category = Category(uplinkCa = true, dl256 = true),
         /** Settings waiting for the modem's next start (it refused their switch), with their value from then. */
         val waiting: Map<String, RadioChoice> = emptyMap(),
+        /** Per-band NR MIMO rows held in cap_limit_rf_mimo (empty when absent or in all-band form). */
+        val mimoBands: List<NrMimoBand> = emptyList(),
+        /** Whether cap_limit_rf_mimo currently holds an all-band UL or DL limit. */
+        val mimoAllBandLimited: Boolean = false,
+        /** Raw RX0..RX3 mask held in rx_select (null when absent). */
+        val rxMask: Int? = null,
+        /** Read-only summary of EFS files currently restricting capabilities. */
+        val limits: List<ActiveLimit> = emptyList(),
     )
 
     /**
      * LTE UL CA and DL 256-QAM / 1024-QAM, both set through one LTE UE category ([RadioSettings.lteCategory]). The
-     * modem doesn't report them: they are the last values set since boot, else both on (no limit).
+     * modem doesn't report them: they are the last values set since boot, else both on (no limit). Kept once for
+     * both SIMs: its request, NAS 0x00B0, acts on both on an X52 whichever SIM's client sends it.
      */
     data class Category(val uplinkCa: Boolean, val dl256: Boolean)
 
@@ -53,10 +64,13 @@ class RadioControl(private val source: QualcommSource, private val dir: File, pr
     class Applied(val error: String?, val needsRestart: Boolean, val note: String? = null)
 
     /** Result of the low power window: the error (null if none) and the refused switches with the modem's reply. */
-    private class Window(val error: String?, val refused: Map<NasSwitch, String>)
+    private class Window(val error: String?, val refused: Map<Sent, String>)
+
+    /** A switch for the low power window, on SIM [slot]'s client. */
+    private class Sent(val switch: NasSwitch, val slot: Int)
 
     /** A live switch to [wanted] for [setting]. */
-    private class Live(val setting: RadioSetting, val wanted: RadioChoice, val switch: NasSwitch)
+    private class Live(val setting: RadioSetting, val wanted: RadioChoice, val sent: Sent)
 
     private val backupFile get() = File(dir, "radio_backup.json")
     private val waitingFile get() = File(dir, "radio_waiting.json")
@@ -64,21 +78,74 @@ class RadioControl(private val source: QualcommSource, private val dir: File, pr
     @Synchronized
     fun read(slot: Int): State {
         val items = readItems(RadioSettings.all.flatMap { it.files(slot) }.distinct())
-        val told = readTold()
+        val told = readTold(slot)
         val kept = loadWaiting()
         val left = LinkedHashMap(kept.settings)
         val waiting = LinkedHashMap<String, RadioChoice>()
         val choices = RadioSettings.all.associate { setting ->
             val files = setting.files(slot)
             val held = setting.read(files.associateWith { items[it] })
-            // An entry for other items (the other SIM's copy) is settled when that SIM is read.
-            val entry = kept.settings[setting.key]?.takeIf { it.files == files }
+            val key = slotKey(setting.key, slot)
+            // An entry for other items is settled when they are read.
+            val entry = kept.settings[key]?.takeIf { it.files == files }
             val waits = setting.waits(entry?.choice, held, told[setting.key])
-            if (waits != null) waiting[setting.key] = waits else if (entry != null) left.remove(setting.key)
+            if (waits != null) waiting[setting.key] = waits else if (entry != null) left.remove(key)
             setting.key to setting.shown(held, told[setting.key], waits)
         }
         if (left.size != kept.settings.size) saveWaiting(RadioWaiting(kept.boot, left))
-        return State(choices, !loadBackup().empty, readSwitches(slot), readFilter(slot), readCategory(), waiting)
+        val mimoItem = items[RadioSettings.mimoItemPath(slot)]
+        val rxItem = items[RadioSettings.rxSelectPath(slot)]
+        val limits = runCatching { readLimits(slot, items) }.getOrDefault(emptyList())
+        return State(
+            choices, !loadBackup().empty, readSwitches(slot), readFilter(slot), readCategory(), waiting,
+            mimoBands = RadioSettings.readMimoTable(mimoItem),
+            mimoAllBandLimited = RadioSettings.allBandMimoLimited(mimoItem),
+            rxMask = RadioSettings.readRxMask(rxItem),
+            limits = limits,
+        )
+    }
+
+    private fun readLimits(slot: Int, baseItems: Map<String, ByteArray?>): List<ActiveLimit> {
+        val allItems = HashMap(baseItems)
+        val prunes = LinkedHashMap<String, ByteArray>()
+        val suffix = if (slot == 0) "" else RadioLimits.SIM2
+        fun matchesSlot(name: String): Boolean =
+            if (slot == 0) !name.endsWith(RadioLimits.SIM2) else name.endsWith(RadioLimits.SIM2)
+        val efsEntries = runCatching { source.efsList(RadioLimits.LTE_RRC.trimEnd('/')) }.getOrDefault(emptyList())
+        val capEntries = runCatching { source.efsList(RadioLimits.LTE_CAP.trimEnd('/')) }.getOrDefault(emptyList())
+        val nrEntries = runCatching { source.efsList(RadioLimits.NR_RRC.trimEnd('/')) }.getOrDefault(emptyList())
+        val rrcEntries = runCatching { source.efsList(RadioLimits.LTE_RRC_DIR.trimEnd('/')) }.getOrDefault(emptyList())
+
+        fun readIfListed(dir: String, entries: List<EfsEntry>, name: String) {
+            if (entries.any { !it.directory && it.name == name }) {
+                val path = dir + name
+                if (path !in allItems) source.efsRead(path, 4096)?.let { allItems[path] = it }
+            }
+        }
+        readIfListed(RadioLimits.LTE_RRC, efsEntries, "disable_4l_per_band$suffix")
+        readIfListed(RadioLimits.LTE_RRC_DIR, rrcEntries, "disable_4l_per_band$suffix")
+        readIfListed(RadioLimits.LTE_RRC, efsEntries, "max_cc_supported$suffix")
+        readIfListed(RadioLimits.LTE_CAP, capEntries, "max_cc_supported$suffix")
+        if (allItems[RadioLimits.LTE_RRC + "lte_feature_disable$suffix"] == null) {
+            readIfListed(RadioLimits.LTE_CAP, capEntries, "lte_feature_disable$suffix")
+        }
+        readIfListed(RadioLimits.NR_RRC, nrEntries, "cap_limit_bw$suffix")
+        readIfListed(RadioLimits.NR_RRC, nrEntries, "cap_per_plmn_limit_bw$suffix")
+        val pruneDirs = listOf(
+            RadioLimits.LTE_RRC to efsEntries,
+            RadioLimits.LTE_CAP to capEntries,
+            RadioLimits.NR_RRC to nrEntries,
+        )
+        for ((dir, entries) in pruneDirs) {
+            for (entry in entries) {
+                val isPrune = entry.name.startsWith("cap_prune") || entry.name.startsWith("prune_ca_combos")
+                if (!entry.directory && isPrune && matchesSlot(entry.name)) {
+                    val path = dir + entry.name
+                    source.efsRead(path, 4096)?.let { prunes[path] = it }
+                }
+            }
+        }
+        return RadioLimits.summarize(slot, allItems, prunes)
     }
 
     /** The app restarted the modem: whatever waited for that is done, or won't happen. */
@@ -110,10 +177,10 @@ class RadioControl(private val source: QualcommSource, private val dir: File, pr
         return Category(kept?.optBoolean("uplinkCa", true) ?: true, kept?.optBoolean("dl256", true) ?: true)
     }
 
-    /** Sets the LTE category for these two in the low power window (radio off for about 2 s). */
+    /** Sets the LTE category for these two in the low power window (radio off about 2 s), on SIM [slot]'s client. */
     @Synchronized
-    fun category(category: Category): Applied {
-        val window = applyWindow(listOf(RadioSettings.lteCategory(category.uplinkCa, category.dl256)), emptyMap())
+    fun category(slot: Int, category: Category): Applied {
+        val window = applyWindow(listOf(Sent(RadioSettings.lteCategory(category.uplinkCa, category.dl256), slot)), emptyMap())
         (window.error ?: window.refused.values.firstOrNull())?.let { return Applied(it, false) }
         runCatching {
             dir.mkdirs()
@@ -152,18 +219,21 @@ class RadioControl(private val source: QualcommSource, private val dir: File, pr
     }
 
     /**
-     * Setting states the modem reports itself, by key. They are modem-wide, not per SIM: SIM 1's reply stands for both,
-     * and the switches go on a client bound to no SIM. A modem without the request, or an older helper, reports none.
+     * Setting states the modem reports itself for the SIM, by key, asked on that SIM's client like the switches. A
+     * modem without the request, or an older helper, reports none.
      */
-    private fun readTold(): Map<String, RadioChoice> {
+    private fun readTold(slot: Int): Map<String, RadioChoice> {
         val settings = RadioSettings.all.mapNotNull { setting -> setting.told?.let { setting.key to it } }
-        val answers = runCatching { source.nasGet(0, settings.map { (_, told) -> told.get }) }.getOrDefault(emptyMap())
+        val answers = runCatching { source.nasGet(slot, settings.map { (_, told) -> told.get }) }.getOrDefault(emptyMap())
         return settings.mapNotNull { (key, told) -> answers[told.get]?.let(told.read)?.let { key to it } }.toMap()
     }
 
     /** Modem-kept switches as reported; a failed read leaves them out instead of failing the whole state. */
     private fun readSwitches(slot: Int): Map<String, Boolean> {
         val answers = runCatching { source.nasGet(slot, RadioSettings.switches.map { it.get }.distinct()) }.getOrDefault(emptyMap())
+        answers[RadioSettings.DSDA_TOLD]?.let { told ->
+            ModemJournal.add("NAS 0x%04X (DSDA): %s".format(RadioSettings.DSDA_TOLD, told.entries.joinToString(" ") { (type, value) -> "%02X=".format(type) + value.joinToString("") { "%02X".format(it) } }), slot)
+        }
         return RadioSettings.switches.mapNotNull { switch -> answers[switch.get]?.let(switch.read)?.let { switch.key to it } }.toMap()
     }
 
@@ -185,12 +255,21 @@ class RadioControl(private val source: QualcommSource, private val dir: File, pr
         return Applied(if (reattach) source.reattach(slot) else null, false)
     }
 
-    /** Sets the given settings (by key); the others stay as they are. */
+    /** Sets the given settings (by key) and optional per-band NR MIMO table / LTE RX mask; the others stay as they are. */
     @Synchronized
-    fun apply(slot: Int, changes: Map<String, RadioChoice>): Applied {
+    fun apply(
+        slot: Int,
+        changes: Map<String, RadioChoice>,
+        mimoBands: List<NrMimoBand>? = null,
+        rxMask: Pair<Boolean, Int?>? = null,
+    ): Applied {
+        val hasRxChange = rxMask?.first == true
         val settings = RadioSettings.all.filter { it.key in changes }
-        if (settings.isEmpty()) return Applied(null, false)
-        val paths = settings.flatMap { it.files(slot) }.distinct()
+        if (settings.isEmpty() && mimoBands == null && !hasRxChange) return Applied(null, false)
+        val mimoPath = RadioSettings.mimoItemPath(slot)
+        val rxPath = RadioSettings.rxSelectPath(slot)
+        val extraPaths = listOfNotNull(mimoPath.takeIf { mimoBands != null }, rxPath.takeIf { hasRxChange })
+        val paths = (settings.flatMap { it.files(slot) } + extraPaths).distinct()
         val now = readItems(paths)
         // New content per setting; two settings sharing an item (NR UL / DL MIMO) see each other's change.
         // Restoring the modem's own value uses what the phone held before the app first changed the item.
@@ -200,16 +279,22 @@ class RadioControl(private val source: QualcommSource, private val dir: File, pr
             val mine = setting.files(slot).associateWith { next[it] }
             next.putAll(setting.contentFor(changes.getValue(setting.key), mine, mine.keys.filter(before::containsKey).associateWith { before.getValue(it).content }))
         }
+        if (mimoBands != null) next[mimoPath] = RadioSettings.writeMimoTable(mimoBands)
+        if (hasRxChange) {
+            val wanted = rxMask.second
+            next[rxPath] = if (wanted == null && rxPath in before) before.getValue(rxPath).content else RadioSettings.writeRxMask(wanted)
+        }
         val writes = paths.filter { !(next[it] contentEquals now[it]) }.associateWith { next[it] }
-        val told = readTold()
-        val switches = settings.mapNotNull { setting -> changes.getValue(setting.key).let { wanted -> switchOf(setting, wanted, told)?.let { Live(setting, wanted, it) } } }
+        val told = readTold(slot)
+        val switches = settings.mapNotNull { setting -> changes.getValue(setting.key).let { wanted -> switchOf(setting, wanted, told)?.let { Live(setting, wanted, Sent(it, slot)) } } }
         if (switches.isEmpty() && writes.isEmpty()) return Applied(null, false)
-        // A setting sharing a written item (NR UL MIMO when DL changes) is restored with it; keep its reported state.
-        val touched = RadioSettings.all.filter { it.key in changes || it.files(slot).any(writes::containsKey) }.map { it.key }
-        keepOriginals(writes.keys, now, told.filterKeys { it in touched })
+        // A setting sharing a written item (NR UL MIMO when DL or table changes) is restored with it; keep its reported state.
+        val affected = RadioSettings.all.filter { it.key in changes || it.files(slot).any(writes::containsKey) }
+        val touched = affected.map { it.key }
+        keepOriginals(slot, writes.keys, now, told.filterKeys { it in touched })
         // Restored content is written as it was saved: as an item or a regular file.
-        val window = applyWindow(switches.map { it.switch }, writes.mapValues { (path, content) -> content to (before[path]?.takeIf { it.content contentEquals content }?.item ?: true) })
-        return applied(slot, window, switches, settings, writes.keys, settings.filter { told[it.key] == changes[it.key] }.map { it.key }.toSet())
+        val window = applyWindow(switches.map { it.sent }, writes.mapValues { (path, content) -> content to (before[path]?.takeIf { it.content contentEquals content }?.item ?: true) })
+        return applied(listOf(slot), window, switches, affected, writes.keys, settings.filter { told[it.key] == changes[it.key] }.map { it.key }.toSet())
     }
 
     /** The live switch to [wanted]; none for a setting without one, or when the modem reports it already set. */
@@ -217,58 +302,77 @@ class RadioControl(private val source: QualcommSource, private val dir: File, pr
         if (told[setting.key] == wanted) null else setting.live?.invoke(wanted)
 
     /**
-     * Result of a window: a setting whose item was [written] applies at once if its switch went through or the modem
-     * reported it [already] set, else from the modem's next start; one whose switch was refused waits for that start.
+     * Result of a window for the SIMs in [slots] (the first is the page's): a setting whose item was [written] applies
+     * at once if its switch went through or the modem reported it [already] set (keys, on the first SIM), else from
+     * the modem's next start; one whose switch was refused waits for that start. On the other SIM only the setting's
+     * own copies count: an item both SIMs share is settled with the first.
      */
-    private fun applied(slot: Int, window: Window, switches: List<Live>, settings: List<RadioSetting>, written: Set<String>, already: Set<String>): Applied {
-        val refused = switches.filter { it.switch in window.refused }
-        val taken = (switches - refused.toSet()).map { it.setting.key }.toSet() + already
-        val restart = refused.isNotEmpty() || settings.any { setting -> setting.key !in taken && setting.files(slot).any(written::contains) }
+    private fun applied(slots: List<Int>, window: Window, switches: List<Live>, settings: List<RadioSetting>, written: Set<String>, already: Set<String>): Applied {
+        val refused = switches.filter { it.sent in window.refused }
+        val taken = (switches - refused.toSet()).map { slotKey(it.setting.key, it.sent.slot) }.toSet() + already.map { slotKey(it, slots.first()) }
+        val restart = refused.isNotEmpty() || slots.any { slot ->
+            settings.any { setting ->
+                slotKey(setting.key, slot) !in taken && setting.files(slot).any(written::contains) && (slot == slots.first() || ownCopies(setting, slot))
+            }
+        }
         // These settings' waiting entries are replaced; a refusal waits only if the window went through.
         val waiting = loadWaiting()
-        val left = waiting.settings.filterKeys { key -> settings.none { it.key == key } }
-        val added = if (window.error == null) refused.associate { it.setting.key to RadioWaiting.Entry(it.wanted, it.setting.files(slot)) } else emptyMap()
+        val replaced = slots.flatMap { slot -> settings.map { slotKey(it.key, slot) } }.toSet()
+        val left = waiting.settings.filterKeys { it !in replaced }
+        val added = if (window.error == null) refused.associate { slotKey(it.setting.key, it.sent.slot) to RadioWaiting.Entry(it.wanted, it.setting.files(it.sent.slot)) } else emptyMap()
         if (left.size != waiting.settings.size || added.isNotEmpty()) saveWaiting(RadioWaiting(waiting.boot, left + added))
-        val note = refused.joinToString("; ") { "${it.setting.key}: ${window.refused[it.switch]} After a restart" }.ifEmpty { null }
+        val note = refused.joinToString("; ") { "${slotKey(it.setting.key, it.sent.slot)}: ${window.refused[it.sent]} After a restart" }.ifEmpty { null }
         return Applied(window.error, restart, note)
     }
 
-    /** Restores every item the app changed and the live settings with them, then drops the backup. */
+    /**
+     * Restores every item the app changed (both SIMs') and the live settings with them, then drops the backup. Live
+     * settings are put back on this SIM, and on the other one where its own copies or its reported state were saved.
+     */
     @Synchronized
     fun undo(slot: Int): Applied {
         val backup = loadBackup()
         if (backup.empty) return Applied(null, false)
         val restored = backup.items.mapValues { (_, saved) -> saved.content }
+        val other = SLOTS.filter { it != slot }
         // Live settings return to what the modem reported before the first change, else to what restored items say.
-        val told = readTold()
-        val switches = RadioSettings.all.mapNotNull { setting ->
-            if (setting.live == null) return@mapNotNull null
-            val files = setting.files(slot)
-            val wanted = backup.told[setting.key] ?: run {
-                if (files.none(restored::containsKey)) return@mapNotNull null
-                setting.read(files.associateWith { if (it in restored) restored[it] else readItems(listOf(it))[it] })
+        val switches = (listOf(slot) + other).flatMap { sim ->
+            val settings = RadioSettings.all.filter { setting ->
+                setting.live != null && (sim == slot || slotKey(setting.key, sim) in backup.told || ownCopies(setting, sim) && setting.files(sim).any(restored::containsKey))
             }
-            switchOf(setting, wanted, told)?.let { Live(setting, wanted, it) }
+            if (settings.isEmpty()) return@flatMap emptyList()
+            val told = readTold(sim)
+            settings.mapNotNull { setting ->
+                val files = setting.files(sim)
+                val wanted = backup.told[slotKey(setting.key, sim)] ?: run {
+                    if (files.none(restored::containsKey)) return@mapNotNull null
+                    setting.read(files.associateWith { if (it in restored) restored[it] else readItems(listOf(it))[it] })
+                }
+                switchOf(setting, wanted, told)?.let { Live(setting, wanted, Sent(it, sim)) }
+            }
         }
-        val window = applyWindow(switches.map { it.switch }, backup.items.mapValues { (_, saved) -> saved.content to saved.item })
+        val window = applyWindow(switches.map { it.sent }, backup.items.mapValues { (_, saved) -> saved.content to saved.item })
         if (window.error == null) backupFile.delete()
-        return applied(slot, window, switches, RadioSettings.all, restored.keys, emptySet())
+        return applied(listOf(slot) + other, window, switches, RadioSettings.all, restored.keys, emptySet())
     }
+
+    /** Whether the setting's items for SIM [slot] are that SIM's own copies, not shared with the other SIM. */
+    private fun ownCopies(setting: RadioSetting, slot: Int): Boolean = SLOTS.any { it != slot && setting.files(it) != setting.files(slot) }
 
     /**
      * The apply sequence: low power, switches, items, commit, online. Online is always requested at the end; commit
      * only when an item was written.
      */
-    private fun applyWindow(switches: List<NasSwitch>, writes: Map<String, Pair<ByteArray?, Boolean>>): Window {
+    private fun applyWindow(switches: List<Sent>, writes: Map<String, Pair<ByteArray?, Boolean>>): Window {
         var error: String? = null
-        val refused = LinkedHashMap<NasSwitch, String>()
+        val refused = LinkedHashMap<Sent, String>()
         try {
             source.modemMode(lowPower = true)
             // Sent immediately, the switches are refused (INTERNAL): wait a second first.
             Thread.sleep(SETTLE_MS)
-            for (switch in switches) {
-                val failure = source.nasSwitch(switch) ?: continue
-                if (failure.refused) refused[switch] = failure.message else error = error ?: failure.message
+            for (sent in switches) {
+                val failure = source.lowPowerSwitch(sent.switch, sent.slot) ?: continue
+                if (failure.refused) refused[sent] = failure.message else error = error ?: failure.message
             }
             for ((path, value) in writes) {
                 val (content, item) = value
@@ -287,13 +391,14 @@ class RadioControl(private val source: QualcommSource, private val dir: File, pr
 
     /**
      * Saves the content of [paths] before their first change, and the modem's reported state of the touched settings
-     * ([told]); what is already saved stays. A setting whose item the app changed before the modem was asked has no
-     * such first state: what it reports now is the app's doing, so it isn't saved.
+     * on SIM [slot] ([told]); what is already saved stays. A setting whose item the app changed before the modem was
+     * asked has no such first state: what it reports now is the app's doing, so it isn't saved.
      */
-    private fun keepOriginals(paths: Collection<String>, now: Map<String, ByteArray?>, told: Map<String, RadioChoice>) {
+    private fun keepOriginals(slot: Int, paths: Collection<String>, now: Map<String, ByteArray?>, told: Map<String, RadioChoice>) {
         val backup = loadBackup()
         val fresh = paths.filter { it !in backup.items }
-        val freshTold = told.filter { (key, _) -> key !in backup.told && RadioSettings.all.first { it.key == key }.files(0).none(backup.items::containsKey) }
+        val freshTold = told.filter { (key, _) -> slotKey(key, slot) !in backup.told && RadioSettings.all.first { it.key == key }.files(slot).none(backup.items::containsKey) }
+            .mapKeys { slotKey(it.key, slot) }
         if (fresh.isEmpty() && freshTold.isEmpty()) return
         val items = LinkedHashMap(backup.items)
         for (path in fresh) items[path] = RadioBackup.Saved(now[path], now[path] == null || source.efsIsItem(path))
@@ -305,7 +410,16 @@ class RadioControl(private val source: QualcommSource, private val dir: File, pr
 
     private fun loadBackup(): RadioBackup = runCatching { RadioBackup.fromJson(backupFile.readText()) }.getOrNull() ?: RadioBackup(emptyMap())
 
-    private companion object {
-        const val SETTLE_MS = 1_200L
+    companion object {
+        private const val SETTLE_MS = 1_200L
+
+        /** The SIM slots of a dual SIM modem. */
+        private val SLOTS = listOf(0, 1)
+
+        /** Added to a setting's key for the second SIM's reported state and waiting entry. */
+        const val SIM2 = "@sim2"
+
+        /** A setting's key for SIM [slot] in the backup and the waiting list; the first SIM's is the key itself. */
+        fun slotKey(key: String, slot: Int): String = if (slot == 0) key else key + SIM2
     }
 }

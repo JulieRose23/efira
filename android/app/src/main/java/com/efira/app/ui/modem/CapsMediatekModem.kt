@@ -1,16 +1,13 @@
 package com.efira.app.ui.modem
 
 import android.os.Build
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -24,17 +21,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.modem.ModemMonitor
 import com.efira.app.modem.mtk.MediatekStatus
-import com.efira.app.ui.theme.AppType
-import com.efira.app.ui.theme.appColors
 import kotlinx.coroutines.delay
 
-/**
- * MediaTek modem info (root). Only the md_monitor path (Helio A22, MT6761) is tested; the others are marked untested.
- * Log counters come from the helper (modemd/efira-mtkd.c), polled every second.
- */
+/** MediaTek modem info (root). Log counters come from the helper (modemd/efira-mtkd.c), polled every second. */
 @Composable
 internal fun ColumnScope.MediatekModemPart(modem: ModemMonitor) {
-    val colors = appColors
     var status by remember { mutableStateOf<MediatekStatus?>(null) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -43,15 +34,6 @@ internal fun ColumnScope.MediatekModemPart(modem: ModemMonitor) {
         }
     }
     Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
-        // Only Helio via md_monitor is tested (Helio A22); Dimensity's agent and the logger are not.
-        if (status?.mode != "monitor") {
-            Text(
-                stringResource(R.string.mtk_not_tested), style = AppType.smMedium, color = colors.amber,
-                modifier = Modifier.padding(start = 16.dp, top = 12.dp).border(1.dp, colors.amber, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 3.dp),
-            )
-            Text(stringResource(R.string.mtk_not_tested_note), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp))
-        }
-
         CapsHeading(stringResource(R.string.modem_caps_modem))
         CapsLine("Chip", listOfNotNull(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL.takeIf { it.isNotEmpty() && it != Build.UNKNOWN } else null,

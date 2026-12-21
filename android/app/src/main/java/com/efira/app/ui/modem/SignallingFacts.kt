@@ -14,16 +14,41 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import com.efira.app.ui.settings.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import com.efira.app.R
 import com.efira.app.ui.statistics.Hairline
+import com.efira.app.modem.CellRole
+import com.efira.app.modem.FileMatch
+import com.efira.app.modem.RadioCell
+import com.efira.app.modem.Rat
 import com.efira.app.modem.asn1.FactKind
 import com.efira.app.modem.asn1.FactTone
 import com.efira.app.modem.asn1.MessageFact
+import com.efira.app.modem.asn1.NamedCell
+import com.efira.app.ui.components.AppIcon
+import com.efira.app.ui.components.pressable
+import com.efira.app.ui.files.FileMark
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 import com.efira.app.ui.settings.hideId
@@ -48,11 +73,18 @@ private fun localUnits(context: Context, arg: String): String = UNIT.replace(arg
 private val UNIT = Regex("(\\d+(?:\\.\\d+)?) (MHz|Mbps|Kbps)")
 
 // HideId
-/** [factText] as pages write it: cells' identities hidden ([hideIdsIn]), the other party of a call or SMS hidden whole. */
-internal fun factTextHidingIds(context: Context, fact: MessageFact): String {
+/**
+ * [factText] as pages write it: cells' identities hidden ([hideIdsIn]), the other party of a call or SMS hidden whole.
+ * [stations]: those of the fact's cells, written after them ([withStations]).
+ */
+internal fun factTextHidingIds(context: Context, fact: MessageFact, stations: List<FileMatch?> = emptyList()): String {
     val shown = if (fact.kind in PARTY) MessageFact(fact.kind, *fact.args.map { hideId(it) }.toTypedArray()) else fact
-    return hideIdsIn(factText(context, shown))
+    val text = factText(context, shown)
+    return hideIdsIn(if (stations.all { it == null }) text else withStations(text, fact, stations.map { it?.let(::stationLabelHidingSite) }))
 }
+
+/** [stationLabel] for [hideIdsIn], which knows a node by its name; a site's name is hidden here. */
+internal fun stationLabelHidingSite(match: FileMatch): String = stationLabel(match).let { if (nodeLabel(match) == null) hideId(it) else it }
 
 /** Facts whose argument is a phone number or an SMS sender's name. */
 private val PARTY = setOf(FactKind.CALL_OUT, FactKind.CALL_IN, FactKind.SMS_TO, FactKind.SMS_FROM)
@@ -69,37 +101,238 @@ private fun factTint(tone: FactTone): Color {
     }
 }
 
+/** [lines]: two for a text with stations, which one line may not hold. */
 @Composable
-internal fun FactChip(fact: MessageFact, text: String) {
+internal fun FactChip(fact: MessageFact, text: String, lines: Int = 1) {
     val colors = appColors
     val tint = factTint(fact.kind.tone)
+    val fill = tint.copy(alpha = if (colors.isDark) 0.2f else 0.13f)
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val path = remember { Path() }
     Text(
-        text,
+        unbroken(text),
         style = AppType.px11,
         color = tint,
-        maxLines = 1,
+        maxLines = lines,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.background(tint.copy(alpha = if (colors.isDark) 0.2f else 0.13f), RoundedCornerShape(5.dp)).padding(horizontal = 6.dp),
+        onTextLayout = { layout = it },
+        modifier = Modifier
+            .drawBehind {
+                val r = CHIP_RADIUS.toPx()
+                val pad = CHIP_PAD.toPx()
+                val laid = layout
+                if (laid == null || laid.lineCount <= 1) {
+                    val left = laid?.getLineLeft(0)?.coerceIn(0f, size.width) ?: 0f
+                    val right = if (laid != null) (laid.getLineRight(0) + 2f * pad).coerceIn(left, size.width) else size.width
+                    drawRoundRect(fill, Offset(left, 0f), Size(right - left, size.height), CornerRadius(r, r))
+                } else {
+                    path.reset()
+                    fillLineChipPath(path, snapLineBands(lineBands(laid, pad, size.width, size.height), r), r)
+                    drawPath(path, fill)
+                }
+            }
+            .padding(horizontal = CHIP_PAD),
     )
 }
 
+private val CHIP_RADIUS = 5.dp
+private val CHIP_PAD = 6.dp
+
+/** Horizontal fill span of one wrapped text line in the chip's draw coordinates, px. */
+internal data class LineBand(val left: Float, val top: Float, val right: Float, val bottom: Float)
+
+/** Per-line padded bands from [layout], clamped inside `[0, width]` × `[0, height]`. */
+private fun lineBands(layout: TextLayoutResult, pad: Float, width: Float, height: Float): List<LineBand> {
+    val count = layout.lineCount
+    val maxLeft = (width - 2f * pad).coerceAtLeast(0f)
+    val out = ArrayList<LineBand>(count)
+    var prevBottom = 0f
+    for (i in 0 until count) {
+        val left = layout.getLineLeft(i).coerceIn(0f, maxLeft)
+        val right = (layout.getLineRight(i) + 2f * pad).coerceIn(left, width)
+        val top = if (i == 0) 0f else prevBottom
+        val bottom = if (i == count - 1) height else layout.getLineBottom(i).coerceIn(top, height)
+        out += LineBand(left, top, right, bottom)
+        prevBottom = bottom
+    }
+    return out
+}
+
+/**
+ * Aligns adjacent line edges that differ by less than `2 * radius`, avoiding a sub-radius notch when two wrapped lines
+ * are almost the same width.
+ */
+internal fun snapLineBands(bands: List<LineBand>, radius: Float): List<LineBand> {
+    if (bands.size <= 1 || radius <= 0f) return bands
+    val threshold = 2f * radius
+    val lefts = FloatArray(bands.size) { bands[it].left }
+    val rights = FloatArray(bands.size) { bands[it].right }
+    var changed = true
+    while (changed) {
+        changed = false
+        for (i in 0 until bands.lastIndex) {
+            if (rights[i] != rights[i + 1] && abs(rights[i] - rights[i + 1]) < threshold) {
+                val wider = max(rights[i], rights[i + 1])
+                rights[i] = wider
+                rights[i + 1] = wider
+                changed = true
+            }
+            if (lefts[i] != lefts[i + 1] && abs(lefts[i] - lefts[i + 1]) < threshold) {
+                val wider = min(lefts[i], lefts[i + 1])
+                lefts[i] = wider
+                lefts[i + 1] = wider
+                changed = true
+            }
+        }
+    }
+    return List(bands.size) { i -> bands[i].copy(left = lefts[i], right = rights[i]) }
+}
+
+/**
+ * Traces one closed rounded outline around stacked [bands] (already snapped with [snapLineBands]), with outer corners
+ * and concave inner fillets of up to [radius] px where consecutive lines step in or out.
+ */
+internal fun fillLineChipPath(path: Path, bands: List<LineBand>, radius: Float) {
+    if (bands.isEmpty()) return
+    val first = bands.first()
+    val last = bands.last()
+    if (bands.size == 1 || bands.all { it.left == first.left && it.right == first.right }) {
+        val r = minOf(radius, (last.bottom - first.top) / 2f, (first.right - first.left) / 2f).coerceAtLeast(0f)
+        path.addRoundRect(RoundRect(first.left, first.top, first.right, last.bottom, CornerRadius(r, r)))
+        return
+    }
+    val topR = minOf(radius, (first.bottom - first.top) / 2f, (first.right - first.left) / 2f).coerceAtLeast(0f)
+    path.moveTo(first.left + topR, first.top)
+    path.arcTo(Rect(first.right - 2f * topR, first.top, first.right, first.top + 2f * topR), -90f, 90f, false)
+
+    for (i in 0 until bands.lastIndex) {
+        val cur = bands[i]
+        val nxt = bands[i + 1]
+        val y = cur.bottom
+        if (nxt.right < cur.right) {
+            val s = minOf(radius, (cur.bottom - cur.top) / 2f, (nxt.bottom - nxt.top) / 2f, (cur.right - nxt.right) / 2f).coerceAtLeast(0f)
+            path.arcTo(Rect(cur.right - 2f * s, y - 2f * s, cur.right, y), 0f, 90f, false)
+            path.arcTo(Rect(nxt.right, y, nxt.right + 2f * s, y + 2f * s), -90f, -90f, false)
+        } else if (nxt.right > cur.right) {
+            val s = minOf(radius, (cur.bottom - cur.top) / 2f, (nxt.bottom - nxt.top) / 2f, (nxt.right - cur.right) / 2f).coerceAtLeast(0f)
+            path.arcTo(Rect(cur.right, y - 2f * s, cur.right + 2f * s, y), 180f, -90f, false)
+            path.arcTo(Rect(nxt.right - 2f * s, y, nxt.right, y + 2f * s), -90f, 90f, false)
+        }
+    }
+
+    val botR = minOf(radius, (last.bottom - last.top) / 2f, (last.right - last.left) / 2f).coerceAtLeast(0f)
+    path.arcTo(Rect(last.right - 2f * botR, last.bottom - 2f * botR, last.right, last.bottom), 0f, 90f, false)
+    path.arcTo(Rect(last.left, last.bottom - 2f * botR, last.left + 2f * botR, last.bottom), 90f, 90f, false)
+
+    for (i in bands.lastIndex downTo 1) {
+        val cur = bands[i]
+        val prv = bands[i - 1]
+        val y = cur.top
+        if (prv.left > cur.left) {
+            val s = minOf(radius, (cur.bottom - cur.top) / 2f, (prv.bottom - prv.top) / 2f, (prv.left - cur.left) / 2f).coerceAtLeast(0f)
+            path.arcTo(Rect(cur.left, y, cur.left + 2f * s, y + 2f * s), 180f, 90f, false)
+            path.arcTo(Rect(prv.left - 2f * s, y - 2f * s, prv.left, y), 90f, -90f, false)
+        } else if (prv.left < cur.left) {
+            val s = minOf(radius, (cur.bottom - cur.top) / 2f, (prv.bottom - prv.top) / 2f, (cur.left - prv.left) / 2f).coerceAtLeast(0f)
+            path.arcTo(Rect(cur.left - 2f * s, y, cur.left, y + 2f * s), 0f, -90f, false)
+            path.arcTo(Rect(prv.left, y - 2f * s, prv.left + 2f * s, y), 90f, 90f, false)
+        }
+    }
+
+    path.arcTo(Rect(first.left, first.top, first.left + 2f * topR, first.top + 2f * topR), 180f, 90f, false)
+    path.close()
+}
+
+/** The facts of a message; under one whose cells are in the cell files, those cells with their [stations]. */
 @Composable
-internal fun FactsOverview(facts: List<Pair<MessageFact, String>>) {
+internal fun FactsOverview(facts: List<Pair<MessageFact, String>>, stations: List<List<FileMatch?>>, onStation: ((FileMatch) -> Unit)?) {
     val colors = appColors
     Column(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp)
-            .background(colors.foreground.copy(alpha = 0.05f), RoundedCornerShape(10.dp)),
+            .clip(RoundedCornerShape(10.dp)).background(colors.foreground.copy(alpha = 0.05f)),
     ) {
         facts.forEachIndexed { index, (fact, text) ->
             if (index > 0) Hairline(colors.border.copy(alpha = colors.border.alpha * 0.5f))
             val tint = factTint(fact.kind.tone)
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(Modifier.size(8.dp).background(tint, CircleShape))
-                Text(text, style = AppType.sm, color = colors.foreground, modifier = Modifier.weight(1f))
+            Row(Modifier.fillMaxWidth().padding(horizontal = FACT_SIDE, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(FACT_GAP)) {
+                Box(Modifier.size(FACT_DOT).background(tint, CircleShape))
+                Text(unbroken(text), style = AppType.sm, color = colors.foreground, modifier = Modifier.weight(1f))
+            }
+            val found = stations.getOrNull(index).orEmpty()
+            if (found.any { it != null }) {
+                Column(Modifier.fillMaxWidth().padding(bottom = 5.dp)) {
+                    fact.cells.forEachIndexed { at, cell -> FactStation(fact, cell, found.getOrNull(at), onStation) }
+                }
             }
         }
     }
 }
+
+/** A cell of [fact]: its station, what it is known by, how far it is and its level. A tap opens the station. */
+@Composable
+private fun FactStation(fact: MessageFact, cell: NamedCell, match: FileMatch?, onStation: ((FileMatch) -> Unit)?) {
+    val colors = appColors
+    Row(
+        Modifier.fillMaxWidth()
+            .then(if (match != null && onStation != null) Modifier.pressable({ onStation(match) }, shape = RectangleShape, pressedScale = 1f) else Modifier)
+            .padding(start = FACT_SIDE + FACT_DOT + FACT_GAP, end = FACT_SIDE, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+            if (match != null) FileMark(match.site, size = 16.dp)
+            else Box(Modifier.size(4.dp).background(colors.mutedForeground.copy(alpha = 0.5f), CircleShape))
+        }
+        Column(Modifier.weight(1f)) {
+            if (match != null) {
+                Text(
+                    hideId(match.site.name) + if (match.ambiguous) " ?" else "",
+                    style = AppType.smMedium, color = if (match.ambiguous) colors.mutedForeground else colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                hideIdsIn(stationDetails(fact, cell, match) { hideId(it) }.joinToString(" · ")),
+                style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Column(horizontalAlignment = Alignment.End) {
+            match?.let { distanceText(it) }?.let { Text(it, style = AppType.sm.copy(fontFeatureSettings = "tnum"), color = colors.foreground) }
+            cell.level?.let { Text(levelText(it), style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground) }
+        }
+        if (match != null && onStation != null) AppIcon(R.drawable.ic_arrow_right, tint = colors.mutedForeground, size = 14.dp)
+    }
+}
+
+/**
+ * "B3", "PCI 429", "eNB 13321/1", "120°": of these, what there is; the band for the cells of CA, each on its own.
+ * [hide]: for the cell's own name in the file.
+ */
+internal fun stationDetails(fact: MessageFact, cell: NamedCell, match: FileMatch?, hide: (String) -> String = { it }): List<String> {
+    val known = RadioCell(cell.rat, CellRole.NEIGHBOUR, arfcn = cell.channel.takeIf { it >= 0 }, band = cell.band.takeIf { it >= 0 })
+    return listOfNotNull(
+        if (fact.kind == FactKind.CA || fact.kind == FactKind.NR_CA) known.bandName else null,
+        NamedCell(cell.rat, code = cell.code).named,
+        match?.let(::nodeLabel),
+        match?.cell?.name?.takeIf { it.isNotEmpty() && it != match.site.name }?.let(hide),
+        match?.cell?.azimuth?.takeIf { it >= 0 }?.let { "$it°" },
+    )
+}
+
+private fun levelText(dbm: Int): String = "$dbm dBm".replace('-', '−')
+
+/** A cell of a fact as a line of text, for copying. */
+internal fun stationLine(context: Context, fact: MessageFact, cell: NamedCell, match: FileMatch?): String = (
+    listOfNotNull(match?.let { it.site.name + if (it.ambiguous) " ?" else "" }) + stationDetails(fact, cell, match) +
+        listOfNotNull(match?.let { distanceText(context, it) }, cell.level?.let(::levelText))
+).joinToString(" · ")
+
+private val FACT_SIDE = 12.dp
+private val FACT_DOT = 8.dp
+private val FACT_GAP = 10.dp
+
+/** [text] that does not break between a cell's name and its number or a number and its unit. */
+internal fun unbroken(text: String): String = JOINT.replace(text, "\u00A0")
+
+private val JOINT = Regex("(?<=\\b(?:PCI|PSC|BSIC|eNB|gNB|RNC|CID|CI|NCI|TAC|LAC)) (?=\\S)|(?<=\\d) (?=(?:dBm|dB|MHz|kHz|ms|Mbps|Kbps)\\b)")
 
 @StringRes
 private fun FactKind.text(): Int = when (this) {

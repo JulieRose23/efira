@@ -20,7 +20,7 @@ internal object LibreSpeedDirectory {
     const val LIST = "https://librespeed.org/backend-servers/servers.php"
 
     suspend fun servers(client: OkHttpClient): List<SpeedServer> {
-        val body = client.newCall(Request.Builder().url(LIST).build()).await().use { response ->
+        val body = client.newCall(Request.Builder().url(LIST).build()).read { response ->
             if (!response.isSuccessful) throw IOException("LibreSpeed list: HTTP ${response.code}")
             response.body.string()
         }

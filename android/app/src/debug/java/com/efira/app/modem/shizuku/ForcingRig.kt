@@ -99,7 +99,7 @@ object ForcingRig {
         val radio = ShellRadio(Direct)
         val memory = FileMemory(java.io.File(MEMORY))
         val hints = (Direct.shell("getprop ro.soc.manufacturer; getprop ro.hardware; getprop ro.board.platform; getprop gsm.version.ril-impl") + " " + android.os.Build.HARDWARE).lowercase().replace('\n', ' ')
-        val chip = ShizukuForcing.chipOf(hints)
+        val chip = ShizukuForcing.chipOf(hints, com.efira.app.modem.unisoc.UnisocSource.likely())
         val restart = RadioRestart(radio, ::println)
         val phone = Phone(chip == "Qualcomm", chip == "MediaTek", "rig").apply { fewNrBands = listOf(1, 3, 28, 78, 7, 8, 20, 38) }
         val searches = SearchForcing(radio, memory, phone, sight = { _, _ -> null }, restartRadio = { restart.simRadio(it); null }, log = ::println, pause = { })

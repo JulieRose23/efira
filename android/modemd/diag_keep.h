@@ -16,22 +16,69 @@ static struct l3 l3_ring[L3_RING];
 static uint32_t l3_seq;
 
 static int l3_code(uint16_t c) {
-    return c == 0xB0C0 || c == 0xB0E2 || c == 0xB0E3 || c == 0xB0EC || c == 0xB0ED || c == 0xB821 ||
+    return c == 0xB0C0 || c == 0xB0E0 || c == 0xB0E1 || c == 0xB0E2 || c == 0xB0E3 ||
+           c == 0xB0EA || c == 0xB0EB || c == 0xB0EC || c == 0xB0ED || c == 0xB821 ||
            c == 0xB800 || c == 0xB801 || c == 0xB80A || c == 0xB80B ||
            /* random access, for the app's RACH analysis and events */
            c == 0xB061 || c == 0xB062 || c == 0xB167 || c == 0xB168 || c == 0xB169 || c == 0xB16A ||
+           /* NB-IoT random access (MSG1..MSG4) */
+           c == 0xB240 || c == 0xB241 || c == 0xB242 || c == 0xB243 ||
            /* NR random access: trigger and attempt (B88A is also read here for its TA) */
            c == 0xB889 || c == 0xB88A ||
            /* IMS SIP (VoLTE, VoNR) as text, for signalling and calls */
            c == 0x156E ||
+           /* CGPS report server TX/RX (LPP and SUPL ULP positioning payloads) */
+           c == 0x1386 || c == 0x1387 ||
            /* GSM RR (with cell broadcast), GPRS RLC/MAC control, GPRS mobility and sessions, CS NAS (MM, CC) */
            c == 0x512F || c == 0x5226 || c == 0x5230 || c == 0x713A ||
            /* 3G RRC with cell broadcast */
            c == 0x412F ||
+           /* CDMA2000 1xRTT and 1xEV-DO OTA signalling */
+           (c >= 0x1004 && c <= 0x1008) || (c >= 0x1076 && c <= 0x1079) || c == 0x107C ||
            /* the MIB as RRC took it (cell, frame, antennas, bandwidth). B0C0 has a BCCH-BCH number, but neither a
               Snapdragon 750G nor an 8+ Gen 1 writes the MIB there; B0C1 comes once a cell is camped on, in the same
               millisecond as its SIB1. */
            c == 0xB0C1;
+}
+
+/* Whether an LTE NAS log the modem wrote under a security header (0xB0E0, B0E1, B0EA, B0EB: log version, three
+ * bytes of release, then the message) can be read. Qualcomm writes the message after the 6-byte header deciphered
+ * on some modems (then it may be the only copy of it), as ciphertext or zeros on others, and integrity-only messages
+ * beside their plain log. Only a body that starts as a plain message (EMM with header 0, or ESM) is kept; the app
+ * decides the rest. Other codes always pass. */
+static int nas_readable(uint16_t c, const uint8_t *p, int n) {
+    if (c != 0xB0E0 && c != 0xB0E1 && c != 0xB0EA && c != 0xB0EB) return 1;
+    if (n < 4 + 6 + 2) return 0;
+    const uint8_t head = p[4], inner = p[4 + 6];
+    if ((head & 0x0F) != 0x07 || (head >> 4) < 1 || (head >> 4) > 4) return 0;
+    return inner == 0x07 || (inner & 0x0F) == 0x02;
+}
+
+/* The last plain uplink LTE NAS message of each SIM (0xB0E3, B0ED; after 4 bytes of version and release) and when it
+ * came. The modem logs an uplink message plain first, then the same bytes behind the security header (0xB0E1, B0EB):
+ * that copy is not kept. Downlink the protected log comes first and only the app can tell whether it reads whole, so
+ * it pairs those. One plain message pairs once; a longer one than NAS_UP_MAX is not compared. */
+#define NAS_UP_MAX 1024
+#define NAS_TWIN_MS 1000
+static struct { long ms; int n; uint8_t body[NAS_UP_MAX]; } nas_up[SIMS];
+
+/* Whether NAS log [c] of SIM [sub] (1..SIMS) goes into the signalling ring: readable, and not the protected copy of
+ * the uplink message just kept plain. Other codes always pass. Called with the lock held. */
+static int nas_keep(uint16_t c, int sub, const uint8_t *p, int n) {
+    if (!nas_readable(c, p, n)) return 0;
+    if (sub < 1 || sub > SIMS) return 1;
+    if (c == 0xB0E3 || c == 0xB0ED) {
+        nas_up[sub - 1].n = n - 4 >= 0 && n - 4 <= NAS_UP_MAX ? n - 4 : -1;
+        nas_up[sub - 1].ms = now_ms();
+        if (nas_up[sub - 1].n > 0) memcpy(nas_up[sub - 1].body, p + 4, (size_t)nas_up[sub - 1].n);
+        return 1;
+    }
+    if (c != 0xB0E1 && c != 0xB0EB) return 1;
+    const int body = n - 4 - 6;
+    if (body <= 0 || body != nas_up[sub - 1].n || now_ms() - nas_up[sub - 1].ms > NAS_TWIN_MS ||
+        memcmp(p + 4 + 6, nas_up[sub - 1].body, (size_t)body) != 0) return 1;
+    nas_up[sub - 1].n = -1;
+    return 0;
 }
 
 /* Called with the lock held. */
@@ -133,6 +180,10 @@ static void raw_keep(uint16_t code, int sim_number, const uint8_t *pl, int pn) {
         const int end = at ? at + count * (pl[0] <= 10 ? 30 : RTCP_BLOCK) : pn < 13 ? pn : 13;
         if (e->kept > end) e->kept = end;
     }
+    /* Vocoder packet logs carry speech audio after their fixed headers: keep only the headers. */
+    if ((code == 0x1914 || code == 0x1915) && e->kept > 55) e->kept = 55;
+    if ((code == 0x7143 || code == 0x7144) && e->kept > 3) e->kept = 3;
+    if ((code == 0x7B43 || code == 0x7B44) && e->kept > 4) e->kept = 4;
     memcpy(e->data, pl, (size_t)e->kept);
 }
 
@@ -174,11 +225,13 @@ static int write_raw(int fd, const char *in) {
  * look like, without a capture tool. */
 #define RAWS_KEEP 3
 static int write_raws(int fd) {
-    size_t cap = (size_t)NCODES * ((size_t)RAWS_KEEP * (2 * RAW_MAX + 96) + 64) + 128 + (3 * HEADS + MD_HEADS) * (2 * HEAD_BYTES + 40) + MD_KINDS * 48 + LISTED_MOST * 40 + 768;
+    size_t cap = (size_t)NCODES * ((size_t)RAWS_KEEP * (2 * RAW_MAX + 96) + 64) + 128 + (3 * HEADS + MD_HEADS) * (2 * HEAD_BYTES + 40) + MD_KINDS * 48 + LISTED_MOST * 40 + 1024;
     char *out = malloc(cap);
     if (!out) return -1;
     size_t n = 0;
     int first = 1;
+    char sip_json[256];
+    sip_cap_raws_json(sip_json, sizeof sip_json);
     pthread_mutex_lock(&lock);
     n += (size_t)snprintf(out + n, cap - n, "{\"ok\":true,\"version\":\"%s\",", HELPER_VERSION);
     /* Counts received and read: DCI logs per client without and with the SIM-naming header, logs of requested codes
@@ -238,7 +291,7 @@ static int write_raws(int fd) {
         if (k->wrapped == 2) n += (size_t)snprintf(out + n, cap - n, "%s\"kernel %02X%04X\":%u", i ? "," : "", k->version, k->code, k->count);
         else n += (size_t)snprintf(out + n, cap - n, "%s\"%s %02x%s\":%u", i ? "," : "", header, k->command, inner, k->count);
     }
-    n += (size_t)snprintf(out + n, cap - n, "},\"logs\":[");
+    n += (size_t)snprintf(out + n, cap - n, "},%s,\"logs\":[", sip_json);
     for (int k = 0; k < NCODES; k++) {
         if (l3_code(CODES[k])) continue;
         uint32_t seen = raw_count[k];

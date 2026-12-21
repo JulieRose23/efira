@@ -309,7 +309,7 @@ object TrackLabels {
  * Draws [TrackLabels] on the map: each label from its zoom (`z`) on; where labels still overlap, the coarser one stays
  * (`k`). Labels sit off the track: above or below an east–west stretch, left or right of a north–south one. A stop's
  * label ends with "avg" and its duration. A track coloured by cell gets each cell's name at the middle of its stretches
- * instead. The text uses the map's own glyphs ([FONT]).
+ * instead. The text is in the app's font ([MapGlyphs]).
  *
  * At a past moment (MapEngine.setModemMoment) labels on the track ahead are muted like the track there
  * (ModemTrack.ahead) and yield to the others: they are separate layers ([AHEAD]) underneath.
@@ -350,7 +350,7 @@ object TrackLabelLayers {
 
     /**
      * MapLibre puts an inline image's bottom 1 em below the line top (its shaping "aligns bottom of an image to a
-     * baseline level": its own baseline, not the font's), which in Noto Sans at 12 px is [IMAGE_DROP_DP] below the
+     * baseline level": its own baseline, not the font's), which at 12 px is [IMAGE_DROP_DP] below the
      * digits' foot; their middle is [DIGITS_MIDDLE_DP] above it (figures ≈ 0.71 em). Images are drawn that much higher
      * in their bitmaps, over a clear strip, so their middle lines up with the digits' (without it a mark sits ≈ 1.7 dp
      * low).
@@ -366,12 +366,6 @@ object TrackLabelLayers {
      * sees that zoom itself.
      */
     private const val SOURCE_MAX_ZOOM = 20
-
-    /**
-     * A font every base map's glyphs include: OpenFreeMap's (its vector style, and MapStyles.GLYPHS for raster ones)
-     * and CARTO's. Not Bold: CARTO lacks it, and a label in a font the map lacks is not drawn.
-     */
-    private const val FONT = "Noto Sans Regular"
 
     /** Unit colour: Theme.kt's mutedForeground, light and dark. */
     private const val UNIT_LIGHT = 0xFF636A6E.toInt()
@@ -404,7 +398,7 @@ object TrackLabelLayers {
         setFade(style, fade)
         style.addSource(GeoJsonSource(SOURCE, json, GeoJsonOptions().withMaxZoom(SOURCE_MAX_ZOOM)))
         style.addSource(GeoJsonSource(SOURCE_CELLS, cellsJson))
-        addPlate(style, dark, density)
+        addPlate(style, PLATE, dark, density)
         style.addImage(DOWN_MARK, mark(up = false, if (dark) DOWN_DARK else DOWN_LIGHT, density))
         style.addImage(UP_MARK, mark(up = true, UP, density))
         ModemTrack.CELL_COLORS.forEachIndexed { index, color -> style.addImage("$CELL_DOT$index", cellDot(color, density)) }
@@ -412,7 +406,6 @@ object TrackLabelLayers {
         style.addImage(DOWN_MARK + AHEAD, mark(up = false, ModemTrack.ahead(if (dark) DOWN_DARK else DOWN_LIGHT, muted), density))
         style.addImage(UP_MARK + AHEAD, mark(up = true, ModemTrack.ahead(UP, muted), density))
         ModemTrack.CELL_COLORS.forEachIndexed { index, color -> style.addImage("$CELL_DOT_AHEAD$index", cellDot(ModemTrack.ahead(color, muted), density)) }
-        val ink = if (dark) 0xFFF2F5F8.toInt() else 0xFF04080C.toInt()
         val across = arrayOf(Property.TEXT_ANCHOR_BOTTOM, Property.TEXT_ANCHOR_TOP)
         val along = arrayOf(Property.TEXT_ANCHOR_LEFT, Property.TEXT_ANCHOR_RIGHT)
         for (ahead in listOf(AHEAD, "")) for ((id, anchors) in listOf(LAYER_ACROSS to across, LAYER_ALONG to along, LAYER_CELLS to across + along)) {
@@ -421,9 +414,8 @@ object TrackLabelLayers {
             val order = if (id == LAYER_CELLS) Expression.product(Expression.literal(-1), Expression.get("k")) else Expression.get("k")
             style.addLayer(
                 SymbolLayer(id + ahead, source).withProperties(
-                    PropertyFactory.textFont(arrayOf(FONT)),
+                    PropertyFactory.textFont(arrayOf(MapGlyphs.NAME)),
                     PropertyFactory.textSize(12f),
-                    PropertyFactory.textColor(if (ahead.isEmpty()) ink else muted),
                     PropertyFactory.textVariableAnchor(anchors),
                     PropertyFactory.textRadialOffset(1f),
                     PropertyFactory.textPadding(3f),
@@ -454,7 +446,7 @@ object TrackLabelLayers {
             style.getLayer(LAYER_CELLS + ahead)?.setProperties(
                 PropertyFactory.visibility(if (parts.cells) Property.VISIBLE else Property.NONE),
                 PropertyFactory.textField(
-                    Expression.format(Expression.formatEntry(Expression.image(dot)), Expression.formatEntry(" "), Expression.formatEntry(Expression.get("n"))),
+                    Expression.format(Expression.formatEntry(Expression.image(dot)), Expression.formatEntry(" "), Expression.formatEntry(Expression.get("n"), inked(ahead))),
                 ),
             )
         }
@@ -503,9 +495,9 @@ object TrackLabelLayers {
     /** Enabled parts in order: the condition that a label has each, and its text (marks muted when [ahead]). */
     private fun wanted(parts: Parts, ahead: String): List<Pair<Expression, Array<Expression.FormatEntry>>> {
         val wanted = ArrayList<Pair<Expression, Array<Expression.FormatEntry>>>()
-        parts.unit?.let { unit -> wanted += Expression.has("v") to level(unit) }
-        if (parts.down) wanted += Expression.has("d") to way(DOWN_MARK + ahead, "d")
-        if (parts.up) wanted += Expression.has("u") to way(UP_MARK + ahead, "u")
+        parts.unit?.let { unit -> wanted += Expression.has("v") to level(unit, ahead) }
+        if (parts.down) wanted += Expression.has("d") to way(DOWN_MARK, "d", ahead)
+        if (parts.up) wanted += Expression.has("u") to way(UP_MARK, "u", ahead)
         return wanted
     }
 
@@ -545,36 +537,37 @@ object TrackLabelLayers {
     private fun unitColor(): Int = if (dark) UNIT_DARK else UNIT_LIGHT
 
     /** The value (TrackLabels.valueText), then [unit] in the muted colour. */
-    private fun level(unit: String): Array<Expression.FormatEntry> = arrayOf(
-        Expression.formatEntry(Expression.get("v")),
+    private fun level(unit: String, ahead: String): Array<Expression.FormatEntry> = arrayOf(
+        Expression.formatEntry(Expression.get("v"), inked(ahead)),
         Expression.formatEntry(" $unit", Expression.FormatOption.formatTextColor(unitColor())),
     )
 
     /** Direction mark, [MARK_GAP], then the rate written under [key] (TrackLabels.rateText). */
-    private fun way(mark: String, key: String): Array<Expression.FormatEntry> = arrayOf(
-        Expression.formatEntry(Expression.image(Expression.literal(mark))),
+    private fun way(mark: String, key: String, ahead: String): Array<Expression.FormatEntry> = arrayOf(
+        Expression.formatEntry(Expression.image(Expression.literal(mark + ahead))),
         Expression.formatEntry(MARK_GAP),
-        Expression.formatEntry(Expression.get(key)),
+        Expression.formatEntry(Expression.get(key), inked(ahead)),
     )
 
-    /** Label background like FileSiteImages.chip: 4 dp corners, theme glass, hairline border; its centre stretches. */
-    private fun addPlate(style: Style, dark: Boolean, density: Float) {
-        val corner = 4f * density
+    /**
+     * A label's colour, given to each of its parts: next to a part with its own, the layer's stays that of the base map
+     * before.
+     */
+    internal fun ink(dark: Boolean): Int = if (dark) 0xFFEEF3F8.toInt() else 0xFF0D1117.toInt()
+
+    private fun inked(ahead: String): Expression.FormatOption = Expression.FormatOption.formatTextColor(if (ahead.isEmpty()) ink(dark) else unitColor())
+
+    /** Adds a label's background as image [id]: a plain round-cornered plate, [dark] or light; its centre stretches. */
+    internal fun addPlate(style: Style, id: String, dark: Boolean, density: Float) {
+        val corner = 7f * density
         val side = ceil(2 * corner + 2 * density).toInt()
         val bitmap = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
         bitmap.density = (density * 160).roundToInt()
         val canvas = Canvas(bitmap)
-        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = if (dark) 0xE612171A.toInt() else 0xEBFFFFFF.toInt() }
-        val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.style = Paint.Style.STROKE
-            strokeWidth = density * 0.75f
-            color = if (dark) 0x33FFFFFF else 0x24000000
-        }
-        val inset = line.strokeWidth / 2
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = if (dark) 0xCC12171A.toInt() else 0xE6FFFFFF.toInt() }
         canvas.drawRoundRect(RectF(0f, 0f, side.toFloat(), side.toFloat()), corner, corner, fill)
-        canvas.drawRoundRect(RectF(inset, inset, side - inset, side - inset), corner - inset, corner - inset, line)
         val middle = listOf(ImageStretches(corner, side - corner))
-        style.addImage(PLATE, bitmap, middle, middle, ImageContent(0f, 0f, side.toFloat(), side.toFloat()))
+        style.addImage(id, bitmap, middle, middle, ImageContent(0f, 0f, side.toFloat(), side.toFloat()))
     }
 
     /** Bitmap for an inline image [sideDp] across; a clear strip below lifts it level with the digits (+ [nudgeDp]). */

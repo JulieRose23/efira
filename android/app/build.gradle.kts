@@ -43,7 +43,7 @@ val buildCommit: String = git("rev-parse", "--short=8", "HEAD")?.takeIf { it.isN
 val snapshotBuild: Int? = rootProject.file("version.properties").takeIf { it.isFile }
     ?.let { file -> Properties().apply { file.inputStream().use { load(it) } }.getProperty("build")?.trim()?.toIntOrNull() }
 val commitCount: Int = snapshotBuild ?: git("rev-list", "--count", "HEAD")?.toIntOrNull() ?: 1
-val versionLabel = "1.6-beta"
+val versionLabel = "1.7-beta"
 
 // Machine-local values, never in git: the SDK path and the efira.* keys below.
 val localProperties = Properties().apply {
@@ -179,8 +179,33 @@ android.sourceSets.getByName("main").assets.srcDir(modemdOut.get().asFile)
 if (profileCapture != null) {
     android.sourceSets.getByName("release").manifest.srcFile("src/profileCapture/AndroidManifest.xml")
 }
+// The raw log readers (modemd/build-readers.sh: efira-qdss, efira-sdmread, efira-muxread), as native libraries: the app
+// runs them itself, without root, to make a modem log of a raw one (modem/log/RawImport.kt). Android runs an app's own
+// programs only from its native library folder.
+val readersOut = layout.buildDirectory.dir("generated/readers")
+val buildReaders by tasks.registering(Exec::class) {
+    val source = rootProject.file("modemd")
+    inputs.files(fileTree(source) { include("*.c", "*.h", "build-readers.sh", "read/*.c", "read.paths") })
+    // Where read/ does not hold the mains, read.paths says where they live.
+    val paths = File(source, "read.paths")
+    if (paths.isFile) inputs.files(paths.readLines().filter { !it.startsWith("#") && ' ' in it }.map { File(source, it.substringAfter(' ').trim()) })
+    outputs.dir(readersOut)
+    val made = readersOut.get().asFile
+    doFirst { made.deleteRecursively() }
+    environment("ANDROID_HOME", localProperties.getProperty("sdk.dir") ?: System.getenv("ANDROID_HOME").orEmpty())
+    commandLine("sh", File(source, "build-readers.sh").absolutePath, made.absolutePath)
+}
+android.sourceSets.getByName("main").jniLibs.srcDir(readersOut.get().asFile)
 // -PnoModemd=true: the app's classes without the phone's root helpers (no NDK needed) — what the log viewer builds from.
-if (providers.gradleProperty("noModemd").orNull != "true") tasks.named("preBuild") { dependsOn(buildModemd) }
+if (providers.gradleProperty("noModemd").orNull != "true") tasks.named("preBuild") { dependsOn(buildModemd, buildReaders) }
+
+// The raw log converter (efira.raw, Java), the desktop viewers' own: the app runs it to open a raw modem log. Its
+// command-line entries for the desktop (a track added to a log, a log exported, the Windows request) are left out.
+val rawEngine = file("src/rawlog/java").takeIf { it.isDirectory } ?: rootProject.file("../shared/engine/raw/src")
+android.sourceSets.getByName("main").java.srcDir(rawEngine)
+tasks.withType<JavaCompile>().configureEach {
+    exclude("efira/raw/AddTrack.java", "efira/raw/Export.java", "efira/raw/ReadTrack.java", "efira/raw/Request.java")
+}
 
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.09.00"))

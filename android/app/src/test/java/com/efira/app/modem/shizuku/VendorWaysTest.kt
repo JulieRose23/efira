@@ -20,14 +20,22 @@ class VendorWaysTest {
 
     @Test
     fun theChipIsToldByWhatThePhoneSaysOfItself() {
-        assertEquals("Qualcomm", ShizukuForcing.chipOf("qti qcom lito qualcomm ril 1.0 qcom"))
-        assertEquals("MediaTek", ShizukuForcing.chipOf("mediatek mt6833 mt6833 android reference-ril mt6833"))
+        assertEquals("Qualcomm", ShizukuForcing.chipOf("qti qcom lito qualcomm ril 1.0 qcom", unisoc = false))
+        assertEquals("MediaTek", ShizukuForcing.chipOf("mediatek mt6833 mt6833 android reference-ril mt6833", unisoc = false))
         // A Tensor Pixel with a MediaTek modem names it only in its radio software string.
-        assertEquals("MediaTek", ShizukuForcing.chipOf("google tegu zuma mtk-t900-release tegu"))
-        assertEquals("Tensor", ShizukuForcing.chipOf("google tokay zumapro samsung s.lsi vendor ril tokay"))
-        assertEquals("Exynos", ShizukuForcing.chipOf("samsung s5e9925 universal9925 samsung ril"))
-        assertEquals("Unisoc", ShizukuForcing.chipOf("unisoc ums9230_4h10 ums9230 android reference-ril"))
-        assertEquals("unknown", ShizukuForcing.chipOf("acme board"))
+        assertEquals("MediaTek", ShizukuForcing.chipOf("google tegu zuma mtk-t900-release tegu", unisoc = false))
+        assertEquals("Tensor", ShizukuForcing.chipOf("google tokay zumapro samsung s.lsi vendor ril tokay", unisoc = false))
+        assertEquals("Exynos", ShizukuForcing.chipOf("samsung s5e9925 universal9925 samsung ril", unisoc = false))
+        assertEquals("unknown", ShizukuForcing.chipOf("acme board", unisoc = false))
+    }
+
+    @Test
+    fun unisocIsToldByTheOneDetectorOnly() {
+        assertEquals("Unisoc", ShizukuForcing.chipOf("unisoc ums9230_4h10 ums9230 android reference-ril", unisoc = true))
+        assertEquals("Unisoc", ShizukuForcing.chipOf("acme board", unisoc = true))
+        // The strings alone do not make a phone UNISOC: that is UnisocSource.likely's exact rule.
+        assertEquals("unknown", ShizukuForcing.chipOf("unisoc ums9230_4h10 ums9230 android reference-ril", unisoc = false))
+        assertEquals("unknown", ShizukuForcing.chipOf("spreadtrum sp9863a sprd", unisoc = false))
     }
 
     // ── Unisoc ──
@@ -40,6 +48,30 @@ class VendorWaysTest {
         assertEquals(listOf(7, 8), UnisocBands.lteBands(listOf(0, 0, 0, 0b11000000)))
         // NR: paired bands, an empty word, unpaired bands.
         assertEquals(listOf(1, 28, 41, 78), UnisocBands.nrBands(listOf(1 or (1 shl 9), 0, (1 shl 4) or (1 shl 8))))
+        // A modem's LTE capability reply to AT+SPLBAND=5, same words.
+        assertEquals(listOf(1, 3, 5, 8, 39, 41), UnisocBands.lteBands(listOf(0, 320, 0, 149, 0)))
+    }
+
+    @Test
+    fun unisocListsTheFddBandsItHasAndOffersOnlyWhatThePhoneTold() {
+        fun modem(fdd: String) = UnisocBands { command ->
+            when (command) {
+                "AT+SPLBAND=0" -> "+SPLBAND: 0,0,0,0\nOK"
+                "AT+SPBANDCTRL=0,5" -> fdd
+                else -> "ERROR"
+            }
+        }
+        assertEquals(listOf(1, 3, 7, 20), modem("+SPBANDCTRL: 5,1,3,7,20\r\nOK").read(false).lteHas)
+        assertEquals(emptyList<Int>(), modem("+SPBANDCTRL: 5\r\nOK").read(false).lteHas)
+        assertNull(modem("ERROR").read(false).lteHas)
+        assertNull(modem("+SPBANDCTRL: 4,1,3\r\nOK").read(false).lteHas)
+        assertNull(UnisocBands { command -> if (command == "AT+SPLBAND=0") "+SPLBAND: 0,0,0,0\nOK" else throw java.io.IOException("gone") }.read(false).lteHas)
+
+        // The modem's FDD list, the bands this phone has been on (TDD B40 here), and those now on; nothing else.
+        val nameable = (1..64).toList()
+        assertEquals(setOf(1, 3, 7, 20, 40), ShizukuForcing.unisocLte(emptyList(), listOf(1, 3, 7, 20), emptyList(), setOf(40), nameable))
+        assertEquals(setOf(3, 38), ShizukuForcing.unisocLte(emptyList(), emptyList(), listOf(3), setOf(38, 71), nameable))
+        assertEquals(emptySet<Int>(), ShizukuForcing.unisocLte(emptyList(), emptyList(), emptyList(), emptySet(), nameable))
     }
 
     @Test

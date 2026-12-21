@@ -13,12 +13,24 @@ internal enum class ModemPage(val key: String) {
 
 /** One page set per radio mode, each with its own order; [PLAIN] is used without root. */
 internal enum class PageSet(val key: String, val label: String) {
-    NSA("nr-nsa", "NR-NSA"), SA("nr-sa", "NR-SA"), LTE("lte", "LTE"), UMTS("wcdma", "WCDMA"), GSM("gsm", "GSM"), PLAIN("plain", "");
+    NSA("nr-nsa", "NR-NSA"), SA("nr-sa", "NR-SA"), LTE("lte", "LTE"), UMTS("wcdma", "WCDMA"),
+    EVDO("evdo", "1xEV"), CDMA("cdma", "CDMA"), GSM("gsm", "GSM"),
+    PLAIN("plain", "");
 
     companion object {
-        val MODES = listOf(NSA, SA, LTE, UMTS, GSM)
+        val MODES = listOf(NSA, SA, LTE, UMTS, EVDO, CDMA, GSM)
+
+        /** Sets of technologies hardly any network still runs: offered for ordering only once met ([pillShown]). */
+        val DORMANT = setOf(EVDO, CDMA)
     }
 }
+
+/**
+ * Whether the page-order sheet offers [mode]: always, unless it is [PageSet.DORMANT]; then only while it is the set on
+ * screen ([onScreen]), the one picked in the sheet ([picked]) or one with a saved order of its own.
+ */
+internal fun pillShown(mode: PageSet, onScreen: PageSet, picked: PageSet?, orders: PageOrders): Boolean =
+    mode !in PageSet.DORMANT || mode == onScreen || mode == picked || orders.of(mode) != null
 
 /** Returns the page set for the SIM's mode; always [PageSet.PLAIN] without root, unless [l1]. */
 internal fun pageSetOf(source: SourceKind?, sim: ResolvedSim, l1: Boolean = false): PageSet {
@@ -29,6 +41,8 @@ internal fun pageSetOf(source: SourceKind?, sim: ResolvedSim, l1: Boolean = fals
         nsa(sim) -> PageSet.NSA
         rat == Rat.LTE || rat == null -> PageSet.LTE
         rat == Rat.GSM -> PageSet.GSM
+        rat == Rat.CDMA -> PageSet.CDMA
+        rat == Rat.EVDO -> PageSet.EVDO
         else -> PageSet.UMTS
     }
 }
@@ -62,10 +76,13 @@ internal fun defaultPages(source: SourceKind?, set: PageSet, l1: Boolean = false
             ModemPage.GRAPH, ModemPage.SESSIONS, ModemPage.DATA, ModemPage.RACH, ModemPage.CELLS, ModemPage.CONFIG, ModemPage.DEDICATED,
             ModemPage.SIGNALLING, ModemPage.EVENTS,
         )
-        // HSPA pages are missing until the modem's HSPA statistics are read.
+        // WCDMA Data Metrics covers HSDPA / DC-HSDPA, HSUPA / EUL and RLC AM.
         PageSet.UMTS -> listOf(
             ModemPage.GRAPH, ModemPage.SESSIONS, ModemPage.RACH, ModemPage.DATA, ModemPage.CELLS, ModemPage.DEDICATED, ModemPage.GNSS,
             ModemPage.CONFIG, ModemPage.SIGNALLING, ModemPage.EVENTS,
+        )
+        PageSet.EVDO, PageSet.CDMA -> listOf(
+            ModemPage.GRAPH, ModemPage.DATA, ModemPage.CELLS, ModemPage.DEDICATED, ModemPage.CONFIG, ModemPage.SIGNALLING, ModemPage.EVENTS,
         )
     }
     // No per-modem filter: Site Carriers comes from LTE signalling, and Shannon also logs RACH attempts (0x55, 0x17),
@@ -138,6 +155,8 @@ internal fun pageTitle(page: ModemPage, set: PageSet, source: SourceKind?): Stri
         PageSet.SA -> "SA"
         PageSet.GSM -> "GSM"
         PageSet.UMTS -> "WCDMA"
+        PageSet.EVDO -> "1xEV"
+        PageSet.CDMA -> "CDMA"
         else -> "LTE"
     }
     return when (page) {
@@ -177,6 +196,8 @@ internal fun pageTitle(page: ModemPage, set: PageSet, source: SourceKind?): Stri
         ModemPage.DATA -> when {
             android && plain -> "Data Metrics"
             set == PageSet.GSM -> "GPRS Data Metrics"
+            set == PageSet.CDMA -> "1xRTT Data"
+            set == PageSet.EVDO -> "1xEV Data"
             else -> "$mode Data Metrics"
         }
         ModemPage.DEDICATED -> "$mode Dedicated Mode"

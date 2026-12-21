@@ -9,10 +9,13 @@ import com.efira.app.modem.ModemEvent
 import com.efira.app.modem.ModemJournal
 import com.efira.app.modem.ModemProcessor
 import com.efira.app.modem.RachAccess
+import com.efira.app.modem.RadioCell
 import com.efira.app.modem.Reading
 import com.efira.app.modem.Sample
 import com.efira.app.modem.SimSessions
+import com.efira.app.modem.asn1.FactKind
 import com.efira.app.modem.asn1.MessageDecoder
+import com.efira.app.modem.asn1.NamedCell
 import com.efira.app.modem.pooled
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.L3Stream
@@ -79,6 +82,7 @@ class ModemSession private constructor(
     private val processor: ModemProcessor,
     private val writer: LogWriter?,
     shannon: com.efira.app.modem.sec.SdmState,
+    private val preset: Int = org.tukaani.xz.LZMA2Options.PRESET_DEFAULT,
 ) {
     /** The log file; it moves when the session is saved, and writing continues into it. */
     @Volatile
@@ -87,7 +91,10 @@ class ModemSession private constructor(
 
     private val lock = Any()
 
-    private class ReadingRef(val at: Long, val chunk: Int, val index: Int)
+    private class ReadingRef(val at: Long, val chunk: Int, val index: Int) {
+        /** As [store] returns it. */
+        val key: Long get() = (chunk.toLong() shl 32) or index.toLong()
+    }
 
     private val readings = Track<ReadingRef> { it.at }
     private val places = Track<Timed<LatLon>> { it.at }
@@ -128,9 +135,18 @@ class ModemSession private constructor(
     private val linkHold = com.efira.app.modem.LinkHold(pool)
     private val samples = Array(SLOTS) { Track<Sample> { it.at } }
 
-    /** Finds Shannon readings whose NR identity belongs to an earlier cell; the slots dropped, by reading ref. */
-    private val nrIdentity = com.efira.app.modem.sec.SdmNrIdentity()
-    private val nrIdentityLeftOut = HashMap<Long, Set<Int>>()
+    /** Each SIM's serving cell as it changed: what it is known by, without levels. */
+    private val served = Array(SLOTS) { Track<Timed<RadioCell>> { it.at } }
+
+    /** An identity that stayed as the serving cell's PCI or channel changed, and since when ([ingestServed]). */
+    private val leftBehind = arrayOfNulls<Timed<Long>>(SLOTS)
+
+    /**
+     * Names the cells of Shannon readings, and of Android's on a Shannon phone ([com.efira.app.modem.sec.SdmIdentity]);
+     * what it changed, by reading ref.
+     */
+    private val identity = com.efira.app.modem.sec.SdmIdentity(android = com.efira.app.modem.sec.ShannonSource.likely(meta.chip, meta.baseband))
+    private val identities = HashMap<Long, Map<Int, com.efira.app.modem.sec.SdmIdentity.Identity>>()
 
     /**
      * Signalling reassembly state: segmented messages, messages split across two logs, and the Shannon decoder state
@@ -224,7 +240,7 @@ class ModemSession private constructor(
 
     /**
      * Adds a reading ([record] is what the log keeps) and returns it as the session shows it, which the live page
-     * should show too (Shannon: stale NR identity removed, [com.efira.app.modem.sec.SdmNrIdentity]).
+     * should show too (Shannon: each cell with its own identity, [com.efira.app.modem.sec.SdmIdentity]).
      */
     fun addReading(record: LogRecord, reading: Reading): Reading = synchronized(lock) {
         val shown = ingestReading(record.at, store(record), reading)
@@ -321,17 +337,31 @@ class ModemSession private constructor(
         readings.add(ReadingRef(at, (ref ushr 32).toInt(), ref.toInt()))
         touch(at)
         if (given !is Reading.Cells) return given
-        // Drop a Shannon NR identity left over from an earlier cell, now and whenever the reading is unpacked again.
-        val stale = nrIdentity.stale(given)
-        if (stale.isNotEmpty()) nrIdentityLeftOut[ref] = stale
-        val reading = com.efira.app.modem.sec.SdmNrIdentity.without(given, stale)
+        // Now, and whenever the reading is unpacked again.
+        val named = identity.of(given)
+        if (named.isNotEmpty()) identities[ref] = named
+        val reading = com.efira.app.modem.sec.SdmIdentity.with(given, named)
         for (event in processor.onReading(reading.snapshot)) slot(event.slot)?.let { events[it].add(event) }
         linkHold.on(reading.snapshot)?.let { linkHelds.add(Timed(at, it)) }
         for (sim in reading.snapshot.sims) {
             val sample = sampleOf(at, sim)?.pooled(pool) ?: continue
             slot(sim.slot)?.let { samples[it].add(sample) }
+            sim.primary?.let { cell -> slot(sim.slot)?.let { ingestServed(it, at, cell) } }
         }
         return reading
+    }
+
+    private fun ingestServed(slot: Int, at: Long, cell: RadioCell) {
+        val track = served[slot]
+        val last = if (track.size > 0) track[track.size - 1].value else null
+        val sameRadio = last != null && last.rat == cell.rat && last.pci == cell.pci && last.arfcn == cell.arfcn
+        // Past a handover some modems give the new PCI with the last cell's identity for up to a quarter of a second.
+        val left = leftBehind[slot]
+        val stale = cell.cellId != null && if (sameRadio) left != null && left.value == cell.cellId && at - left.at < IDENTITY_SETTLE_MS else (last?.cellId ?: left?.value) == cell.cellId
+        if (!stale) leftBehind[slot] = null else if (!sameRadio) leftBehind[slot] = Timed(at, cell.cellId!!)
+        val id = cell.cellId.takeUnless { stale }
+        if (sameRadio && last!!.cellId == id && last.tac == cell.tac && last.mcc == cell.mcc && last.mnc == cell.mnc) return
+        track.add(Timed(at, RadioCell(cell.rat, cell.role, cell.mcc, cell.mnc, cell.tac, id, cell.pci, cell.arfcn)))
     }
 
     private fun ingestSignals(raws: List<QcLogRaw>) {
@@ -350,8 +380,16 @@ class ModemSession private constructor(
         val at = raws.maxOf { it.at }
         if (parsed.isEmpty()) return
         val changes = processor.onLogs(parsed)
-        for (message in changes.messages) slot(message.sim - 1)?.let { messages[it].add(message) }
+        for (message in changes.messages) {
+            slot(message.sim - 1)?.let { messages[it].add(message) }
+            identity.on(message)
+        }
         for (event in changes.events) slot(event.slot)?.let { events[it].add(event) }
+        keep(at, changes)
+    }
+
+    /** Files under [at] what [changes] say of the state: accesses, bearers, cells, bands. */
+    private fun keep(at: Long, changes: ModemProcessor.Changes) {
         changes.rach?.let { rach.add(Timed(at, it)) }
         changes.sessions?.let { agreed.add(Timed(at, it)) }
         changes.prefixes?.let { prefixes.add(Timed(at, it)) }
@@ -424,7 +462,7 @@ class ModemSession private constructor(
 
     private fun maybeSeal(at: Long) {
         if (writer == null || closed) return
-        if (builder.rawSize >= CHUNK_BYTES || at - builder.firstAt >= CHUNK_MS) seal()
+        if (builder.rawSize >= CHUNK_BYTES || at - builder.startedAt >= CHUNK_MS) seal()
     }
 
     /** Seals the open chunk (packed and written on the writing thread) and starts the next. */
@@ -438,7 +476,7 @@ class ModemSession private constructor(
         io?.execute {
             val info = try {
                 if (writeFailed) null else {
-                    val packed = sealed.pack()
+                    val packed = sealed.pack(preset = preset)
                     val offset = target.seal(packed)
                     ChunkInfo(offset, packed.codec, packed.dictionary, packed.rawLength, packed.packed.size, packed.records, packed.firstAt, packed.lastAt, packed.crc)
                 }
@@ -492,7 +530,7 @@ class ModemSession private constructor(
             ingestApp(note)
         }
         diagBuilder.put(record)
-        if (diagBuilder.rawSize >= DIAG_CHUNK_BYTES || record.at - diagBuilder.firstAt >= DIAG_CHUNK_MS) sealDiag()
+        if (diagBuilder.rawSize >= DIAG_CHUNK_BYTES || record.at - diagBuilder.startedAt >= DIAG_CHUNK_MS) sealDiag()
     }
 
     /** Packs the raw-DIAG chunk on [diagPacker], then inserts it before the open end, which is rewritten after it. */
@@ -545,27 +583,37 @@ class ModemSession private constructor(
 
     /**
      * Seals the open chunks and waits until they are on disk: the file then holds all but the newest records
-     * ([LogCut] of a log being written). Blocking.
+     * ([LogCut] of a log being written). Returns the time of the earliest record that did not get there (the disk is
+     * full), null if all did. Blocking.
      */
-    fun checkpoint() {
-        synchronized(lock) {
-            if (writer == null || closed) return
-            sealDiag()
-            seal()
+    fun checkpoint(): Long? {
+        val sealed = synchronized(lock) {
+            if (writer == null) return null
+            if (!closed) {
+                sealDiag()
+                seal()
+            }
+            chunks.size
         }
-        // Shut down meanwhile (the log ended): close() has written everything.
-        runCatching { drain() }
+        // Shut down meanwhile (the log ended): close() writes everything, and is waited for.
+        if (runCatching { drain() }.isFailure) runCatching {
+            if (diagPacker?.isShutdown == true) diagPacker.awaitTermination(30, TimeUnit.SECONDS)
+            if (io?.isShutdown == true) io.awaitTermination(30, TimeUnit.SECONDS)
+        }
+        return synchronized(lock) { pending.filterKeys { it < sealed }.values.minOfOrNull { records -> records.minOf { it.at } } }
     }
 
     /**
      * What a part of this log from [from] to [to] needs ahead of its first record ([LogCut]), each at its own time:
      * the last fix if at most [LEAD_PLACE_MS] old; Android's last word on each SIM's data, network, links and IMS voice;
-     * an indoor walk going on at [from] (its plan and pins so far) and the plans of the part's own pins.
+     * the signalling that named the cells of [from] ([namedBy]); an indoor walk going on at [from] (its plan and pins so
+     * far) and the plans of the part's own pins.
      */
     fun lead(from: Long, to: Long): List<LogRecord> = synchronized(lock) {
         val out = ArrayList<LogRecord>()
         places.last(from - 1)?.takeIf { from - it.at <= LEAD_PLACE_MS }?.let { out += PlaceRecord(it.at, it.value.lat, it.value.lon) }
         for (track in androidStates.values) track.last(from - 1)?.takeIf { it.at < from }?.let { out += SignalRecord(it) }
+        for (slot in 0 until SLOTS) out += namedBy(slot, from)
         val steps = indoor.all()
         val before = steps.filter { it.at < from }
         val plans = HashMap<Long, Timed<IndoorStep>>()
@@ -578,6 +626,21 @@ class ModemSession private constructor(
         // Unpin counts the walk's pins from its start, so the walk goes whole.
         if (going != null) for (step in before) if (step.at >= going.startAt && step.value !is IndoorStep.Plan) out += IndoorRecord(step.at, step.value)
         out.sortedBy { it.at }
+    }
+
+    /**
+     * The handover command and the SIB1 that named the cell the SIM in [slot] was on before [at], where the modem's record
+     * named another ([com.efira.app.modem.sec.SdmIdentity]): without them a log beginning at [at] has only that record.
+     */
+    private fun namedBy(slot: Int, at: Long): List<LogRecord> {
+        val ref = readings.last(at - 1) ?: return emptyList()
+        val own = identities[ref.key]?.get(slot)?.cellId ?: return emptyList()
+        val heard = messages[slot].upTo(at - 1)
+        fun L3Message.names(kind: FactKind, cell: (NamedCell) -> Boolean) = facts.any { fact -> fact.kind == kind && fact.cells.any(cell) }
+        val sib1 = heard.indexOfLast { message -> message.names(FactKind.CELL) { it.id == own } }
+        val command = heard.subList(0, sib1.coerceAtLeast(0)).indexOfLast { message -> message.names(FactKind.HANDOVER) { it.code >= 0 } }
+        if (command < 0 || heard[sib1].at - heard[command].at > COMMANDED_MS) return emptyList()
+        return listOf(heard[command], heard[sib1]).mapNotNull(com.efira.app.modem.sec.SdmDecode::rawOf).map(::SignalRecord)
     }
 
     /** Waits for the writing thread to catch up (tests read the file meanwhile). */
@@ -598,6 +661,37 @@ class ModemSession private constructor(
     fun view(at: Long): SessionView {
         val ref = readings.last(at)
         return snapshot(at)(ref?.let(::readingOf), ref?.at)
+    }
+
+    /** The serving cell of the SIM in [slot] at [at], or its last one before: only what it is known by. */
+    fun servedAt(slot: Int, at: Long): RadioCell? = slot(slot)?.let { served[it].last(at)?.value }
+
+    /** The serving cells of the SIM in [slot] up to [at], as they changed: only what they are known by. */
+    fun servedUpTo(slot: Int, at: Long): List<Timed<RadioCell>> = slot(slot)?.let { served[it].upTo(at) }.orEmpty()
+
+    /**
+     * The cell with this channel (any for −1) and code that served the SIM in [slot] at [at], or at the nearest moment to it
+     * within [SAME_CELL_MS], with its identity: a report or a handover has only channel and code, the phone on the cell
+     * knows which it is. Null if the phone was on none.
+     */
+    fun servedAs(slot: Int, at: Long, rat: com.efira.app.modem.Rat, channel: Int, code: Int): RadioCell? {
+        val track = served[slot(slot) ?: return null]
+        fun known(index: Int): RadioCell? =
+            track[index].value.takeIf { it.cellId != null && it.rat == rat && it.pci == code && (channel < 0 || it.arfcn == channel) }
+        val now = track.count(at) - 1
+        if (now >= 0) known(now)?.let { return it }
+        // Each served from its own time to the next one's.
+        var before = now - 1
+        while (before >= 0 && known(before) == null && at - track.keyAt(before + 1) <= SAME_CELL_MS) before--
+        val past = if (before >= 0) known(before)?.let { at - track.keyAt(before + 1) }?.takeIf { it <= SAME_CELL_MS } else null
+        var after = now + 1
+        while (after < track.size && known(after) == null && track.keyAt(after) - at <= SAME_CELL_MS) after++
+        val next = if (after < track.size) known(after)?.let { track.keyAt(after) - at }?.takeIf { it <= SAME_CELL_MS } else null
+        return when {
+            next != null && (past == null || next <= past) -> known(after)
+            past != null -> known(before)
+            else -> null
+        }
     }
 
     /** When the SIM in [slot] last had a serving cell, at or before [at]; null if never. */
@@ -634,6 +728,9 @@ class ModemSession private constructor(
 
     /** The latest state without unpacking a reading (the live page has its own). */
     fun latest(): SessionView = snapshot(Long.MAX_VALUE)(null, lastReadingAt)
+
+    /** The random accesses of the SIM in [slot] known at [at], the recent ones, newest last. */
+    fun accessesAt(slot: Int, at: Long): List<RachAccess> = rach.last(at)?.value?.get(slot).orEmpty()
 
     /** Latest NR frame info per SIM ([com.efira.app.modem.NrFrame]); a cell lock takes the SSB spacing and band. */
     fun framesNow(): Map<Int, com.efira.app.modem.NrFrame> = frames.last(Long.MAX_VALUE)?.value.orEmpty()
@@ -693,16 +790,16 @@ class ModemSession private constructor(
     private fun readingOf(ref: ReadingRef): Reading? {
         lastDecoded?.takeIf { it.first === ref }?.let { return it.second }
         val record = recordsOf(ref.chunk)?.getOrNull(ref.index) ?: return null
-        val reading = when (record) {
+        val decoded = when (record) {
             is RoundRecord -> QcDecode.reading(record.raw)
-            is SdmRoundRecord -> com.efira.app.modem.sec.SdmDecode.reading(record.raw, stream.shannon.copy()).let { decoded ->
-                val stale = synchronized(lock) { nrIdentityLeftOut[(ref.chunk.toLong() shl 32) or ref.index.toLong()] }
-                if (stale != null && decoded is Reading.Cells) com.efira.app.modem.sec.SdmNrIdentity.without(decoded, stale) else decoded
-            }
+            is SdmRoundRecord -> com.efira.app.modem.sec.SdmDecode.reading(record.raw, stream.shannon.copy())
             is CellsRecord -> Reading.Cells(record.snapshot, stats = record.stats)
             is StoppedRecord -> Reading.Stopped(record.reason)
             else -> return null
         }
+        // Its cells as ingestReading named them.
+        val named = synchronized(lock) { identities[ref.key] }
+        val reading = if (named != null && decoded is Reading.Cells) com.efira.app.modem.sec.SdmIdentity.with(decoded, named) else decoded
         lastDecoded = ref to reading
         return reading
     }
@@ -728,6 +825,12 @@ class ModemSession private constructor(
 
         /** The modem's first answer comes within 0.5–0.8 s of a source's start (Shannon); later is a real lack of service. */
         private const val OPENING_SETTLE_MS = 10_000L
+
+        /** Longer than that, an identity with another PCI is the cell's own: it has changed its PCI. */
+        private const val IDENTITY_SETTLE_MS = 2_000L
+
+        /** A cell with the same channel and code this near in time is the same one: they repeat 4 km apart and more. */
+        private const val SAME_CELL_MS = 60_000L
 
         /** A chunk is sealed at this size or age, so little is lost if the app is killed. */
         private const val CHUNK_BYTES = 512 * 1024
@@ -767,6 +870,9 @@ class ModemSession private constructor(
         /** A fix older than this before a part's start is not the place it starts at ([lead]). */
         private const val LEAD_PLACE_MS = 60_000L
 
+        /** A SIB1 later than that after a handover command is not told by it ([namedBy]). */
+        private const val COMMANDED_MS = 1_500L
+
         /** Android's state lines ([com.efira.app.modem.qc.ShellLogs]) a part keeps from before its start ([lead]). */
         private val LEAD_CODES = setOf(
             com.efira.app.modem.qc.ShellLogs.CODE_LINKS, com.efira.app.modem.qc.ShellLogs.CODE_NETWORK,
@@ -782,9 +888,23 @@ class ModemSession private constructor(
         /**
          * A live session that writes [file] as data arrives. [shannon]: the Shannon decoder state the live readings are
          * decoded with ([com.efira.app.modem.sec.ShannonSource.decoding]); the log's signalling continues from it.
+         * It starts with what [processor] knows from the logs before ([ModemProcessor.known]).
+         * [preset]: the LZMA2 preset its record chunks are packed with.
          */
-        fun live(file: File, meta: LogMeta, processor: ModemProcessor, shannon: com.efira.app.modem.sec.SdmState): ModemSession =
-            ModemSession(file, meta, processor, LogWriter(file, meta), shannon)
+        @JvmOverloads
+        fun live(
+            file: File, meta: LogMeta, processor: ModemProcessor, shannon: com.efira.app.modem.sec.SdmState,
+            preset: Int = org.tukaani.xz.LZMA2Options.PRESET_DEFAULT,
+        ): ModemSession = ModemSession(file, meta, processor, LogWriter(file, meta), shannon, preset).apply {
+            // Before the log's first moment, so that every moment of it has them.
+            keep(0, processor.known())
+        }
+
+        /**
+         * The preset for a log written from a file at full speed (a raw log made one). Preset 6 packs records at about
+         * 1.2 MB/s on a phone, slower than a raw log's records are made; preset 1 packs them 8× as fast, 10–26 % bigger.
+         */
+        const val FAST_PRESET = 1
 
         /**
          * Reads a log back, unpacking every chunk once, in order, to build the timeline ([progress] 0 to 1); readings

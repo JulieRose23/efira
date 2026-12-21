@@ -81,7 +81,12 @@ static void b883(const uint8_t *p, int n) {
     for (walk = start; b883_next(L, &walk, &part);) {}
     if (walk.rest.n != 0) return;
     for (walk = start; b883_next(L, &walk, &part);)
-        if (part.pusch && nr_log_carrier(part.carrier) >= 0) b883_pusch(L, part.pusch, &S->nr[nr_log_carrier(part.carrier)].win);
+        if (part.pusch && nr_log_carrier(part.carrier) >= 0) {
+            struct nr_carrier *c = &S->nr[nr_log_carrier(part.carrier)];
+            b883_pusch(L, part.pusch, &c->win);
+            if (f_has(L[B883_BWP]) && f_get(part.pusch, L[B883_BWP]) <= 4)
+                c->ul_bwp = (struct nr_ul_bwp){ c->seen.cell, 1, (int)f_get(part.pusch, L[B883_BWP]) };
+        }
 }
 
 /* Adds one log's power samples, by carrier and channel, to the windows. They are gathered separately while reading,
@@ -150,33 +155,50 @@ static int take_subpacket(struct rest *run, struct rest *body) {
 }
 
 /* NR LL1 FW MAC TX IU Power (B8D2): after its header, subpackets of {code 8 bits, length 12 bits (including these four
- * bytes)}; a container (0xFC) holds the TX IU Power subpacket (0x5A) with payload version 4: after that byte the log
- * header (sequence 4 bits, SFN 10, fractional unit slot 7, log2 slot-to-unit 3), the carrier (3 bits) and the channel
- * type (5: 1 PUSCH, 2 PUCCH, 3 SRS, 4 PRACH), then transmit power (signed 12 bits, 1/4 dB), pathloss (signed 12, dB),
- * TPC (8), MTPL (signed 6, dBm). The header is the version (u32): 1 on a Snapdragon 750G (X52), alone; 1.0 (minor
- * and major, 16 bits each) on a Snapdragon 888 (X60), followed by a 64-bit timer (19.2 MHz), whose upper word grows
- * by one every 224 s and so is no field to check. Checked under load: on n78 (X52) PUSCH and PUCCH in the uplink
- * slots (4, 9, 14, 19), SRS only in the special slots (8, 18); on n28 (X60) 113 000 records, every power at or under
- * the MTPL. Other versions are skipped, as is a log with a subpacket longer than its container. */
+ * bytes)}; a container (0xFC) holds the TX IU Power subpacket (0x5A) with payload version 4 (or 5 in the high four
+ * bits on 1.1, with a variant id in the low four — 0 on 15 kHz FDD, 1 on 30 kHz TDD): after that byte the log header
+ * (sequence 4 bits, SFN 10, fractional unit slot 7, log2 slot-to-unit 3), the carrier (3 bits) and the channel type
+ * (5: 1 PUSCH, 2 PUCCH, 3 SRS, 4 PRACH). Channels 1–3 carry transmit power (signed 12 bits, 1/4 dB), pathloss (signed
+ * 12, dB), TPC (8) and MTPL (6, dBm); channel 4 (PRACH) carries the target transmit power (signed 16 bits, 1 dB,
+ * unclamped), attempt (8), pathloss (10, dB) and MTPL (6, dBm at bit 66) — capped at MTPL, like B884's PRACH block.
+ * The header is the version (u32): 1 on a Snapdragon 750G (X52), alone; 1.0 (minor and major, 16 bits each) on a
+ * Snapdragon 888 (X60), followed by a 64-bit timer (19.2 MHz), whose upper word grows by one every 224 s and so is no
+ * field to check; 1.1 (Snapdragon 780G X53, Snapdragon 888 X60) has the same head and fields. On n78 (X52)
+ * PUSCH and PUCCH fall in the uplink slots (4, 9, 14, 19) and SRS only in the special slots (8, 18); a PRACH preamble's
+ * power matches RRC preambleReceivedTargetPower + pathloss + (attempt - 1) * powerRampingStep. Other versions are
+ * skipped, as is a log with a subpacket longer than its
+ * container. */
 static void b8d2(const uint8_t *p, int n) {
-    int head = n >= 4 && le32(p) == 1 ? 4 : n >= 12 && le32(p) == 0x10000 ? 12 : 0;
+    int head = n >= 4 && le32(p) == 1 ? 4 : n >= 12 && (le32(p) == 0x10000 || le32(p) == 0x10001) ? 12 : 0;
     if (!head) return;
     struct mean sent[NR_SLOTS][NR_CHANNELS];
     memset(sent, 0, sizeof sent);
+    int prach = 0, have_prach = 0;
     struct rest log = { p + head, n - head }, container, power;
     for (int code; (code = take_subpacket(&log, &container)) >= 0;) {
         if (code != 0xFC) continue;
         while ((code = take_subpacket(&container, &power)) >= 0) {
-            if (code != 0x5A || power.n < 12 || power.p[0] != 4) continue;
+            if (code != 0x5A || power.n < 12 || (le32(p) == 0x10001 ? (power.p[0] >> 4) != 5 : power.p[0] != 4)) continue;
             const uint8_t *r = power.p + 1;         /* after the payload's version byte */
             unsigned channel = bits(r, 27, 5);
+            if (channel == 4) {
+                int asked = sbits(r, 32, 16), most = (int)bits(r, 66, 6);
+                int dbm = most && asked > most ? most : asked;
+                if (between(dbm, -60, 33)) { prach = dbm * 10; have_prach = 1; }
+                continue;
+            }
             int carrier = nr_log_carrier(bits(r, 24, 3));
             double dbm = sbits(r, 32, 12) / 4.0;
             if (carrier >= 0 && channel >= 1 && channel <= NR_CHANNELS && between(dbm, -60, 33)) mean_add(&sent[carrier][channel - 1], dbm);
         }
         if (container.n < 0) return;
     }
-    if (log.n >= 0) nr_sent_keep(BY_B8D2, sent);
+    if (log.n < 0) return;
+    nr_sent_keep(BY_B8D2, sent);
+    if (have_prach) {
+        S->nr_prach_tenths = prach;
+        S->nr_prach_at = now_ms();
+    }
 }
 
 /* ── B825, B823: what RRC configured ───────────────────────────────────────────────────────────────────────── */
@@ -192,7 +214,7 @@ static struct nr_cell *b825_place(unsigned id) {
 
 /* NR5G RRC Configuration Info: after two counted lists, the serving cells: from 3.0 the master group's, then NR-DC's
  * secondary group's ("NR5G NRDC SCG Serving Cell Info", 3.0–3.11), each counted and laid out alike. Each log replaces
- * the SIM's whole configuration (an empty list: idle). */
+ * the SIM's whole configuration (an empty list, or a lone cell without an uplink; see b825). */
 /* NR RRC state names, matching the other modems' readers (Shannon: CONNECTED, IDLE, CONNECTING). */
 static const char *const NR_RRC_WORDS[] = { NULL, "CONNECTED", "IDLE", "INACTIVE", "SUSPENDED", "CONNECTING" };
 
@@ -207,6 +229,8 @@ static int nr_rrc_of(unsigned code, int old) {
     return code < sizeof NOW ? NOW[code] : 0;
 }
 
+static int nr_valid_channel(uint32_t channel) { return channel >= 82000 && channel <= 3279165; }
+
 static void b825(const uint8_t *p, int n) {
     /* The master group's RRC gives the whole configuration; a secondary group's own (never seen) would truncate it. */
     if (nr_scg_log) return;
@@ -215,6 +239,8 @@ static void b825(const uint8_t *p, int n) {
     /* The modem writes a B825 at every RRC state change (seen on an X105: CONNECTED and IDLE in the same second as RRC
      * Setup and RRC Release), so the last one holds until the next. */
     if (L && f_within(L[B825_STATE], n)) S->nr_rrc = nr_rrc_of(f_get(p, L[B825_STATE]), L[B825_STATE_OLD]);
+    /* The connectivity mode is two bytes after the state in every version. */
+    if (L && f_within(f_moved(L[B825_STATE], 16), n)) S->nr_mode = (int)f_get(p, f_moved(L[B825_STATE], 16));
     if (!L || !f_within(L[B825_CELLS], n) || !take(&log, L[B825_LISTS])) return;
     for (int list = 0; list < 2; list++) {
         int entries = f_within(L[B825_SKIP + list], n) ? (int)f_get(p, L[B825_SKIP + list]) : -1;
@@ -228,7 +254,14 @@ static void b825(const uint8_t *p, int n) {
     S->nr_cfg_at = now_ms();
     for (int k = 0; k < cells + scg; k++) {
         const uint8_t *c = take(&log, L[B825_SIZE]);
+        unsigned pci = f_get(c, L[B825_PCI]), band = f_get(c, L[B825_BAND]);
+        uint32_t dl = f_get(c, L[B825_DL_ARFCN]), ssb = f_get(c, L[B825_SSB_ARFCN]);
+        /* Early 0.7 logs can report cells=1 with uninitialized cell bytes when an EN-DC SCG is released (drb=0): skip
+         * impossible entries (PCI > 1007, band > 512, or ARFCN outside TS 38.101 FR1/FR2) so nr_cfg clears cleanly. */
+        int ok_ch = dl ? nr_valid_channel(dl) && (!ssb || nr_valid_channel(ssb)) : nr_valid_channel(ssb);
+        if (pci > 1007 || band > 512 || !ok_ch) continue;
         unsigned width = f_get(c, L[B825_BW]), mu = f_get(c, L[B825_MU]);
+        uint32_t ul = bits(c, 56, 32);   /* in every layout: the word after the DL channel (nr_v3_layouts_test) */
         /* A secondary group's cell may have a number the master group's has: it then takes the first free place. */
         struct nr_cell *cell = b825_place(f_get(c, L[B825_CC]));
         if (!cell) continue;
@@ -236,16 +269,20 @@ static void b825(const uint8_t *p, int n) {
             .known = 1,
             .cc = (int)f_get(c, L[B825_CC]),
             .scg_place = k >= cells ? k - cells : -1,
-            .pci = (int)f_get(c, L[B825_PCI]),
-            .ssb_channel = f_get(c, L[B825_SSB_ARFCN]),
-            .dl_channel = f_get(c, L[B825_DL_ARFCN]),
-            /* The uplink channel follows the downlink's in the layouts that keep that one in the second word. */
-            .ul_channel = L[B825_DL_ARFCN] == FLD(24, 32) && L[B825_SIZE] >= 11 ? bits(c, 56, 32) : 0,
-            .band = (int)f_get(c, L[B825_BAND]),
+            .pci = (int)pci,
+            .ssb_channel = ssb,
+            .dl_channel = dl,
+            .ul_channel = ul,
+            .band = (int)band,
             .mhz = width < 18 ? L[B825_BW_MHZ + width] : 0,
             .scs_khz = f_has(L[B825_MU]) && mu < 5 ? 15 << mu : 0,
             .max_layers = (int)f_get(c, L[B825_MAX_LAYERS]),
             .scg = k >= cells,
+            /* A cell listed alone without an uplink is no configured carrier: the only serving cell is the SpCell,
+             * which has one. The modem lists the camped cell so in idle and for a moment in connected state; its DL
+             * channel and width are not its carrier's, but it names the cell (PCI, band, spacing). A cell with an
+             * uplink, or one beside others (a DL-only SCell), is configuration. */
+            .initial = cells + scg == 1 && !ul,
         };
     }
 }
@@ -259,6 +296,9 @@ static void b823(const uint8_t *p, int n) {
     S->nr_pcell.known = 1;
     S->nr_pcell.cell = (struct cell){ f_get(p, L[B823_DL_ARFCN]), (int)f_get(p, L[B823_PCI]) };
     S->nr_pcell.band = f_within(L[B823_BAND], n) ? (int)f_get(p, L[B823_BAND]) : 0;
+    int mhz = f_within(L[B823_MHZ], n) ? (int)f_get(p, L[B823_MHZ]) : 0;
+    /* The FR1 widths in TS 38.101-1, in MHz, not a bandwidth index. */
+    S->nr_pcell.mhz = mhz >= 5 && mhz <= 100 && mhz % (mhz <= 50 ? 5 : 10) == 0 ? mhz : 0;
     S->nr_pcell.at = now_ms();
 }
 
@@ -274,26 +314,32 @@ static int b887_mhz(unsigned code, int fr2, int whole) {
     return code < 6 ? 5 * ((int)code + 1) : code < 13 ? 10 * ((int)code - 2) : 0;
 }
 
-/* One block of a B887 record. Only the phone's own count (RNTI kinds 0 and 3). The block names its cell; if no carrier
- * is known to be that cell, the block's own carrier field is used. A retransmission may carry an MCS index that only
- * names the modulation: where the version flags new blocks, a retransmission with 28 or more stays out of the MCS
- * mean; elsewhere 29 and up, reserved in every table. */
+/* One block of a B887 record. Every block counts for the BLER, only the phone's own (RNTI kinds 0 and 3) for the rest.
+ * The block names its cell; if no carrier is known to be that cell, the block's own carrier field is used. A
+ * retransmission may carry an MCS index that only names the modulation: where the version flags new blocks, a
+ * retransmission with 28 or more stays out of the MCS mean; elsewhere 29 and up, reserved in every table. */
 static void b887_block(const int32_t *L, const uint8_t *b) {
     unsigned rnti = f_get(b, L[B887_RNTI]), bytes = f_get(b, L[B887_BYTES]), mcs = f_get(b, L[B887_MCS]);
-    if (rnti != 0 && rnti != 3) return;
     struct cell cell = { f_get(b, L[B887_ARFCN]), (int)f_get(b, L[B887_PCI]) };
     int carrier = nr_carrier_of(cell);
     if (carrier < 0) carrier = nr_log_carrier(f_get(b, L[B887_SCELL]));
     if (carrier < 0) return;
+    struct nr_win *w = &S->nr[carrier].win;
+    const int passed = (int)f_get(b, L[B887_PASS]);
+    w->decoded += bytes;
+    if (passed) w->decoded_passed += bytes;
+    if (rnti != 0 && rnti != 3) return;
     unsigned width = f_has(L[B887_BW]) ? f_get(b, L[B887_BW]) : 99, mu = f_has(L[B887_MU]) ? f_get(b, L[B887_MU]) : 99;
     unsigned mod = f_has(L[B887_MOD]) ? f_get(b, L[B887_MOD]) : DL_MODS, receivers = f_has(L[B887_RX]) ? f_get(b, L[B887_RX]) : 4;
     int mhz = b887_mhz(width, f_get(b, L[B887_FR2]) != 0, L[B887_WIDTHS]);
-    S->nr[carrier].tb = (struct nr_tb_info){ cell, mhz, mu < 4 ? 15 << mu : 0 };
-    struct nr_win *w = &S->nr[carrier].win;
+    struct nr_tb_info *tb = &S->nr[carrier].tb;
+    int bwp = f_has(L[B887_BWP]) ? (int)f_get(b, L[B887_BWP]) : -1;
+    /* 7, a block at the moment of a switch, names no part: the one before it stands. */
+    if (bwp > 4) bwp = same_cell(tb->cell, cell) ? tb->bwp : -1;
+    *tb = (struct nr_tb_info){ cell, mhz, mu < 4 ? 15 << mu : 0, bwp };
     w->blocks++;
     w->bytes += bytes;
-    if (f_get(b, L[B887_PASS])) w->bytes_passed += bytes;
-    else w->failed++;
+    if (passed) w->bytes_passed += bytes;
     mean_add(&w->mcs_all, mcs);
     if (f_has(L[B887_NEW_TX]) ? f_get(b, L[B887_NEW_TX]) || mcs < 28 : mcs < 29) mean_add(&w->mcs, mcs);
     mean_add(&w->rbs, f_get(b, L[B887_RBS]));
@@ -363,10 +409,10 @@ static int nr_learn_ssb(uint32_t ssb, unsigned serving_pci) {
     }
     if (!nearest) return -1;
     nearest->ssb_channel = ssb;
-    return (int)(nearest - S->nr_cfg);
+    return nr_cfg_carrier(nearest);
 }
 
-/* The carrier for a layer that serves a cell while nothing is configured (idle, or a helper started mid-connection):
+/* The carrier for a layer that serves a cell while no cell is listed (idle, or a helper started mid-connection):
  * the carrier already measured on this channel, else the first one not measured recently. -1 while cells are
  * configured: a layer the configuration does not name is no carrier. */
 static int nr_idle_carrier(uint32_t channel) {
@@ -410,7 +456,7 @@ static int b97f_carrier(const int32_t *L, const uint8_t *layer, unsigned serving
     if (f_has(L[B97F_CC]) && f_get(layer, L[B97F_CC]) < NR_SLOTS) return (int)f_get(layer, L[B97F_CC]);
     if (!f_has(L[B97F_ARFCN])) return f_has(L[B97F_SERVING_PCI]) ? nr_carrier_by_pci(serving_pci, channel) : -1;
     for (int i = 0; i < NR_SLOTS; i++)
-        if (nr_cell_on(&S->nr_cfg[i], *channel)) return i;
+        if (nr_cell_on(&S->nr_cfg[i], *channel)) return nr_cfg_carrier(&S->nr_cfg[i]);
     int carrier = nr_learn_ssb(*channel, serving_pci);
     return carrier < 0 && serving_pci != 0xFFFF ? nr_idle_carrier(*channel) : carrier;
 }
@@ -430,7 +476,8 @@ static const uint8_t *b97f_serving_beam(const int32_t *L, unsigned ssb, const ui
  * not keep a level from when four did. */
 static void b97f_receivers(const int32_t *L, const uint8_t *layer, const uint8_t *beams, int count, struct nr_carrier *c) {
     const uint8_t *beam = b97f_serving_beam(L, f_get(layer, L[B97F_SERVING_SSB]), beams, count);
-    for (int i = 0; i < RX_CHAINS; i++) {
+    /* Versions before the counted block carry four receivers: rx01[2] in the beam and rx23[2] in the layer. */
+    for (int i = 0; i < 4; i++) {
         uint32_t raw = i >= 2 ? f_get(layer, L[B97F_RX23 + i - 2]) : beam ? f_get(beam, L[B97F_RX01 + i]) : 0;
         if (between(q7(raw), -156, -20)) mean_add(&c->win.level_rx[NR_RX_RSRP][i], q7(raw));
         if (i >= 2 && !raw) c->held_rx[NR_RX_RSRP][i].at = 0;
@@ -509,7 +556,7 @@ static void b97f_beams(const int32_t *L, struct b97f_layer *layer, struct cell c
  * SS-SINR there, SCells' too (the best receiver here reads about 0.2 dB above that log in the median). */
 static void b97f_snr(const int32_t *L, const struct b97f_layer *layer, struct nr_carrier *c, double cell_snr) {
     double db[RX_CHAINS], best;
-    unsigned good = 0;
+    unsigned good = 0, measured = 0;
     if (layer->block && f_has(L[B97F_BLOCK_RSRP]))
         for (int i = 0; i < RX_CHAINS; i++) {
             const uint8_t *entry = i < layer->receivers ? layer->block + i * L[B97F_BLOCK_SIZE] : NULL;
@@ -518,14 +565,17 @@ static void b97f_snr(const int32_t *L, const struct b97f_layer *layer, struct nr
                 c->held_rx[NR_RX_RSRP][i].at = 0;   /* not measured now: drop the level kept from before */
                 continue;
             }
+            measured |= 1u << i;
             mean_add(&c->win.level_rx[NR_RX_RSRP][i], rsrp);
             db[i] = q7(f_get(entry, L[B97F_BLOCK_SNR]));
             if (between(db[i], -30, 60)) good |= 1u << i;
         }
     if (c->ll1_snr_at && now_ms() - c->ll1_snr_at < HOLD_MS) return;
-    for (int i = 0; i < RX_CHAINS; i++)
+    for (int i = 0; i < RX_CHAINS; i++) {
         if (good >> i & 1) mean_add(&c->win.level_rx[NR_RX_SINR][i], db[i]);
-    if (best_of(db, good, &best)) mean_add(&c->win.level[NR_SINR], best);
+        else if (!(measured >> i & 1)) c->held_rx[NR_RX_SINR][i].at = 0;
+    }
+    if (best_of(db, good, RX_CHAINS, &best)) mean_add(&c->win.level[NR_SINR], best);
     else if (between(cell_snr, -30, 60)) mean_add(&c->win.level[NR_SINR], cell_snr);
 }
 
@@ -548,6 +598,8 @@ static void b97f_serving(const int32_t *L, const struct b97f_layer *layer, struc
         b97f_receivers(L, layer->head, beams, count, c);
     }
     c->seen = (struct seen){ cell, now_ms() };
+    /* Back on a cell after another one, the part its earlier connection was on says nothing. */
+    if (!same_cell(c->tb.cell, cell)) c->tb.bwp = -1;
 }
 
 /* NR5G ML1 Searcher Measurement Database Update Ext: layers (one per carrier), their cells and each cell's beams,
@@ -611,10 +663,10 @@ static void b975(const uint8_t *p, int n) {
 
 /* ── B8D8, B8DD, B96A: signal to noise ─────────────────────────────────────────────────────────────────────── */
 
-/* A carrier's serving SNR on its four receivers: linear, 1024 = 0 dB; 0: no value. The carrier's SNR is the best
- * plausible receiver's: one receiver reading nonsense does not affect the others, and a record with no plausible
- * value is skipped. A record measured on the SSB gives SS-SINR, one on the tracking signal CSI-SINR (two
- * measurements, some dB apart). Where the record names a cell rather than a carrier, the carrier is that cell's. */
+/* A carrier's serving SNR on its receivers (up to RX_CHAINS = 6): linear, 1024 = 0 dB; 0: no value. The carrier's
+ * SNR is the best plausible receiver's: one receiver reading nonsense does not affect the others, and a record with
+ * no plausible value is skipped. A record measured on the SSB gives SS-SINR, one on the tracking signal CSI-SINR
+ * (two measurements, some dB apart). Where the record names a cell rather than a carrier, the carrier is that cell's. */
 static void nr_serving_snr(const int32_t *L, const uint8_t *p, int n) {
     if (!L || !f_within(L[B8D8_CARRIER], n) || !f_within(L[B8D8_TRS], n) || (L[B8D8_LENGTH] && n != L[B8D8_LENGTH])) return;
     int carrier = nr_log_carrier(f_get(p, L[B8D8_CARRIER]));
@@ -626,10 +678,12 @@ static void nr_serving_snr(const int32_t *L, const uint8_t *p, int n) {
     double db[RX_CHAINS], best;
     unsigned good = 0;
     for (int i = 0; i < RX_CHAINS; i++) {
-        if (!f_within(L[B8D8_SNR + i], n)) return;
-        if (linear_db(f_get(p, L[B8D8_SNR + i]), 1024, &db[i])) good |= 1u << i;
+        int32_t fld = L[B8D8_SNR + i];
+        if (!f_has(fld)) continue;
+        if (!f_within(fld, n)) return;
+        if (linear_db(f_get(p, fld), 1024, &db[i])) good |= 1u << i;
     }
-    if (!best_of(db, good, &best)) return;
+    if (!best_of(db, good, RX_CHAINS, &best)) return;
     struct nr_win *w = &S->nr[carrier].win;
     int tracking = f_get(p, L[B8D8_TRS]) != 0;
     if (!tracking) S->nr[carrier].ll1_snr_at = now_ms();
@@ -678,8 +732,8 @@ static void b96a_beams(const int32_t *L, const struct b96a_group *group, int log
             level[rx] = (int16_t)f_get(beam, L[B96A_RSRP + rx]) / 128.0;
             ratio[rx] = (int16_t)f_get(beam, L[B96A_SNR + rx]) / 128.0;
         }
-        best_of(level, 3, &rsrp);
-        best_of(ratio, 3, &beam_snr);
+        best_of(level, 3, 2, &rsrp);
+        best_of(ratio, 3, 2, &beam_snr);
         if (!between(rsrp, -160, -20) || ((carriers >> carrier & 1) && rsrp <= strongest[carrier])) continue;
         carriers |= 1u << carrier;
         strongest[carrier] = rsrp;
@@ -756,15 +810,72 @@ static void b8a7(const uint8_t *p, int n) {
         }
 }
 
-/* NR5G MAC RACH Attempt: the timing advance of the cell's answer (message 2). Its position moves between versions, so
- * only versions whose layout was found in real logs are read. Without message 2 the field is 0 and not a
- * measurement; above 3846 it is not an index. */
+/* NR5G MAC RACH Attempt: the timing advance is valid only with Msg2, at a version-specific offset.
+ * Indices above 3846 are reserved. */
 static void b88a(const uint8_t *p, int n) {
     const int32_t *L = n < 4 ? NULL : LAYOUT(B88A, nr_version(p));
     /* The secondary group's access is to its PSCell: its timing advance is not the PCell's. */
     if (nr_scg_log || !L || n < L[B88A_LENGTH] || !f_get(p, L[B88A_MSG2])) return;
     unsigned ta = f_get(p, L[B88A_TA]);
     if (ta <= 3846) ta_take(&S->nr_ta, (int)ta);
+}
+
+/* Passive NR5G LL1 FW RX Control AGC (0xB8C9, v0.0..v5.0): per-carrier and per-RX inband RSSI.
+ * Subpacket container starts at p + 4 for major 0 and p + 12 for major >= 1; container 0xFC wraps
+ * subpackets 0x04 / 0xFD. Each 0x04/0xFD body holds carrier index at le32(body+4) bits 20..22 (20..23
+ * for major >= 2), active RX mask at le32(body+8) bits 28..31, and per-RX blocks of stride 24/28/32
+ * bytes starting at body + 12 where bit 32 (ro + 4) is signed 12-bit (10-bit on v0.0) inband RSSI
+ * in 1/8 dBm (sentinel 0x800 = -256 dBm excluded by range check). */
+static void b8c9_sub(const uint8_t *body, int len, unsigned maj, unsigned min) {
+    if (len < 12) return;
+    uint32_t lh = le32(body + 4), ac = le32(body + 8);
+    int carrier = nr_log_carrier((lh >> 20) & (maj >= 2 ? 0xFu : 0x7u));
+    if (carrier < 0 || carrier >= NR_SLOTS) return;
+    unsigned rx_mask = (ac >> 28) & 0xFu;
+    int nrx = 0;
+    for (int i = 0; i < 4; i++) nrx += (rx_mask >> i) & 1;
+    if (!nrx) return;
+    int rem = len - 12;
+    int stride = (rem % nrx == 0) ? rem / nrx : (maj >= 2 ? 32 : 28);
+    if (stride != 24 && stride != 28 && stride != 32) return;
+    if (12 + nrx * stride > len) return;
+    double db[4], best = 0;
+    unsigned good = 0;
+    int bits_w = (maj == 0 && min == 0) ? 10 : 12;
+    for (int rx = 0, k = 0; rx < 4; rx++) {
+        if (!(rx_mask >> rx & 1)) continue;
+        const uint8_t *ro = body + 12 + k * stride;
+        k++;
+        double v = sbits(ro + 4, 0, bits_w) / 8.0;
+        if (between(v, -140.0, -10.0)) {
+            db[rx] = v;
+            good |= 1u << rx;
+        }
+    }
+    if (!best_of(db, good, 4, &best)) return;
+    struct nr_win *w = &S->nr[carrier].win;
+    mean_add(&w->level[NR_RSSI], best);
+    for (int rx = 0; rx < 4; rx++)
+        if (good >> rx & 1) mean_add(&w->level_rx[NR_RX_RSSI][rx], db[rx]);
+}
+
+static void b8c9_walk(struct rest run, unsigned maj, unsigned min, int depth) {
+    if (depth > 2) return;
+    struct rest body;
+    for (int code; (code = take_subpacket(&run, &body)) >= 0;) {
+        if (code == 0xFC) b8c9_walk(body, maj, min, depth + 1);
+        else if (code == 0x04 || code == 0xFD) b8c9_sub(body.p, body.n, maj, min);
+    }
+}
+
+static void b8c9(const uint8_t *p, int n) {
+    if (n < 8) return;
+    uint32_t ver = nr_version(p);
+    unsigned maj = ver >> 16, min = ver & 0xFFFFu;
+    if (maj > 5) return;
+    int head = maj == 0 ? 4 : 12;
+    if (n <= head) return;
+    b8c9_walk((struct rest){ p + head, n - head }, maj, min, 0);
 }
 
 #endif

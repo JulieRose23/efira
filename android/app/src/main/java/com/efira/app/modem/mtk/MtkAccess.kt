@@ -2,9 +2,11 @@ package com.efira.app.modem.mtk
 
 import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_RACH
 import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_RACH_CONFIG
+import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_RACH_LATENCY
 import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_RACH_REASON
 import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_RACH_TRY
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_RACH
+import com.efira.app.modem.mtk.MtkIcdLayouts.NR_RACH_LATENCY
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_RACH_START
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_RACH_TRY
 import org.json.JSONObject
@@ -12,9 +14,10 @@ import org.json.JSONObject
 /**
  * A Dimensity's random access from its ICD records as they arrive: LTE MAC ("EL2 MAC RACH Attempt Reason Event", "…
  * Configuration Event", "… Attempt Event") and PHY ("EL1 RACH Info": Msg1 … Msg4 in one record), NR MAC ("NL2 MAC RACH
- * Attempt Start Event", "… Complete Event") and PHY ("NL1 RACH Info"). They become the logs [MtkRach] already makes of
- * a Helio's access, plus the two messages and the NR ones (0x9124–0x9127). One instance per SIM: an end needs the
- * records before it.
+ * Attempt Start Event", "… Complete Event") and PHY ("NL1 RACH Info"); how long an access took ("… MAC RACH Latency",
+ * LTE's once a second with 0 where there was none, NR's right after each access). They become the logs [MtkRach]
+ * already makes of a Helio's access, plus the two messages, the NR ones and the delay (0x9124–0x9128). One instance per
+ * SIM: an end needs the records before it.
  *
  * Reasons and results are the modem's own, mapped to the Qualcomm MAC's numbers: LTE's are the same; NR's are access,
  * reconfiguration with sync, scheduling request, PDCCH order, beam failure, on-demand system information.
@@ -37,8 +40,8 @@ class MtkAccess {
         val r = MtkNr.read(code, body) ?: return emptyList()
         val made = made(code, r)
         val late = ended ?: return if (code == LTE_RACH_TRY) endedOf(made) else made
-        // The settings may be repeated at any time.
-        if (code == LTE_RACH_CONFIG) return made
+        // The settings may be repeated at any time, as may a second without an access.
+        if (code == LTE_RACH_CONFIG || code == LTE_RACH_LATENCY && made.isEmpty()) return made
         ended = null
         // The pending end goes after the messages the PHY just reported; another access means they won't come.
         val end = listOf(MtkRach.CODE_END to late)
@@ -134,13 +137,19 @@ class MtkAccess {
                 if (answered) int("TA Value")?.takeIf { it in 0..4095 && !end.has("ta") }?.let { end.put("ta", it) }
                 listOf(MtkRach.CODE_NR_TRY to end)
             }
+            LTE_RACH_LATENCY, NR_RACH_LATENCY -> listOfNotNull(
+                int("Rach Delay")?.takeIf { it in 1..MAX_DELAY_MS }?.let { MtkRach.CODE_DELAY to JSONObject().put("ms", it).apply { if (code == NR_RACH_LATENCY) put("nr", true) } },
+            )
             else -> emptyList()
         }
     }
 
     companion object {
         /** The logcodes [on] takes. */
-        val CODES = listOf(LTE_RACH, LTE_RACH_REASON, LTE_RACH_CONFIG, LTE_RACH_TRY, NR_RACH, NR_RACH_START, NR_RACH_TRY)
+        val CODES = listOf(LTE_RACH, LTE_RACH_REASON, LTE_RACH_CONFIG, LTE_RACH_TRY, LTE_RACH_LATENCY, NR_RACH, NR_RACH_START, NR_RACH_TRY, NR_RACH_LATENCY)
+
+        /** Longer than any access: a larger number is not a delay. */
+        private const val MAX_DELAY_MS = 60_000
 
         /** The modem's reasons in the Qualcomm NR MAC's numbers (NrRachTrigger). */
         private val NR_REASONS = listOf(0, 2, 3, 4, 6, 7)

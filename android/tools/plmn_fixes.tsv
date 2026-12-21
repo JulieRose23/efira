@@ -1,6 +1,7 @@
 # MCC+MNC → network name, over the Android carrier list: networks renamed, merged or handed to another company
 # since the list was written, legal names where the network has a brand, placeholders, non-Latin script.
 # An empty name drops the code's name.
+00101	Test network
 20209	NOVA
 20210	NOVA
 20403	Enreach

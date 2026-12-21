@@ -47,6 +47,36 @@ internal fun asRootFailure(caught: Throwable): Throwable = when (caught) {
     else -> caught
 }
 
+/** The most of a helper's stderr shown with its failure; the whole file goes into the debug archive. */
+private const val SAID_MOST = 400
+
+/**
+ * Why a helper that never answered gave up, from its stderr: its own lines, the last ones kept first (its final
+ * attempts and what stopped it), joined with "; ", at most [SAID_MOST] characters. Left out: the linker's warnings,
+ * which a dlopen refused by the default namespace prints in full before the helper's own short line on it, even when
+ * a later way to open the library works; routes not tried; the list of the modem's QRTR services; and a reason
+ * already kept under another name (the helper's summary repeats its last route's). Empty when nothing else is there.
+ */
+internal fun helperSaid(stderr: String): String {
+    val lines = stderr.lineSequence().map { it.trim() }.filter {
+        it.isNotEmpty() && !it.startsWith("WARNING: linker:") && !it.endsWith(": skipped") && !it.startsWith("QRTR: instance ")
+    }.toList()
+    val kept = ArrayDeque<String>()
+    var size = 0
+    for (line in lines.asReversed()) {
+        val reason = line.substringAfter(": ")
+        if (reason != line && kept.any { it.substringAfter(": ") == reason }) continue
+        val more = line.length + if (kept.isEmpty()) 0 else 2
+        if (size + more > SAID_MOST) {
+            if (kept.isEmpty()) kept.add(line.take(SAID_MOST - 1) + "…")
+            break
+        }
+        kept.addFirst(line)
+        size += more
+    }
+    return kept.joinToString("; ")
+}
+
 /** Whether the app may run as root, as last asked: not yet, no `su` at all, refused, granted. */
 enum class RootAccess { UNKNOWN, NO_SU, DENIED, GRANTED }
 
@@ -183,12 +213,13 @@ internal class RootHelper(
         if ((ruled || startupMs > FIRST_WAIT_MS) && await(maxOf(startupMs - FIRST_WAIT_MS, FIRST_WAIT_MS))) {
             return journalStart(if (ruled) "reachable after an SELinux rule (or a longer start)" else "reachable after a longer start")
         }
-        val said = runCatching { errors.readText().trim() }.getOrDefault("").take(300)
+        val stderr = runCatching { errors.readText() }.getOrDefault("")
+        val said = helperSaid(stderr)
         stop()
         ModemJournal.add("$process unreachable" + if (said.isEmpty()) "" else ": $said")
         // A helper that ran earlier in this app run reads this modem, so retry later. Same if its name was still
         // taken (an old helper that won't exit): neither means the modem can't be read.
-        val again = started || "already in use" in said
+        val again = started || "already in use" in stderr
         throw RootFailure(if (again) RootFailure.Reason.LOST else RootFailure.Reason.NO_HELPER, said.ifEmpty { "$process unreachable" })
     }
 

@@ -59,6 +59,8 @@ class MessageHeadersTest {
             header(L3.LTE_EMM_IN, "01 09 05 00 07 55 03"),
         )
         assertEquals("LTE NAS ESM plain OTA outgoing msg", header(L3.LTE_ESM_OUT, "01 09 05 00 62 00 c2")!!.lines().first())
+        assertEquals("LTE NAS ESM protected OTA incoming msg", header(L3.LTE_ESM_PROT_IN, "01 09 05 00 27 11 22 33 44 05 02 07 d9")!!.lines().first())
+        assertEquals("LTE NAS EMM protected OTA outgoing msg", header(L3.LTE_EMM_PROT_OUT, "01 09 05 00 17 11 22 33 44 05 07 43 00 03 52 00 c2")!!.lines().first())
         assertEquals(
             """
             NR5G NAS MM5G Plain OTA Incoming Msg
@@ -67,6 +69,7 @@ class MessageHeadersTest {
             """.trimIndent(),
             header(L3.NR_MM_IN, "01 00 00 00 0f 04 00 7e 00 4e 50 02 06 00"),
         )
+        assertEquals("NR5G NAS MM5G Protected OTA Outgoing Msg", header(L3.NR_MM_PROT_OUT, "01 00 00 00 0f 04 00 7e 02 11 22 33 44 05 7e 00 43")!!.lines().first())
         assertEquals("NR5G NAS SM5G Plain OTA Outgoing Msg", header(L3.NR_SM_OUT, "01 00 00 00 0f 04 00 2e 02 10 d4")!!.lines().first())
         // The MIB log is all fields and no message: no header above it.
         assertNull(header(L3.LTE_MIB_LOG, "02 48 00 40 06 00 00 24 01 02 64"))

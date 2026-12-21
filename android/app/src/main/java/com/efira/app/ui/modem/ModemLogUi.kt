@@ -65,6 +65,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -101,6 +102,7 @@ import com.efira.app.modem.ModemJournal
 import com.efira.app.modem.log.AnonymousLog
 import com.efira.app.modem.log.Cursor
 import com.efira.app.modem.log.LogCut
+import com.efira.app.modem.log.LogSweep
 import com.efira.app.modem.log.LogFormat
 import com.efira.app.modem.log.OpenedLog
 import com.efira.app.modem.log.LogStore
@@ -656,18 +658,35 @@ private fun slowRate(level: Int): String = when (level) {
     else -> "1/${1 shl level}"
 }
 
-/** Log opening progress; the log is read a few minutes at a time, so the bar is animated between steps. */
+/**
+ * Log opening progress; the log is read a few minutes at a time, so the bar is animated between steps. [raw]: a raw
+ * modem log is first made a log — its own step, the words and the bar cross-fading to the opening's after it. [onStop]:
+ * a button at the end stops it.
+ */
 @Composable
-internal fun LoadingBar(progress: Float, modifier: Modifier = Modifier) {
+internal fun LoadingBar(progress: Float, modifier: Modifier = Modifier, raw: Boolean = false, onStop: (() -> Unit)? = null) {
     val colors = appColors
-    val shown by animateFloatAsState(progress, spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow), label = "log read")
-    Column(
-        modifier.fillMaxWidth().glass(LocalGlass.current, RoundedCornerShape(18.dp), colors.glassControl).padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+    Row(
+        modifier.fillMaxWidth().glass(LocalGlass.current, RoundedCornerShape(18.dp), colors.glassControl).padding(start = 14.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(stringResource(R.string.modem_log_loading, (shown * 100).toInt()), style = AppType.xs, color = colors.mutedForeground)
-        Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(colors.border)) {
-            Box(Modifier.fillMaxWidth(shown.coerceIn(0.02f, 1f)).height(4.dp).background(colors.primary))
+        Crossfade(raw, Modifier.weight(1f).padding(vertical = 12.dp), animationSpec = tween(220), label = "log step") { making ->
+            // The step faded out keeps where it ended: a raw log made is whole.
+            val value = if (making == raw) progress else if (making) 1f else 0f
+            val shown by animateFloatAsState(value, spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow), label = "log read")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(if (making) R.string.modem_log_making else R.string.modem_log_loading, (shown * 100).toInt()), style = AppType.xs, color = colors.mutedForeground)
+                Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(colors.border)) {
+                    Box(Modifier.fillMaxWidth(shown.coerceIn(0.02f, 1f)).height(4.dp).background(colors.primary))
+                }
+            }
+        }
+        if (onStop != null) {
+            Box(Modifier.padding(start = 6.dp).size(36.dp).pressable(onStop, shape = CircleShape), contentAlignment = Alignment.Center) {
+                AppIcon(R.drawable.ic_close, tint = colors.mutedForeground, size = 16.dp, description = stringResource(R.string.modem_log_stop_loading))
+            }
+        } else {
+            Spacer(Modifier.width(8.dp))
         }
     }
 }
@@ -685,19 +704,28 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
     var refresh by remember { mutableIntStateOf(0) }
     // Null until first read; a momentary empty list would make every log fade in.
     var listing by remember { mutableStateOf<LogStore.Listing?>(null) }
+    var othersHidden by remember { mutableStateOf(false) }
     // Pre-read once shortly after start: the first listing opens every log's header and is slow, so the sheet would
     // otherwise open before its list.
     LaunchedEffect(Unit) {
         delay(WARM_MS)
         if (listing != null) return@LaunchedEffect
-        val read = withContext(Dispatchers.IO) { runCatching { store.listing() }.getOrNull() }
-        if (listing == null) listing = read
+        val (read, hidden) = withContext(Dispatchers.IO) { runCatching { store.listing() }.getOrNull() to store.othersHidden() }
+        if (listing == null) {
+            listing = read
+            othersHidden = hidden
+        }
     }
     // Re-read on opening, after a change, and as the live log grows (every few seconds).
     LaunchedEffect(visible, refresh) {
         if (!visible) return@LaunchedEffect
+        // Only with the first list, as the check writes to the storage; both change at once, so the sheet resizes once.
+        var check = true
         snapshotFlow { revision.value / 10 }.collectLatest {
-            listing = withContext(Dispatchers.IO) { runCatching { store.listing() }.getOrNull() } ?: listing ?: LogStore.Listing(emptyList(), emptyList())
+            val (read, hidden) = withContext(Dispatchers.IO) { runCatching { store.listing() }.getOrNull() to (if (check) store.othersHidden() else othersHidden) }
+            listing = read ?: listing ?: LogStore.Listing(emptyList(), emptyList())
+            othersHidden = hidden
+            check = false
         }
     }
     val entries = listing?.entries.orEmpty()
@@ -816,13 +844,26 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
         change { store.moveTo(entry, folder) }
     }
 
-    // The format is detected from the first bytes. The sheet stays open until a log is taken, so another can be picked.
-    val pickLog = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        play(taken = onDismiss) { store.imported(uri, keep = services.modemPlayer.cursor.value?.log) }
+    // The format is detected from the first bytes. A log of the app's: the sheet stays open until it is taken, so another
+    // can be picked. Raw modem logs (one log's files picked together: a .sdmraw with its .idx, a .log.gz, a .gpx with
+    // them): the sheet closes, and the bar under the page shows them being made a log, with a button to stop.
+    val pickLog = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val ours = uris.size == 1 && withContext(Dispatchers.IO) { store.isLog(uris[0]) }
+            if (ours) {
+                play(taken = onDismiss) { store.imported(uris, keep = services.modemPlayer.cursor.value?.log) }
+            } else {
+                onDismiss()
+                services.modemPlayer.openImported(::openFailed) { reading ->
+                    store.imported(uris, keep = services.modemPlayer.cursor.value?.log, reading = reading)
+                }
+            }
+        }
     }
 
     val pickFolder = rememberLogFolderPicker(store, ::failed) { refresh++ }
+    val reachOthers = rememberOthersAccess(store, ::failed) { refresh++ }
 
     GlassModalSheet(visible, onDismiss, cornerRadius = 14.dp) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1001,7 +1042,7 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
                         EntryRow(entry, { open(entry) }, { acting = entry }, Modifier.animateItem(RowFade, RowMove, RowGone))
                     }
                 }
-                if (recent.isNotEmpty()) {
+                if (recent.isNotEmpty() || (othersHidden && !finding)) {
                     val recentOpen = finding || RECENT !in shut
                     item(key = "group:recent") {
                         GroupHeader(stringResource(R.string.modem_log_recent_group), recent.size, recentOpen, { if (!finding) flipGroup(RECENT) }, Modifier.animateItem(RowFade, RowMove, RowGone))
@@ -1010,6 +1051,7 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
                         items(recent, key = { "log:" + it.key }) { entry ->
                             EntryRow(entry, { open(entry) }, { acting = entry }, Modifier.animateItem(RowFade, RowMove, RowGone))
                         }
+                        if (othersHidden && !finding) item(key = "recent:others") { OthersRow(store.othersPlace, reachOthers, Modifier.animateItem(RowFade, RowMove, RowGone)) }
                     }
                 }
                 if (!finding) item(key = "links") { Column(Modifier.animateItem(RowFade, RowMove, RowGone)) { com.efira.app.links.MlogLinksGroup(refresh) } } // links on efira.app
@@ -1046,6 +1088,7 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
         acting, { acting = null },
         isLive = acting?.key == live?.file?.path,
         store = store,
+        sweep = services.logSweep,
         onOpen = { entry -> acting = null; open(entry) },
         onTrim = { entry -> acting = null; open(entry, trim = true) },
         onSave = { entry -> acting = null; naming = Naming.Save(entry, store.defaultName(entry)) },
@@ -1332,6 +1375,7 @@ private fun send(context: Context, uri: Uri, name: String) {
 
 internal fun logFailure(context: Context, failure: Exception): String = when (failure) {
     is LogFormat.NotALog -> context.getString(R.string.modem_log_not_log)
+    is com.efira.app.modem.log.RawImport.Refused -> context.getString(R.string.modem_log_raw_failed, failure.reason)
     is LogFormat.NewerFormat -> context.getString(R.string.modem_log_newer)
     is LogStore.EmptyLog -> context.getString(R.string.modem_log_empty)
     is AnonymousLog.Leak -> context.getString(R.string.modem_log_anonymous_failed, failure.message.orEmpty())
@@ -1342,8 +1386,8 @@ internal fun logFailure(context: Context, failure: Exception): String = when (fa
 internal fun openSentLog(context: Context, services: EfiraApp.Services, uri: Uri) {
     val app = context.applicationContext
     val player = services.modemPlayer
-    player.openSent({ failure -> Toast.makeText(app, logFailure(app, failure), Toast.LENGTH_LONG).show() }) {
-        services.modem.logs.imported(uri, keep = player.cursor.value?.log)
+    player.openSent({ failure -> Toast.makeText(app, logFailure(app, failure), Toast.LENGTH_LONG).show() }) { reading ->
+        services.modem.logs.imported(uri, keep = player.cursor.value?.log, reading = reading)
     }
 }
 
@@ -1510,6 +1554,28 @@ private fun rememberLogFolderPicker(store: LogStore, onFailed: (Exception) -> Un
     return { initial -> launcher.launch(initial) }
 }
 
+/** Asks for access to the folder with other installs' sessions ([LogStore.othersHidden]); [onDone] once it is given. */
+@Composable
+private fun rememberOthersAccess(store: LogStore, onFailed: (Exception) -> Unit, onDone: () -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val done by rememberUpdatedState(onDone)
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree == null) return@rememberLauncherForActivityResult
+        if (!store.reachesOthers(tree)) {
+            Toast.makeText(context, context.getString(R.string.modem_log_others_wrong, store.othersPlace), Toast.LENGTH_LONG).show()
+            return@rememberLauncherForActivityResult
+        }
+        try {
+            context.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        } catch (failure: Exception) {
+            onFailed(failure)
+            return@rememberLauncherForActivityResult
+        }
+        done()
+    }
+    return { launcher.launch(store.othersAt) }
+}
+
 /**
  * One-time notice, once [allowed], on where saved logs go. Skipped if a folder is already chosen or the app can't write
  * to Documents.
@@ -1635,12 +1701,31 @@ private fun EntryRow(entry: LogStore.Entry, onOpen: () -> Unit, onMore: () -> Un
     }
 }
 
+/** Sessions of another install in [place], out of this one's reach until the user gives access to it. */
+@Composable
+private fun OthersRow(place: String, onReach: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = appColors
+    Row(
+        modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        AppIcon(R.drawable.ic_view_off, tint = colors.mutedForeground, size = 18.dp)
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(R.string.modem_log_others), style = AppType.smMedium, color = colors.foreground)
+            Text(stringResource(R.string.modem_log_others_hint, place), style = AppType.xs, color = colors.mutedForeground)
+        }
+        AppButton(stringResource(R.string.modem_log_others_access), onReach, kind = ButtonKind.OUTLINE, height = 34.dp, contentPadding = PaddingValues(horizontal = 12.dp))
+    }
+}
+
 @Composable
 private fun entryMeta(entry: LogStore.Entry): String {
     val from = entry.startedAt
     return listOfNotNull(
         // An anonymous copy's date is made up.
         if (entry.anonymous) stringResource(R.string.modem_log_anonymous_mark) else from?.let { whenRan(it, entry.endedAt ?: it) },
+        if (entry.others) stringResource(R.string.modem_log_others_mark) else null,
         if (from != null && entry.endedAt != null) span(entry.endedAt - from) else null,
         sizeText(entry.size),
     ).joinToString(" · ")
@@ -1652,6 +1737,7 @@ private fun EntryActions(
     onDismiss: () -> Unit,
     isLive: Boolean,
     store: LogStore,
+    sweep: LogSweep,
     onOpen: (LogStore.Entry) -> Unit,
     onTrim: (LogStore.Entry) -> Unit,
     onSave: (LogStore.Entry) -> Unit,
@@ -1700,6 +1786,10 @@ private fun EntryActions(
         }
     }
     LaunchedEffect(entry, confirming) { if (entry == null || confirming) stop() }
+    // Collecting goes on without the sheet; what came of it is told once.
+    val swept by sweep.state.collectAsStateWithLifecycle()
+    val collecting by sweep.allowed.collectAsStateWithLifecycle()
+    DisposableEffect(entry?.key) { onDispose { if (sweep.state.value?.let { !it.running && it.logs.size == 1 } == true) sweep.stop() } }
     GlassModalSheet(entry != null, onDismiss, cornerRadius = 14.dp) {
         val item = shown.value ?: return@GlassModalSheet
         Text(item.name, style = AppType.base.copy(fontWeight = FontWeight(500)), color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp))
@@ -1731,6 +1821,26 @@ private fun EntryActions(
                         label = "diag-row",
                     ) {
                         diag?.let { DiagRow(it, exporting, failure, { export(item) }, { stop() }) }
+                    }
+                    AnimatedVisibility(
+                        collecting && !item.anonymous && !isLive,
+                        enter = expandVertically(tween(FOLD_MS, easing = FoldEase), expandFrom = Alignment.Top) + fadeIn(tween(FOLD_MS)),
+                        exit = shrinkVertically(tween(FOLD_MS, easing = FoldEase)) + fadeOut(tween(150)),
+                        label = "collect-row",
+                    ) {
+                        val mine = swept?.takeIf { it.logs == listOf(item.key) }
+                        JobRow(
+                            R.drawable.ic_add_circle, stringResource(R.string.modem_log_collect),
+                            when {
+                                mine == null || mine.running || mine.failed > 0 -> stringResource(R.string.modem_log_collect_hint)
+                                mine.cells > 0 -> stringResource(R.string.modem_log_collected, mine.cells)
+                                else -> stringResource(R.string.modem_log_collected_none)
+                            },
+                            { stringResource(R.string.modem_log_collecting, it) }, mine?.takeIf { it.running }?.share,
+                            if (mine?.failed == 1) stringResource(R.string.modem_log_collect_failed) else null,
+                            // Other logs are being gone through: those first.
+                            enabled = swept?.running != true, onStart = { sweep.start(listOf(item)) }, onStop = sweep::stop,
+                        )
                     }
                     if (!item.anonymous) ActionRow(R.drawable.ic_floppy, stringResource(R.string.modem_log_anonymous_save)) { onAnonymous(item) }
                     if (!isLive) ActionRow(R.drawable.ic_delete, stringResource(R.string.modem_log_delete), destructive = true) { confirming = true }
@@ -1825,20 +1935,39 @@ private fun FolderActions(
 
 @Composable
 private fun DiagRow(extension: String, progress: Float?, failure: String?, onExport: () -> Unit, onStop: () -> Unit) {
+    val hint = when (extension) {
+        com.efira.app.modem.log.DiagExport.MUXRAW -> R.string.modem_log_diag_hint_mtk
+        com.efira.app.modem.log.DiagExport.SDMRAW -> R.string.modem_log_diag_hint_sdm
+        else -> R.string.modem_log_diag_hint
+    }
+    JobRow(
+        R.drawable.ic_upload, stringResource(R.string.modem_log_diag, extension), stringResource(hint), { stringResource(R.string.modem_log_diag_making, it) }, progress, failure,
+        onStart = onExport, onStop = onStop,
+    )
+}
+
+/**
+ * A row whose work goes on in it: while [progress] (0–1) is there, [busy] with the percent and a bar take the place of the
+ * [title] and the [hint].
+ */
+@Composable
+private fun JobRow(
+    icon: Int, title: String, hint: String, busy: @Composable (Int) -> String, progress: Float?, failure: String?, enabled: Boolean = true, onStart: () -> Unit, onStop: () -> Unit,
+) {
     val colors = appColors
     val converting = progress != null
     Row(
-        Modifier.fillMaxWidth().pressable(onExport, enabled = !converting, shape = RectangleShape, pressedScale = 1f).padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+        Modifier.fillMaxWidth().pressable(onStart, enabled = enabled && !converting, shape = RectangleShape, pressedScale = 1f).padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        AppIcon(R.drawable.ic_upload, tint = colors.foreground, size = 18.dp)
+        AppIcon(icon, tint = colors.foreground, size = 18.dp)
         Column(Modifier.weight(1f)) {
-            AnimatedContent(converting, transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) }, label = "diag-export") { busy ->
+            AnimatedContent(converting, transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) }, label = "job-row") { running ->
                 Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    if (busy) {
-                        val shown by animateFloatAsState(progress ?: 1f, spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow), label = "diag-progress")
-                        Text(stringResource(R.string.modem_log_diag_making, (shown * 100).toInt().coerceIn(0, 100)), style = AppType.smMedium, color = colors.foreground)
+                    if (running) {
+                        val shown by animateFloatAsState(progress ?: 1f, spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow), label = "job-progress")
+                        Text(busy((shown * 100).toInt().coerceIn(0, 100)), style = AppType.smMedium.copy(fontFeatureSettings = "tnum"), color = colors.foreground)
                         // As tall as the hint line it replaces, so the row keeps its height.
                         Box(Modifier.fillMaxWidth().height(16.dp), contentAlignment = Alignment.CenterStart) {
                             Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(colors.border)) {
@@ -1846,13 +1975,8 @@ private fun DiagRow(extension: String, progress: Float?, failure: String?, onExp
                             }
                         }
                     } else {
-                        Text(stringResource(R.string.modem_log_diag, extension), style = AppType.smMedium, color = colors.foreground)
-                        val hint = when (extension) {
-                            com.efira.app.modem.log.DiagExport.MUXRAW -> R.string.modem_log_diag_hint_mtk
-                            com.efira.app.modem.log.DiagExport.SDMRAW -> R.string.modem_log_diag_hint_sdm
-                            else -> R.string.modem_log_diag_hint
-                        }
-                        Text(stringResource(hint), style = AppType.xs, color = colors.mutedForeground)
+                        Text(title, style = AppType.smMedium, color = colors.foreground)
+                        Text(hint, style = AppType.xs, color = colors.mutedForeground)
                     }
                 }
             }
@@ -1860,7 +1984,7 @@ private fun DiagRow(extension: String, progress: Float?, failure: String?, onExp
                 failure != null && !converting,
                 enter = expandVertically(tween(FOLD_MS, easing = FoldEase), expandFrom = Alignment.Top) + fadeIn(tween(FOLD_MS)),
                 exit = shrinkVertically(tween(FOLD_MS, easing = FoldEase)) + fadeOut(tween(150)),
-                label = "diag-failure",
+                label = "job-failure",
             ) {
                 val said = remember { mutableStateOf("") }
                 failure?.let { said.value = it }
@@ -1871,7 +1995,7 @@ private fun DiagRow(extension: String, progress: Float?, failure: String?, onExp
             converting,
             enter = androidx.compose.animation.expandHorizontally(tween(FOLD_MS, easing = FoldEase), expandFrom = Alignment.End) + fadeIn(tween(FOLD_MS)) + androidx.compose.animation.scaleIn(tween(FOLD_MS), initialScale = 0.8f),
             exit = androidx.compose.animation.shrinkHorizontally(tween(FOLD_MS, easing = FoldEase), shrinkTowards = Alignment.End) + fadeOut(tween(150)),
-            label = "diag-stop",
+            label = "job-stop",
         ) {
             Box(Modifier.size(36.dp).pressable(onStop, shape = CircleShape, pressedScale = 0.9f), contentAlignment = Alignment.Center) {
                 AppIcon(R.drawable.ic_close, tint = colors.mutedForeground, size = 16.dp, description = stringResource(R.string.modem_log_diag_stop))

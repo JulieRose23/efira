@@ -88,7 +88,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.EfiraApp
 import com.efira.app.R
-import com.efira.app.core.CellTech
 import com.efira.app.map.CarTrip
 import com.efira.app.modem.FileMatch
 import com.efira.app.modem.Geo
@@ -749,14 +748,14 @@ private fun CarSiteRow(sim: CarSim, scene: CarScene, modifier: Modifier = Modifi
     val site = sim.sim.primary?.let { carSite(it, scene.phone) } ?: return
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         site.file?.let { file ->
-            com.efira.app.ui.files.FileMark(com.efira.app.ui.files.fileColor(file.site.operator), hollow = file.site.techs and CellTech.LEGACY.inv() == 0, size = 20.dp)
+            com.efira.app.ui.files.FileMark(file.site, size = 20.dp)
         }
         Text(hideId(site.name), style = CarType.site, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         // The bearing is relative to the phone's course, so there is none until the phone has moved.
         if (!sim.lost && site.bearing != null && scene.course != null) {
             AppIcon(R.drawable.ic_arrow_up, Modifier.rotate((site.bearing - scene.course).toFloat()), tint = colors.foreground, size = 26.dp)
         }
-        site.distanceM?.let { Text(distanceText(it), style = CarType.site, color = colors.foreground, maxLines = 1) }
+        site.distanceM?.let { Text((if (site.file?.site?.approximate == true) "~" else "") + distanceText(it), style = CarType.site, color = colors.foreground, maxLines = 1) }
     }
 }
 

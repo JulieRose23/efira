@@ -68,6 +68,17 @@ static const char TWO_LAYER_B97F[] = "030003000084013e021400003ffcffff01000000e0
 /* The phone's B825 3.11 at an RRC Release: state 4, idle. */
 static const char IDLE_B825[] = "0b0003000000000000000000040102010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 
+/* B823 3.4 (X105, CGI/CellID/PLMN/TAC zeroed): PCI 412, SSB ARFCN 154570, band n28. */
+static const char PCELL_B823_V34[] = "04000300010001009c010000000000000000ca5b0200482d02000a000a000000000000000000000000000000000000001c00";
+
+/* B8A7 5.2 (X105, 84 bytes): carrier 0, CRI:RI:PMI:CQI, raw RI=1 (rank 2), WB CQI=4. */
+static const char CSF_B8A7_V52[] = "02000500000000010901110301000000000000000000000000c01744000000008b700000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012108100";
+
+/* B8D8 5.0 (X105, 44 bytes): carrier 0, SSB with 6Rx active ([8.37, 8.06, 3.54, 6.11, 8.95, 8.87] dB; RX[4] best),
+ * and TRS/CSI-SINR ([12.58, 8.90, 9.31, 9.38] dB). */
+static const char SNR_B8D8_V50_6RX[] = "00000500fe028b0200000000761b0000951900000809000052100000641f0000d81e00000000000000000000";
+static const char SNR_B8D8_V50_TRS[] = "00000500200f8b02010000006e4800000f1f000018220000ab22000000000000000000000000000000000000";
+
 /* Checks [key] in the stats object starting with [opening] ("{\"cc\":0," for NR, "{\"slot\":0," for LTE) and
  * ending at [next]; "none" if absent. */
 static void check_in(const char *opening, const char *next, const char *key, const char *wanted) {
@@ -144,12 +155,12 @@ int main(void) {
     check(0, "band", "78"); check(0, "bw", "90"); check(0, "scs", "30"); check(0, "max_layers", "4");
     check(1, "band", "28"); check(1, "bw", "10"); check(1, "scs", "15"); check(1, "max_layers", "2");
     check(2, "band", "1");  check(2, "bw", "20"); check(2, "scs", "15"); check(2, "max_layers", "4");
-    /* B887 5.0: the downlink blocks of each carrier (69, 43 and 43 of them) */
-    check(0, "bler", "8.70");  check(0, "mcs", "14.16"); check(0, "rbs", "232.41"); check(0, "layers", "2.00");
+    /* B887 5.0: the downlink blocks of each carrier (69, 43 and 43 of them); the BLER is the failed ones' share of bytes */
+    check(0, "bler", "6.96");  check(0, "mcs", "14.16"); check(0, "rbs", "232.41"); check(0, "layers", "2.00");
     check(0, "mod", "\"64QAM\""); check(0, "rx", "4");
-    check(1, "bler", "4.65");  check(1, "mcs", "9.32");  check(1, "rbs", "49.12");  check(1, "layers", "2.00");
+    check(1, "bler", "4.13");  check(1, "mcs", "9.32");  check(1, "rbs", "49.12");  check(1, "layers", "2.00");
     check(1, "mod", "\"16QAM\""); check(1, "rx", "2");
-    check(2, "bler", "13.95"); check(2, "mcs", "9.89");  check(2, "rbs", "103.77"); check(2, "layers", "2.00");
+    check(2, "bler", "13.82"); check(2, "mcs", "9.89");  check(2, "rbs", "103.77"); check(2, "layers", "2.00");
     check(2, "mod", "\"16QAM\""); check(2, "rx", "4");
     /* B883 5.2 (PUSCH) and B884 5.0 (powers): the uplink is the PCell's; n1 sends SRS only, n28 nothing */
     check(0, "ul_mcs", "18.00"); check(0, "ul_rbs", "8.00");
@@ -184,7 +195,7 @@ int main(void) {
     printf("%s nr_prach still 24.7 later\n", ok ? "ok  " : "FAIL");
     failed |= !ok;
     /* B97F 3.3: no separate SS-SINR log arrives (encrypted on the X105), so per-receiver RSRP and SNR come from the
-     * layer's block (same offsets in 278 logs); the carrier's SS-SINR is the best receiver's */
+     * layer's block; the carrier's SS-SINR is the best receiver's */
     feed(0xB97F, 2, TWO_LAYER_B97F);
     write_stats(out, sizeof out, 2);
     check(0, "sinr", "11.50"); check(1, "sinr", "3.00");
@@ -198,6 +209,19 @@ int main(void) {
     write_stats(out, sizeof out, 2);
     check(0, "sinr", "20.00"); check(1, "sinr", "3.00");
     has(0, "\"sinr_rx\":[20.00,11.50,null,null]");      /* receiver 1: held from the previous window, like any level */
+
+    /* B823 3.4 (PCell n28), B8A7 5.2 (CQI/RI), and B8D8 5.0 (6Rx SSB + TRS/CSI-SINR) from the X105. */
+    feed(0xB823, 2, PCELL_B823_V34);
+    feed(0xB8A7, 2, CSF_B8A7_V52);
+    feed(0xB8D8, 2, SNR_B8D8_V50_6RX);
+    feed(0xB8D8, 2, SNR_B8D8_V50_TRS);
+    write_stats(out, sizeof out, 2);
+    check(1, "pcell", "true"); check(0, "pcell", "false");
+    check(0, "cqi", "4"); check(0, "ri", "2");
+    check(0, "sinr", "8.95");                          /* RX[4] (8.95 dB) beats RX[0..3] */
+    has(0, "\"sinr_rx\":[8.37,8.06,3.54,6.11,8.95,8.87]");
+    check(0, "csinr", "12.58");
+    has(0, "\"csinr_rx\":[12.58,8.90,9.31,9.38]");
 
     /* LTE on the same phone after a handover to EARFCN 1300, PCI 467: a quarter second of B193, B139, B16D 53 and
      * B115 128 (test/sm8975_lte_logs.txt). Expected values derived apart from the readers: 190 PCell PUCCH records at

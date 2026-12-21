@@ -110,6 +110,51 @@ class MtkAccessTest {
         assertEquals("15 2 127", kept.last!!.let { "${it.actualTxPower} ${it.ssb} ${it.pci}" })
     }
 
+    /**
+     * How long the access took, as the modem measured it, on Dimensity 8400 records: LTE's comes in a second's record
+     * after the access (0 in the others), NR's right after its attempt.
+     */
+    @Test
+    fun theDelayIsTheModemsOwn() {
+        fun tracked(sim: MtkAccess, vararg records: Pair<Int, String>): Pair<List<String>, com.efira.app.modem.RachAccess> {
+            val logs = records.flatMap { (code, hex) -> logs(sim, code, hexToBytes(hex)) }
+            val tracker = com.efira.app.modem.RachTracker().also { tracker -> logs.forEach { tracker.on(it as com.efira.app.modem.qc.RachLog) } }
+            return logs.map { it.javaClass.simpleName } to tracker.of(0).single()
+        }
+        val quiet = 0x7082 to "010000000000000000000000"
+        val (_, connect) = tracked(
+            MtkAccess(), quiet, 0x7582 to "01d95780000059101555c91600000000", 0x7006 to "03890e00cdb903000800040687121976d9686900c300a204055f810000a26400271a0000",
+            0x7581 to "020168cc4c8661801b2dcc0064000014002700003d000059101555c916000900", quiet, 0x7082 to "01000000040000001e000000", quiet,
+        )
+        assertEquals("SUCCESS 30 1", "${connect.result} ${connect.last!!.accessDelayMs} ${connect.attempts.size}")
+        // Another access began and failed its first try within that second: the delay is still the first one's.
+        val sim = MtkAccess()
+        val again = com.efira.app.modem.RachTracker()
+        for ((code, bytes) in listOf(
+            0x7582 to hexToBytes("01d95780000059101555c91600000000"), 0x7581 to hexToBytes("020168cc4c8661801b2dcc0064000014002700003d000059101555c916000900"),
+            MtkIcdLayouts.LTE_RACH_REASON to body(MtkIcdLayouts.LTE_RACH_REASON, 1, "Reason" to 2, "Contention" to 1),
+            MtkIcdLayouts.LTE_RACH_TRY to body(MtkIcdLayouts.LTE_RACH_TRY, 2, "Rach Attempt Counter" to 1, "Rach Result" to 1, "Contention Based" to 1),
+            0x7082 to hexToBytes("01000000040000001e000000"),
+        )) logs(sim, code, bytes).forEach { again.on(it as com.efira.app.modem.qc.RachLog) }
+        assertEquals("SUCCESS 30, NO_RESPONSE null", again.of(0).joinToString { "${it.result} ${it.last!!.accessDelayMs}" })
+        // A contention-free access ends before its messages come: a quiet second in between does not cut it short.
+        val (order, addition) = tracked(
+            MtkAccess(), 0x7582 to "015f2d400000458daee0efa800000000", 0x7581 to "020110cd4c8671805f2dcc0064000014002900003d0000458daee0efa8000900",
+            quiet, 0x7006 to "03070700cdb903000600040606131974ff6a7900c3c0c104000000000000000000000000", 0x7082 to "01000000040000000d000000",
+        )
+        assertEquals("RachTrigger RachMsg1 RachMsg2 RachAttemptEnd RachDelay", order.joinToString(" "))
+        assertEquals("SUCCESS 13", "${addition.result} ${addition.last!!.accessDelayMs}")
+        // The preamble and its answer are 5 ms apart here, the whole access took 20.
+        val (_, nr) = tracked(
+            MtkAccess(),
+            0x9006 to "0c00000602000000c73d0000004800000f00187d00000000c9158c8b201701008c018c0000000000c93500000000000000000000cb0504b90673070000000000000000000000000000000000000000000000000000000000",
+            0x9580 to "0400001e01000300027afc81cb26000492ff0a00170c0010000010ff0a00000004000000",
+            0x9581 to "0402500e0641090011200c13183502007f000000630000000000002f027afc81cb26000000000b00000000000000000000000000",
+            0x9082 to "020000000500000014000000",
+        )
+        assertEquals("SUCCESS 20 739.7 740.2", nr.last!!.let { "${nr.result} ${it.accessDelayMs} ${it.sent} ${it.answered}" })
+    }
+
     @Test
     fun nrAccess() {
         val access = MtkAccess()

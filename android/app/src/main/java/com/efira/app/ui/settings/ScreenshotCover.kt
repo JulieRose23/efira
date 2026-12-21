@@ -17,6 +17,9 @@ import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.annotation.RequiresApi
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -28,6 +31,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -45,6 +49,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
 import com.efira.app.ui.glass.GlassNode
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.lang.ref.WeakReference
 import kotlin.math.ceil
@@ -65,6 +71,11 @@ import kotlin.math.min
  * Neither starts while Android animates the window in, as it then moves the app's window layers itself; starting
  * mid-animation is the suspected cause of the window blinking on Android 15 (SM8550). Identities stay blank meanwhile
  * ([here]).
+ *
+ * Android's rotation animation is a screenshot turning on the screen itself, so it would show the bars there. While
+ * the window is left out it asks for a seamless rotation ([turnsItself]), which takes none, and the pages come in by
+ * themselves ([ScreenshotCoverNode.turn]). Android may refuse it (a navigation bar that stays at the bottom, as on
+ * MIUI 12; a window over the app): its screenshot then shows for the rotation, bars and all.
  */
 @RequiresApi(31)
 internal class ScreenshotCover(private val activity: Activity) {
@@ -194,6 +205,23 @@ internal class ScreenshotCover(private val activity: Activity) {
         release("stop")
     }
 
+    /** The display's rotation (Surface.ROTATION_*). */
+    val rotation: Int get() = decor.display?.rotation ?: -1
+
+    /** True while the window rotates without Android's animation. */
+    var turnsItself = false
+        private set
+
+    private fun turnItself(on: Boolean) {
+        if (turnsItself == on) return
+        turnsItself = on
+        val window = activity.window
+        window.attributes = window.attributes.apply {
+            // Not a jump cut: that one holds the screenshot until the window has redrawn.
+            rotationAnimation = if (on) WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS else WindowManager.LayoutParams.ROTATION_ANIMATION_ROTATE
+        }
+    }
+
     /** Whether to record the window's frame for the copy: [identities] are on the pages, or were within [LINGER_MS]. */
     fun wants(identities: Boolean): Boolean {
         val now = SystemClock.uptimeMillis()
@@ -290,10 +318,14 @@ internal class ScreenshotCover(private val activity: Activity) {
         CoverLog.copy(drawnAt)
         val canvas = picture.beginRecording(drawn.width, drawn.height)
         CanvasDrawScope().draw(node.requireDensity(), LayoutDirection.Ltr, Canvas(canvas), Size(drawn.width.toFloat(), drawn.height.toFloat())) {
+            drawRect(background)
             drawLayer(recording)
-            for (cover in covers) {
-                val radius = min(cover.place.height / 2, 5.dp.toPx())
-                drawRoundRect(cover.color, cover.place.topLeft, cover.place.size, CornerRadius(radius))
+            // The recording carries its own scale; the bars take the same.
+            scale(node.scale) {
+                for (cover in covers) {
+                    val radius = min(cover.place.height / 2, 5.dp.toPx())
+                    drawRoundRect(cover.color, cover.place.topLeft, cover.place.size, CornerRadius(radius))
+                }
             }
         }
         picture.endRecording()
@@ -395,6 +427,7 @@ internal class ScreenshotCover(private val activity: Activity) {
             CoveredIds.covered = false
             settled = false
         }
+        turnItself(on)
         val control = surfaceOf(decor)
         if (control == null || !control.isValid) {
             if (!on) leftOut = -1
@@ -559,11 +592,40 @@ internal class ScreenshotCoverNode(private val cover: ScreenshotCover, var behin
     var recording: GraphicsLayer? = null
         private set
 
+    /** The display's rotation at the last frame; -1 before the first. */
+    private var rotation = -1
+
+    /** The pages coming in after a rotation: how far, 1 when there. */
+    private var come = 1f
+    private var turning: Job? = null
+
+    /** The pages' scale on the window while they come in. */
+    val scale: Float get() = TURN_SCALE + (1f - TURN_SCALE) * come
+
     override fun onAttach() = cover.attach(this)
 
     override fun onDetach() {
         cover.detach(this)
+        turning?.cancel()
+        come = 1f
+        rotation = -1
         drop()
+    }
+
+    /** Starts the pages' entrance when the display has turned without Android's animation. Their first frame is empty. */
+    private fun turn() {
+        val now = cover.rotation
+        val turned = rotation != -1 && now != -1 && now != rotation
+        if (now != -1) rotation = now
+        if (!turned || !cover.turnsItself) return
+        come = 0f
+        turning?.cancel()
+        turning = coroutineScope.launch {
+            animate(0f, 1f, animationSpec = tween(TURN_MS, easing = LinearOutSlowInEasing)) { value, _ ->
+                come = value
+                invalidateDraw()
+            }
+        }
     }
 
     private fun drop() {
@@ -572,6 +634,7 @@ internal class ScreenshotCoverNode(private val cover: ScreenshotCover, var behin
     }
 
     override fun ContentDrawScope.draw() {
+        turn()
         if (!cover.wants(CoveredIds.spots.isNotEmpty())) {
             drawContent()
             drop()
@@ -579,13 +642,18 @@ internal class ScreenshotCoverNode(private val cover: ScreenshotCover, var behin
         }
         val layer = recording ?: requireGraphicsContext().createGraphicsLayer().also { recording = it }
         layer.record(IntSize(ceil(size.width).toInt(), ceil(size.height).toInt())) { this@draw.drawContent() }
+        layer.alpha = come
+        layer.scaleX = scale
+        layer.scaleY = scale
+        if (come < 1f) drawRect(cover.background)
         drawLayer(layer)
     }
 
     /**
      * A bar over each identity. One under a whole blurring glass panel needs none; a moving panel or the fading launch
-     * animation shows it through, so bars blend from the launch background. [counts]: panels that hide content (all,
-     * except the floating bar for the app's own shutter).
+     * animation shows it through, so bars blend from the launch background. On fading pages ([coversFade], [turn]) they
+     * blend into the pages' background, opaque all the way: a fading bar would let the text through. [counts]: panels
+     * that hide content (all, except the floating bar for the app's own shutter).
      */
     fun covers(counts: (LayoutCoordinates) -> Boolean = { true }): Covers {
         val behind = behind()
@@ -597,7 +665,8 @@ internal class ScreenshotCoverNode(private val cover: ScreenshotCover, var behin
         val all = ArrayList<Cover>()
         val inSight = ArrayList<Cover>()
         for (spot in CoveredIds.spots) {
-            val color = if (behind > 0f) lerp(spot.color, cover.background, behind) else spot.color
+            val own = lerp(spot.background, spot.color, spot.opacity() * come)
+            val color = if (behind > 0f) lerp(own, cover.background, behind) else own
             spot.forEach { seen ->
                 val whole = Rect(seen.left - side, seen.top, seen.right + side, seen.bottom)
                 all += Cover(whole.translate(-origin.x, -origin.y), color)
@@ -613,6 +682,10 @@ internal class ScreenshotCoverNode(private val cover: ScreenshotCover, var behin
         return Covers(all, inSight)
     }
 }
+
+/** Time and starting scale of the pages' entrance after a rotation ([ScreenshotCoverNode.turn]). */
+private const val TURN_MS = 260
+private const val TURN_SCALE = 0.95f
 
 /** Whether the text lies inside the node with these [coordinates]. */
 private fun IdSpotsNode.isOn(coordinates: LayoutCoordinates): Boolean {

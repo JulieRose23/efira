@@ -152,4 +152,26 @@ class NasLteTest {
         assertEquals("supported", rest.find("imsVoiceOverPs")!!.value)
         assertNull(esm.children.firstOrNull { it.name.startsWith("element") })
     }
+
+    @Test
+    fun theServingPlmnRateControlIsACount() {
+        assertEquals("100 PDUs / 6 min", Nas.lte(bytes("$bearer 6e 02 0064"), uplink = false)!!.find("servingPlmnRateControl")!!.value)
+        assertEquals("unrestricted", Nas.lte(bytes("$bearer 6e 02 ffff"), uplink = false)!!.find("servingPlmnRateControl")!!.value)
+        assertEquals("64", Nas.lte(bytes("$bearer 6e 01 64"), uplink = false)!!.find("servingPlmnRateControl")!!.value)
+    }
+
+    @Test
+    fun nestingStopsWhereTheSpecificationStops() {
+        NestedNas.onSmallStack {
+            NasLte.decode(NestedNas.attaches(2000), uplink = true)!!
+            NasLte.decode(NestedNas.protectedLte(2000), uplink = true)!!
+        }
+        // An ESM message container holds an ESM message; a protected message holds a plain one.
+        val attaches = NestedNas.attaches(2)
+        assertEquals(AsnSchema.hex(attaches.copyOfRange(11, attaches.size)), NasLte.decode(attaches, uplink = true)!!.find("esmMessageContainer")!!.value)
+        assertEquals("0xd0", NasLte.decode(NestedNas.attaches(1), uplink = true)!!.find("esmMessageContainer")!!.find("messageType")!!.value)
+        val twice = NestedNas.protectedLte(2)
+        assertEquals(AsnSchema.hex(twice.copyOfRange(6, twice.size)), NasLte.decode(twice, uplink = true)!!.find("ciphered")!!.value)
+        assertEquals("0x52", NasLte.decode(NestedNas.protectedLte(1), uplink = true)!!.find("message")!!.find("messageType")!!.value)
+    }
 }

@@ -114,6 +114,7 @@ class ModemProcessor(
         var asked = false
         var made = false
         var framed = false
+        turns.ahead(fresh)
         val marked = fresh.flatMap { log ->
             if (log is L3Message && broadcast.on(log)) told = true
             if (log is L3Message && gsm.on(log)) heard = true
@@ -163,6 +164,21 @@ class ModemProcessor(
         )
     }
 
+    /**
+     * What earlier logs told of cells (each under its own key) and of each SIM's bands, for a session starting on a
+     * processor already in use: the trackers report changes only, and a cell read again changes nothing. Connection
+     * state is left out: it may have ended while nothing was read. Unknown parts are null.
+     */
+    @Synchronized
+    fun known(): Changes {
+        fun <K, V> Map<K, V>.told(): Map<K, V>? = takeIf { it.isNotEmpty() }
+        return Changes(
+            emptyList(), emptyList(), rach = null, sessions = null, prefixes = broadcast.uplinkPrefixes().told(), carriers = siteCarriers.carriers().told(),
+            bands = capabilities.snapshot().told(), vendors = vendors.snapshot().told(),
+            frames = frames.snapshot().mapValues { (_, frame) -> frame.withoutDedicated().copy(upperLayer = null) }.told(),
+        )
+    }
+
     /** Events from changes since the previous reading, per SIM: cell, mode or technology. */
     @Synchronized
     fun onReading(snapshot: RadioSnapshot): List<ModemEvent> = try {
@@ -177,13 +193,16 @@ class ModemProcessor(
             val pcell = diag.nr.firstOrNull { it.pcell != false }
             if (csi.serving(sim.slot, sim.mode, pcell?.let { it.pci to it.arfcn })) portsMoved = true
         }
+        frames.serving(sim.slot, sim.primary?.takeIf { it.rat == Rat.NR && sim.mode != NetworkMode.NR_NSA })
         if (waiting.isNotEmpty()) {
             val serving = sim.primary?.takeIf { it.rat == Rat.LTE }?.let { cell -> cell.arfcn?.let { arfcn -> cell.pci?.let { arfcn to it } } }
             waiting.removeAll { message -> (message.sim - 1 == sim.slot).also { mine -> if (mine && serving != null && siteCarriers.on(message, serving)) namedLater = true } }
         }
         // Only signalling tells idle from connected, and only root can read it.
         val connected = if (snapshot.source.rooted) turns.connected(sim.slot) else null
-        ModemEvents.between(before.put(sim.subscriptionId, sim), sim, snapshot.takenAt, connected, snapshot.source.rooted, turns.reported(sim.slot))
+        ModemEvents.between(before.put(sim.subscriptionId, sim), sim, snapshot.takenAt, connected, snapshot.source.rooted, turns.reported(sim.slot)) {
+            turns.named(sim.slot, it, snapshot.takenAt)
+        }
     }
 
     /** Feeds the SIM's NR cell NCIs; an NR leg without a PLMN uses the anchor's. */

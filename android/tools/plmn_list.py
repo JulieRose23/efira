@@ -12,7 +12,8 @@ A code's name is the carrier the list matches by the code alone (the network's o
 for a GID, SPN or IMSI prefix (MVNOs on the network), the name most of them carry. plmn_fixes.tsv beside this script
 replaces the names the list keeps from before a rename, merger or reassignment of the code, legal names where the
 network has a brand, placeholders and names in non-Latin script. plmn_wikipedia.tsv (CC BY-SA 4.0, see its head)
-adds the networks the list does not have; where the list has the code, its name stays.
+adds the networks the list does not have; where the list has the code, its name stays. plmn_satellite.tsv names the
+operators' satellite networks as phones show them, over both.
 """
 import base64
 import codecs
@@ -30,6 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "app", "src", "main", "assets", "plmn.tsv")
 FIXES_FILE = os.path.join(HERE, "plmn_fixes.tsv")
 ADDED_FILE = os.path.join(HERE, "plmn_wikipedia.tsv")
+SATELLITE_FILE = os.path.join(HERE, "plmn_satellite.tsv")
 
 # Attribute keys that do not narrow the match to part of the code's subscribers.
 NOT_NARROWING = {"mccmnc_tuple", "privilege_access_rule"}
@@ -111,9 +113,12 @@ def main():
         else:
             names[code] = name
             added += 1
+    satellite = table(SATELLITE_FILE)
+    names.update(satellite)
     lines = ["# MCC → ISO 3166 country; MCC+MNC → network. Android Open Source Project data (Apache 2.0), carrier list version "
              + (version.group(1) if version else "?") + f"; {len(fixed)} names replaced by tools/plmn_fixes.tsv; {added} networks"
-             " added from the English Wikipedia lists of mobile network codes (CC BY-SA 4.0), tools/plmn_wikipedia.tsv."]
+             " added from the English Wikipedia lists of mobile network codes (CC BY-SA 4.0), tools/plmn_wikipedia.tsv;"
+             f" {len(satellite)} satellite networks named by tools/plmn_satellite.tsv."]
     lines += [f"{mcc:03d}\t{iso}" for mcc, iso in sorted(iso_of.items())]
     for code in sorted(names, key=lambda c: (int(c[:3]), int(c[3:]), len(c))):
         name = clean(names[code], iso_of.get(int(code[:3])))

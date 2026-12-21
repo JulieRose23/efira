@@ -18,6 +18,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.AppTextField
+import com.efira.app.ui.components.longScreenshotTaken
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -92,6 +93,7 @@ internal fun ColumnScope.MbnPart(modem: ModemMonitor, visible: Boolean, slot: In
     // A narrower search from deep in the list starts its matches right under the pinned field.
     LaunchedEffect(words) { if (list.firstVisibleItemIndex > searchAt) list.scrollToItem(searchAt) }
 
+    val captured = longScreenshotTaken()
     LazyColumn(Modifier.weight(1f, fill = false), state = list, contentPadding = PaddingValues(bottom = LocalCapsBottom.current)) {
         item(key = "note") { CardNote(stringResource(R.string.modem_mbn_note)) }
         error?.let { item(key = "error") { Problem(stringResource(R.string.modem_caps_read_failed, it)) } }
@@ -126,12 +128,14 @@ internal fun ColumnScope.MbnPart(modem: ModemMonitor, visible: Boolean, slot: In
             }
         }
         // Pinned once scrolled to: the search stays at hand anywhere in the list. Filled, so rows pass under it.
-        stickyHeader(key = "search") {
+        // Unpinned during a long screenshot so it does not repeat at every stitch seam.
+        val search: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth().background(colors.background)) {
                 CapsHeading(stringResource(R.string.modem_mbn_loaded, sorted.size))
                 MbnSearch(query, { query = it }, found.size.takeIf { words.isNotEmpty() })
             }
         }
+        if (captured) item(key = "search") { search() } else stickyHeader(key = "search") { search() }
         if (found.isEmpty() && sorted.isNotEmpty()) {
             item(key = "none") {
                 Text(stringResource(R.string.modem_mbn_no_match), style = AppType.xs, color = colors.mutedForeground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 4.dp).animateItem(RowFade, RowMove, RowFade))

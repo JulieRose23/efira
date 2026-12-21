@@ -29,19 +29,22 @@ internal object NasMask {
         return if (fields.done) message.size else fields.end
     }
 
-    private fun fields(message: ByteArray, kind: Kind, uplink: Boolean?): Fields? {
+    private fun fields(message: ByteArray, kind: Kind, uplink: Boolean?, contained: Boolean = false): Fields? {
         val fields = Fields()
         val tree = when (kind) {
             Kind.LTE -> NasLte.decode(message, uplink, fields)
-            Kind.NR -> NasNr.decode(message, fields)
+            Kind.NR -> NasNr.decode(message, fields, contained)
             Kind.GSM -> NasGsm.decode(message, uplink, fields)
         }
         return fields.takeIf { tree != null }
     }
 
-    /** Walks [message], whose bits start at [base] in [work]; false (nothing done) if it isn't a [kind] message. */
-    fun walk(message: ByteArray, kind: Kind, uplink: Boolean?, work: Work, base: Int = 0): Boolean {
-        Walk(message, kind, uplink, work, base).go(fields(message, kind, uplink) ?: return false)
+    /**
+     * Walks [message], whose bits start at [base] in [work]; false (nothing done) if it isn't a [kind] message.
+     * [contained]: a 5G message read from a NAS message container.
+     */
+    fun walk(message: ByteArray, kind: Kind, uplink: Boolean?, work: Work, base: Int = 0, contained: Boolean = false): Boolean {
+        Walk(message, kind, uplink, work, base, contained = contained).go(fields(message, kind, uplink, contained) ?: return false)
         return true
     }
 
@@ -69,8 +72,11 @@ internal object NasMask {
         }
     }
 
-    /** [policy]: a UE policy message (UePolicy), whose fields go through [policyElement]. */
-    private class Walk(val message: ByteArray, val kind: Kind, val uplink: Boolean?, val work: Work, val base: Int, val policy: Boolean = false) {
+    /**
+     * [policy]: a UE policy message (UePolicy), whose fields go through [policyElement]. A nested message is walked only
+     * where its decoder reads one, so what the decoder leaves as bytes is zeroed whole.
+     */
+    private class Walk(val message: ByteArray, val kind: Kind, val uplink: Boolean?, val work: Work, val base: Int, val policy: Boolean = false, val contained: Boolean = false) {
         private fun u8(at: Int) = message[at].toInt() and 0xFF
         private fun bits(rule: Rule, at: Int, size: Int) {
             if (size > 0) work.bits(rule, base + at * 8, size * 8)
@@ -98,15 +104,20 @@ internal object NasMask {
                 "additionalOldRoutingAreaIdentification" -> area(name, at, size)
                 "accessPointName", "dnn" -> bits(Rule.APN, at, size)
                 "universalTimeAndLocalTimeZone" -> bits(Rule.TIME, at, size)
-                "pdnAddress", "pduAddress" -> address(at, size, 1)
+                "pdnAddress", "pduAddress", "suggestedInterfaceIdentifier" -> address(at, size, 1)
                 "pdpAddress", "requestedPdpAddress", "offeredPdpAddress" -> address(at, size, 2)
                 "protocolConfigurationOptions", "extendedProtocolConfigurationOptions" -> options(at, size)
-                "sNssai" -> head(at, size, 1)
+                "sNssai", "alternativeSNssai" -> head(at, size, 1)
                 "allowedNssai", "requestedNssai", "configuredNssai", "pendingNssai" -> nssai(at, size)
-                "esmMessageContainer", "epsNasMessageContainer" -> inside(Kind.LTE, at, size)
+                "esmMessageContainer" -> if (NasLte.isEsm(message.copyOfRange(at, at + size))) inside(Kind.LTE, at, size) else bits(Rule.ZERO, at, size)
+                "epsNasMessageContainer" -> inside(Kind.LTE, at, size)
                 "payloadContainer" -> payload(at, size, fields)
-                // LTE and 2G: an SMS; 5G: the whole message it was sent ciphered in.
-                "nasMessageContainer" -> inside(if (kind == Kind.NR) Kind.NR else Kind.GSM, at, size)
+                // LTE and 2G: an SMS; 5G: the whole message it was sent ciphered in, plain in a security mode complete.
+                "nasMessageContainer" -> when {
+                    kind != Kind.NR -> inside(Kind.GSM, at, size)
+                    !contained && NasNr.opensContainer(message.copyOfRange(at, at + size)) -> inside(Kind.NR, at, size, contained = true)
+                    else -> bits(Rule.ZERO, at, size)
+                }
                 "cpUserData" -> relay(at, size)
                 "tpdu" -> {
                     tpAddress(at, size)?.let(work::identity)
@@ -153,14 +164,14 @@ internal object NasMask {
         }
 
         /** A nested message, walked as [kind]; zeroed if it doesn't decode. */
-        private fun inside(kind: Kind, at: Int, size: Int) {
-            if (!walk(message.copyOfRange(at, at + size), kind, uplink, work, base + at * 8)) bits(Rule.ZERO, at, size)
+        private fun inside(kind: Kind, at: Int, size: Int, contained: Boolean = false) {
+            if (!walk(message.copyOfRange(at, at + size), kind, uplink, work, base + at * 8, contained)) bits(Rule.ZERO, at, size)
         }
 
         private fun payload(at: Int, size: Int, fields: Fields) {
             val type = fields.all.lastOrNull { it.name == "payloadContainerType" && it.at < at }?.let { u8(it.at) and 0x0F }
             when (type) {
-                1 -> inside(Kind.NR, at, size)
+                1 -> if (NasNr.isSessionMessage(message.copyOfRange(at, at + size))) inside(Kind.NR, at, size) else bits(Rule.ZERO, at, size)
                 2 -> inside(Kind.GSM, at, size)
                 5 -> policy(at, size)
                 else -> bits(Rule.ZERO, at, size)
@@ -335,8 +346,12 @@ internal object NasMask {
     /** LCP, PAP, CHAP, IPCP. */
     private val PROTOCOLS = setOf(0xC021, 0xC023, 0xC223, 0x8021)
 
-    /** Elements that say nothing of who, whom or where: types, results, causes, timers, capabilities, QoS, net name. */
-    private val KEPT = setOf(
+    /**
+     * Elements that say nothing of who, whom or where: types, results, causes, timers, capabilities, QoS, net name.
+     * Each element kept under these names is listed, by protocol, message type and identifier, in the test
+     * `NasKeptElementsTest`.
+     */
+    internal val KEPT = setOf(
         // LTE
         "epsAttachType", "nasKeySetIdentifier", "ueNetworkCapability", "epsAttachResult", "t3412Value", "t3402Value", "t3423Value", "t3346Value", "t3442Value", "t3448Value", "t3447Value",
         "t3412ExtendedValue", "t3324Value", "extendedDrxParameters", "emmCause", "extendedEmmCause", "esmCause", "epsUpdateType", "epsUpdateResult", "identityType",
@@ -356,7 +371,9 @@ internal object NasMask {
         "additional5gSecurityInformation", "replayedS1UeSecurityCapabilities", "ueUsageSetting", "networkSlicingIndication", "nssaiInclusionMode",
         "n5gcIndication", "non3gppNwProvidedPolicies", "radioCapabilityIdDeletion", "smsIndication", "additionalConfigurationIndication",
         "priorityIndication", "maPduSessionInformation", "payloadContainerInformation", "allowedPduSessionStatus", "pduSessionReactivationResult",
-        "oldPduSessionIdentity", "maximumNumberOfSupportedPacketFilters",
+        "oldPduSessionIdentity", "maximumNumberOfSupportedPacketFilters", "controlPlaneServiceType", "accessType", "allowedSscMode",
+        "extended5gmmCause", "congestionReattemptIndicator", "additionalRequestResult", "additionalInformationRequested", "ueRequestType",
+        "requestedExtendedDrxParameters", "negotiatedExtendedDrxParameters", "requestedT3512Value", "lowerBoundTimerValue",
         // 2G and 3G
         "attachType", "attachResult", "forceToStandby", "periodicRaUpdateTimer", "radioPriorityForSms", "radioPriorityForTom8", "gmmCause", "updateType", "updateResult", "cipheringKeySequenceNumber",
         "pdpContextStatus", "mbmsContextStatus", "uplinkDataStatus", "cipheringAlgorithm", "acReferenceNumber", "replayedMsNetworkCapability", "replayedMsRadioAccessCapability",

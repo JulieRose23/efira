@@ -256,14 +256,26 @@ class CsiPortsTest {
         assertEquals(5, com.efira.app.modem.qc.nrWidthMhz(1, 15, 24))
     }
     /** CSI-RS ports and BWP reported for an SA PCell [pci] on [arfcn] in NR RRC [state]. */
-    private fun shown(ports: CsiPorts, state: String, pci: Int = 408, arfcn: Long = 636768, mode: NetworkMode = NetworkMode.NR_SA): Pair<Int?, Int?> {
+    private fun shown(ports: CsiPorts, state: String, pci: Int = 408, arfcn: Long = 636768, mode: NetworkMode = NetworkMode.NR_SA, bwp: Int? = null): Pair<Int?, Int?> {
+        val told = bwp?.let { ""","bwp":$it""" }.orEmpty()
         val diag = com.efira.app.modem.qc.DiagStats.parse(
-            org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[],"nr":[{"cc":0,"pcell":true,"pci":$pci,"arfcn":$arfcn,"band":78}],"nr_rrc":"$state"}"""),
+            org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[],"nr":[{"cc":0,"pcell":true,"pci":$pci,"arfcn":$arfcn,"band":78$told}],"nr_rrc":"$state"}"""),
         )
         val cell = com.efira.app.modem.RadioCell(rat = Rat.NR, role = CellRole.PRIMARY, pci = pci, arfcn = arfcn.toInt(), band = 78)
         val sim = com.efira.app.modem.SimRadio(1, 0, "telekom.de", mode, listOf(cell), diag = diag)
         val after = com.efira.app.modem.ResolvedSim(sim, null, com.efira.app.modem.ResolvedCell(cell, null), emptyList(), emptyList()).withPorts(ports)
         return after.sim.diag!!.nr[0].let { it.csiPorts to it.bwp }
+    }
+
+    @Test
+    fun theModemsActiveBandwidthPart() {
+        // vodafone.de n78 SA: two BWPs, which RRC leaves open. The modem's own word fills it, and wins over RRC's.
+        val two = CsiPorts(mapOf(0 to listOf(CsiPorts.Entry(0, 625, 628800, 4, spcell = true, bwp = null))))
+        assertEquals(4 to null, shown(two, "CONNECTED", 625, 628800))
+        assertEquals(4 to 2, shown(two, "CONNECTED", 625, 628800, bwp = 2))
+        val one = CsiPorts(mapOf(0 to listOf(CsiPorts.Entry(0, 625, 628800, 4, spcell = true, bwp = 1))))
+        assertEquals(4 to 0, shown(one, "CONNECTED", 625, 628800, bwp = 0))
+        assertEquals(4 to 1, shown(one, "CONNECTED", 625, 628800))
     }
 
     @Test

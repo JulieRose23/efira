@@ -13,6 +13,7 @@ enum class BandRegion {
         BandFamily.NR, BandFamily.NR_SA, BandFamily.NR_NSA -> NR.getValue(this)
         BandFamily.WCDMA -> WCDMA.getValue(this)
         BandFamily.GSM -> GSM.getValue(this)
+        BandFamily.CDMA -> CDMA.getValue(this)
     }
 
     companion object {
@@ -65,6 +66,15 @@ enum class BandRegion {
             ASIA to setOf(900, 1800),
             OCEANIA to setOf(900, 1800),
             AFRICA to setOf(900, 1800),
+        )
+        private val CDMA = mapOf(
+            EUROPE to setOf(0, 5),
+            NORTH_AMERICA to setOf(0, 1, 10, 15),
+            LATIN_AMERICA to setOf(0, 1),
+            MIDDLE_EAST to setOf(0, 1),
+            ASIA to setOf(0, 3, 6),
+            OCEANIA to setOf(0),
+            AFRICA to setOf(0, 5),
         )
     }
 }

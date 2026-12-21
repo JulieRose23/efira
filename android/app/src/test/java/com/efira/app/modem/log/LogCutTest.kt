@@ -14,6 +14,7 @@ import com.efira.app.modem.SourceKind
 import com.efira.app.modem.asn1.MessageDecoder
 import com.efira.app.modem.qc.ShellLogs
 import com.efira.app.modem.sec.SdmState
+import com.efira.app.ui.modem.CutRequest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -183,6 +184,95 @@ class LogCutTest {
         assertEquals(77L, walk.plan.id)
         assertEquals(listOf(10f, 100f, 100f), walk.pins.map { it.x })
         assertNotNull(walk.placeAt(from))
+    }
+
+    @Test
+    fun fromTheFirstReadingToTheLastIsAllOfTheLog() {
+        val dir = temp()
+        val file = File(dir, "drive.mlog")
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
+        // What comes before the first reading and after the last one has no place on the timeline.
+        live.addApp(START - 2_000, -1, "helper started")
+        for (second in 0 until 30) snapshot(START + second * 1_000L, -90.0).let { live.addReading(CellsRecord(it), Reading.Cells(it)) }
+        live.addApp(START + 31_000, -1, "recording ended")
+        live.close()
+        val session = ModemSession.load(file, decoder)
+        fun times(request: CutRequest): List<Long> {
+            val part = File(dir, "part.mlog")
+            LogCut.write(file, part, request.range.first, request.range.last, emptyList(), diag = true)
+            return LogFormat.open(part).chunks.flatMap { LogFormat.records(part, it) }.map { it.at }
+        }
+        val (first, last) = session.firstReadingAt!! to session.lastReadingAt!!
+        assertEquals(32, times(CutRequest(session, file, live = false, first, last)).size)
+        assertEquals(listOf(START + 30_000 - 1_000, START + 31_000), times(CutRequest(session, file, live = false, last, last)))
+        assertEquals(listOf(START - 2_000, START, START + 1_000), times(CutRequest(session, file, live = false, first, first + 1_000)))
+        // A log being recorded goes on after the part's end.
+        assertEquals(31, times(CutRequest(session, file, live = true, first, last)).size)
+    }
+
+    @Test
+    fun aLogIsCutWhileItIsWritten() {
+        val dir = temp()
+        val file = File(dir, "live.mlog")
+        val live = tenMinutes(file, close = false)
+        // Readings and raw DIAG go on coming: chunks are sealed and the open end is written anew all the time.
+        val going = java.util.concurrent.atomic.AtomicBoolean(true)
+        val recording = kotlin.concurrent.thread {
+            var at = START + 600_000
+            while (going.get()) {
+                at += 1_000
+                val shot = snapshot(at, -90.0)
+                live.addReading(CellsRecord(shot), Reading.Cells(shot))
+                live.addDiag(DiagRecord(at + 20, DiagRecord.QUALCOMM, ByteArray(50_000) { (at / 1_000 * it).toByte() }))
+            }
+        }
+        try {
+            repeat(20) { round ->
+                assertEquals(null, live.checkpoint())
+                val part = File(dir, "part-$round.mlog")
+                val gaps = LogCut.write(file, part, START + 300_500, START + 599_500, emptyList(), diag = true, openEnd = false)
+                assertTrue(gaps.replaceable)
+                fun times(chunks: List<ChunkInfo>, kind: Class<*>) = chunks.flatMap { LogFormat.records(part, it) }.filter(kind::isInstance).map { it.at }
+                val made = LogFormat.open(part)
+                assertEquals((301..599).map { START + it * 1_000L }, times(made.chunks, CellsRecord::class.java))
+                assertEquals((301..599).map { START + it * 1_000L + 20 }, times(made.diag, DiagRecord::class.java))
+            }
+        } finally {
+            going.set(false)
+            recording.join()
+            live.close()
+        }
+    }
+
+    @Test
+    fun whatNeverReachedTheDiskIsToldOf() {
+        val dir = temp()
+        val live = tenMinutes(File(dir, "live.mlog"), close = false)
+        assertEquals(null, live.checkpoint())
+        // The disk fills up: from here on the records are in memory only.
+        val writer = ModemSession::class.java.getDeclaredField("writer").apply { isAccessible = true }.get(live)
+        (LogWriter::class.java.getDeclaredField("out").apply { isAccessible = true }.get(writer) as RandomAccessFile).close()
+        for (second in 600 until 620) snapshot(START + second * 1_000L, -90.0).let { live.addReading(CellsRecord(it), Reading.Cells(it)) }
+        assertEquals(START + 600_000, live.checkpoint())
+        assertEquals(START + 600_000, live.checkpoint())
+        live.close()
+    }
+
+    @Test
+    fun aChunksHeaderTellsItsEarliestRecord() {
+        val dir = temp()
+        val file = File(dir, "live.mlog")
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
+        for (second in 10 until 20) snapshot(START + second * 1_000L, -90.0).let { live.addReading(CellsRecord(it), Reading.Cells(it)) }
+        // A mark on a moment gone does not make the chunk an old one: it goes on being filled.
+        assertTrue(live.mark(START + 1_000))
+        for (second in 20 until 40) snapshot(START + second * 1_000L, -90.0).let { live.addReading(CellsRecord(it), Reading.Cells(it)) }
+        live.drain()
+        val open = LogFormat.open(file).chunks.single()
+        assertEquals(listOf(START + 1_000, START + 39_000), listOf(open.firstAt, open.lastAt))
+        live.close()
+        val sealed = LogFormat.open(file).chunks.single()
+        assertEquals(listOf(START + 1_000, START + 39_000), listOf(sealed.firstAt, sealed.lastAt))
     }
 
     private fun bytesOf(file: File, chunk: ChunkInfo): ByteArray = RandomAccessFile(file, "r").use { input ->

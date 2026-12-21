@@ -48,6 +48,7 @@ import com.efira.app.modem.FileMatch
 import com.efira.app.ui.components.LocalModalHost
 import com.efira.app.ui.components.ModalHost
 import com.efira.app.ui.components.ModalHostLayer
+import com.efira.app.ui.components.clearOfSides
 import com.efira.app.ui.map.MapCreditsPopup
 import com.efira.app.ui.map.MapCreditsState
 import com.efira.app.ui.map.dismissCreditsOnOutsidePress
@@ -120,7 +121,13 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
         host.fileWanted = fileWanted ?: return@LaunchedEffect
         fileWanted = null
     }
-    // Likewise for a file shown from Settings.
+    // Likewise for a collected cell and a file shown from Settings.
+    var collectedWanted by remember { mutableStateOf<com.efira.app.core.CollectedCell?>(null) }
+    LaunchedEffect(mapHost, collectedWanted) {
+        val host = mapHost ?: return@LaunchedEffect
+        host.collectedWanted = collectedWanted ?: return@LaunchedEffect
+        collectedWanted = null
+    }
     var fileShown by remember { mutableStateOf<com.efira.app.core.CellFiles.Entry?>(null) }
     LaunchedEffect(mapHost, fileShown) {
         val host = mapHost ?: return@LaunchedEffect
@@ -172,11 +179,19 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
             AnimatedVisibility(settingsOpen, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
                 // Here, not above: Back goes to the newest handler, and this one must be newer than the modem's own.
                 androidx.activity.compose.BackHandler(settingsOpen) { settingsOpen = false }
-                SettingsScreen(services, onShowFile = { entry ->
-                    fileShown = entry
-                    settingsOpen = false
-                    modemNav.section = ModemSection.MAP
-                })
+                SettingsScreen(
+                    services,
+                    onShowFile = { entry ->
+                        fileShown = entry
+                        settingsOpen = false
+                        modemNav.section = ModemSection.MAP
+                    },
+                    onCollected = { cell ->
+                        collectedWanted = cell
+                        settingsOpen = false
+                        modemNav.section = ModemSection.MAP
+                    },
+                )
             }
             }
           }
@@ -192,6 +207,7 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
                 gearDot = com.efira.app.ui.settings.updateWaits(services),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .clearOfSides()
                     .graphicsLayer {
                         translationY = navShift * 120.dp.toPx()
                         alpha = 1f - navShift

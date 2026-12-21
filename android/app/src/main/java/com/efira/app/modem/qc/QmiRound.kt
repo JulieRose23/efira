@@ -99,11 +99,15 @@ class QmiRound(private val frames: Map<String, QmiReply>, private val signalled:
             info.inService(Rat.LTE) -> if (ownCa?.secondary.orEmpty().any { it.active }) NetworkMode.LTE_CA else NetworkMode.LTE
             info.inService(Rat.NR) -> NetworkMode.NR_SA
             info.inService(Rat.WCDMA) -> NetworkMode.WCDMA
+            info.inService(Rat.EVDO) -> NetworkMode.EVDO
+            info.inService(Rat.CDMA) -> NetworkMode.CDMA
             info.inService(Rat.GSM) -> NetworkMode.GSM
             // Limited service: the technology of the camped cell.
             info.limited(Rat.LTE) -> NetworkMode.LTE
             info.limited(Rat.NR) -> NetworkMode.NR_SA
             info.limited(Rat.WCDMA) -> NetworkMode.WCDMA
+            info.limited(Rat.EVDO) -> NetworkMode.EVDO
+            info.limited(Rat.CDMA) -> NetworkMode.CDMA
             info.limited(Rat.GSM) -> NetworkMode.GSM
             else -> NetworkMode.NONE
         }
@@ -118,6 +122,8 @@ class QmiRound(private val frames: Map<String, QmiReply>, private val signalled:
             }
             NetworkMode.NR_SA -> nrAlone(out)
             NetworkMode.WCDMA -> wcdma(out)
+            NetworkMode.EVDO -> evdo(out)
+            NetworkMode.CDMA -> cdma(out)
             NetworkMode.GSM -> gsm(out)
             NetworkMode.NONE -> Unit
         }
@@ -189,7 +195,7 @@ class QmiRound(private val frames: Map<String, QmiReply>, private val signalled:
     private fun nrLeg(out: MutableList<RadioCell>) {
         val channel = sys?.nrArfcn ?: channels?.nrServing?.firstOrNull() ?: loc?.nrArfcn
         out += RadioCell(
-            rat = Rat.NR, role = CellRole.SECONDARY, pci = sys?.nrPci, arfcn = channel?.toInt(), band = channel?.let { nrBandForArfcn(it) },
+            rat = Rat.NR, role = CellRole.SECONDARY, pci = sys?.nrPci, arfcn = channel?.toInt(), band = channel?.let { soleNrBand(it) },
             rsrp = sig?.nrRsrp?.toDouble(), rsrq = sig?.nrRsrq?.toDouble(), sinr = sig?.nrSnr,
         )
     }
@@ -201,13 +207,13 @@ class QmiRound(private val frames: Map<String, QmiReply>, private val signalled:
         out += RadioCell(
             rat = Rat.NR, role = CellRole.PRIMARY, mcc = plmn?.mcc, mnc = plmn?.mnc, tac = serving?.tac ?: sys?.nrTac,
             cellId = serving?.cellId ?: sys?.nrCellId, pci = serving?.pci ?: sys?.nrPci, arfcn = channel?.toInt(),
-            band = channel?.let { nrBandForArfcn(it) },
+            band = channel?.let { soleNrBand(it) },
             rsrp = serving?.rsrp ?: sig?.nrRsrp?.toDouble(), rsrq = serving?.rsrq ?: sig?.nrRsrq?.toDouble(), sinr = serving?.snr ?: sig?.nrSnr,
         )
         // Further serving channels are NR CA; QMI gives only their frequencies.
         for (other in channels?.nrServing.orEmpty().drop(1)) {
             if (other == channel) continue
-            out += RadioCell(rat = Rat.NR, role = CellRole.SECONDARY, arfcn = other.toInt(), band = nrBandForArfcn(other))
+            out += RadioCell(rat = Rat.NR, role = CellRole.SECONDARY, arfcn = other.toInt(), band = soleNrBand(other))
         }
     }
 
@@ -237,10 +243,45 @@ class QmiRound(private val frames: Map<String, QmiReply>, private val signalled:
         for (other in serving.neighbours) out += cell(other, CellRole.NEIGHBOUR)
     }
 
+    private fun cdma(out: MutableList<RadioCell>) {
+        val serving = loc?.cdma
+        val camp = sys?.camp(Rat.CDMA)
+        val radio = rf.firstOrNull { it.radio == NasRadioBand.CDMA }
+        val sid = serving?.sid ?: camp?.sid
+        val nid = serving?.nid ?: camp?.tac
+        val bid = serving?.baseId?.toLong() ?: camp?.cellId
+        val plmn = camp?.network ?: sys?.network
+        if (serving == null && camp == null && sig?.cdmaRssi == null) return
+        out += RadioCell(
+            rat = Rat.CDMA, role = CellRole.PRIMARY,
+            mcc = plmn?.mcc, mnc = plmn?.mnc ?: sid?.toString(),
+            tac = nid, cellId = bid, pci = serving?.refPn,
+            arfcn = radio?.channel?.toInt(), band = radio?.band?.let(::nasCdmaBand),
+            rssi = sig?.cdmaRssi?.toDouble(), rsrq = sig?.cdmaEcio,
+        )
+    }
+
+    private fun evdo(out: MutableList<RadioCell>) {
+        val serving = loc?.cdma
+        val camp = sys?.camp(Rat.CDMA)
+        val radio = rf.firstOrNull { it.radio == NasRadioBand.EVDO } ?: rf.firstOrNull { it.radio == NasRadioBand.CDMA }
+        val sid = serving?.sid ?: camp?.sid
+        val nid = serving?.nid ?: camp?.tac
+        val bid = serving?.baseId?.toLong() ?: camp?.cellId
+        val plmn = camp?.network ?: sys?.network
+        out += RadioCell(
+            rat = Rat.EVDO, role = CellRole.PRIMARY,
+            mcc = plmn?.mcc, mnc = plmn?.mnc ?: sid?.toString(),
+            tac = nid, cellId = bid, pci = serving?.refPn,
+            arfcn = radio?.channel?.toInt(), band = radio?.band?.let(::nasCdmaBand),
+            rssi = (sig?.evdoRssi ?: sig?.evdoIo)?.toDouble(), rsrq = sig?.evdoEcio, sinr = sig?.evdoSinr,
+        )
+    }
+
     private companion object {
         const val TA_STEP_US = 0.5208
         const val DOMAIN_PACKET = 2
         const val DOMAIN_BOTH = 3
-        val TECHNOLOGIES = listOf(Rat.LTE, Rat.NR, Rat.WCDMA, Rat.GSM)
+        val TECHNOLOGIES = listOf(Rat.LTE, Rat.NR, Rat.WCDMA, Rat.EVDO, Rat.CDMA, Rat.GSM)
     }
 }

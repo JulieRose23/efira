@@ -29,10 +29,10 @@ class NrRachTest {
     private fun log(at: Long, sim: Int, command: Int, body: String): ModemLog? =
         SdmDecode.log(QcLogRaw(++number, at, sim, SdmRaw.signalCode(1, command), hex(body)), sdm)
 
-    /** 0xF1 20: try, preamble, SSB, RSRP, TA, the RAR word, step. */
-    private fun step(at: Long, counter: Int, preamble: Int, rsrp: Int, ta: Int, step: Int, sim: Int = 1): RachLog {
+    /** 0xF1 20: try, preamble, SSB, RSRP, TA, the RAR word, step (a byte; a word on interfaces [older] than 9.00). */
+    private fun step(at: Long, counter: Int, preamble: Int, rsrp: Int, ta: Int, step: Int, sim: Int = 1, older: Boolean = false): RachLog {
         fun u32(v: Int) = (0..3).joinToString(" ") { "%02x".format((v shr (8 * it)) and 0xFF) }
-        val body = listOf(u32(20), u32(1), u32(counter), u32(preamble), u32(3), u32(rsrp), u32(0), u32(ta), u32(if (ta > 0) 16 else 0), "%02x".format(step))
+        val body = listOf(u32(20), u32(1), u32(counter), u32(preamble), u32(3), u32(rsrp), u32(0), u32(ta), u32(if (ta > 0) 16 else 0), if (older) u32(step) else "%02x".format(step))
         return log(at, sim, 0xF1, body.joinToString(" ")) as RachLog
     }
 
@@ -70,8 +70,30 @@ class NrRachTest {
         assertEquals(240, fourth.powerTenths)
         assertEquals(0xD917, (log(1_000, 1, 0xF2, "3e 00 00 00 01 17 d9") as NrConnectionRnti).rnti)
         assertNull((log(1_000, 1, 0xF2, "3e 00 00 00 00 00 00") as NrConnectionRnti).rnti)
+        // The same record on interfaces 7.03 (75) and 7.00 (55); 7.03's own 62 is longer and another one.
+        assertEquals(0xB36B, (log(1_000, 1, 0xF2, "4b 00 00 00 01 6b b3") as NrConnectionRnti).rnti)
+        assertEquals(0x51C4, (log(1_000, 1, 0xF2, "37 00 00 00 01 c4 51") as NrConnectionRnti).rnti)
+        assertNull(log(1_000, 0, 0xF2, "3e 00 00 00 8f 88 0d 00 a1 a6 02 00 00"))
         // Other metrics are not signalling.
         assertNull(log(1_000, 1, 0xF1, "1f 00 00 00 00 00 00 00"))
+    }
+
+    /** Interfaces 7.00 and 7.03 leave step 0 in the RAR's record: still one attempt, with its timing advance. */
+    @Test
+    fun anAccessOnAnOlderInterface() {
+        val tracker = RachTracker()
+        tracker.feed(
+            setupRequest(10_000), step(10_050, 1, 6, -100, 0, 0, older = true), step(10_060, 1, 6, -100, 10, 0, older = true),
+            step(10_070, 1, 6, -100, 10, 1, older = true),
+            log(10_080, 1, 0xF2, "4b 00 00 00 01 6b b3")!!,
+        )
+        val access = tracker.of(0).single()
+        assertEquals(RachResult.SUCCESS, access.result)
+        assertEquals(10, access.attempts.single().timingAdvance)
+        assertEquals(0xB36B, access.nr?.cRnti)
+        // On interface 9.00 a preamble's record may keep the last access's RAR word: a new access all the same.
+        tracker.feed(step(20_000, 1, 7, -100, 8, 0))
+        assertEquals(2, tracker.of(0).size)
     }
 
     @Test

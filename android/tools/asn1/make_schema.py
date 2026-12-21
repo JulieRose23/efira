@@ -17,7 +17,9 @@ Node shapes (JSON arrays):
                                            SEQUENCE: root members, then extension additions (a group is a "Q" itself)
   ["C", ext, [[name, type]…], [[name, type]…]]   CHOICE: root alternatives, then the added ones
   ["R", "TypeName"]                        a recursive reference, by the name in "named"
-  ["T", kind]                              a character string or another type the decoder only skips or shows raw
+  ["CS", min, max, ext, bpc, alphabet]     character string; alphabet is null (direct bpc-bit code point),
+                                           a sorted re-indexing string (X.691 §30.5.3 when ub >= 2^bpc), or "UTF8"
+  ["T", kind]                              another type the decoder only skips or shows raw
 """
 import gzip
 import json
@@ -121,6 +123,19 @@ def main():
             root = [[m.name, export(m, m.name)] for _, m in sorted(t.root_index_to_member.items())]
             added = t.additions_index_to_member
             return keep(["C", 1 if added is not None else 0, root, [[m.name, export(m, m.name)] for _, m in sorted(added.items())] if added else []])
+        if kind == "UTF8String":
+            return keep(["CS", None, None, 0, 8, "UTF8"])
+        if kind in (
+            "VisibleString", "IA5String", "PrintableString", "NumericString",
+            "UTCTime", "GeneralizedTime", "BMPString", "UniversalString",
+            "GeneralString", "GraphicString", "TeletexString", "T61String",
+        ):
+            codes = sorted(t.permitted_alphabet.decode_map.values())
+            bpc = max(1, (len(codes) - 1).bit_length())
+            ub = codes[-1]
+            # Per ITU-T X.691 §30.5.3, re-index only when the largest code point does not fit in bpc bits.
+            alphabet = "".join(chr(c) for c in codes) if ub >= (1 << bpc) else None
+            return keep(["CS", bound(t.minimum), bound(t.maximum), ext, bpc, alphabet])
         if kind == "Recursive":
             if t.type_name not in named and t.type_name not in wanted:
                 wanted.append(t.type_name)

@@ -141,7 +141,9 @@ internal fun LockMenuOverlay(
         val under = (menu.bounds.bottom - origin.y).toInt() + gap
         val fits = under + placeable.height <= constraints.maxHeight - (110.dp + barRoom).roundToPx()
         val y = if (fits) under else ((menu.bounds.top - origin.y).toInt() - gap - placeable.height).coerceAtLeast(margin)
-        val x = (constraints.maxWidth - placeable.width - margin).coerceAtLeast(margin)
+        // Ends where the row does: in columns (WideColumns) the table takes only a part of the window.
+        val end = (menu.bounds.right - origin.x).toInt().coerceAtMost(constraints.maxWidth - margin)
+        val x = (end - placeable.width).coerceAtLeast(margin)
         layout(constraints.maxWidth, constraints.maxHeight) { placeable.place(x, y) }
     }
 }

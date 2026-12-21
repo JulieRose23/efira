@@ -9,6 +9,7 @@ import com.efira.app.modem.qc.QcDecode
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.qc.RachAttemptEnd
 import com.efira.app.modem.qc.RachConfig
+import com.efira.app.modem.qc.RachDelay
 import com.efira.app.modem.qc.RachGrant
 import com.efira.app.modem.qc.RachLog
 import com.efira.app.modem.qc.RachMsg1
@@ -41,6 +42,7 @@ class AccessMaskTest {
             RachMsg3(5, 1_000, 1, tick, 4, 2, 5, 1), RachMsg4(5, 1_000, 1, tick, true),
             RachAttemptEnd(5, 1_000, 1, 1, 0, true, 9, -104, 20, 37_624, 3, RachGrant(true, 5, 2, false, true), 12, 19_300, 14, 9, 2, config, 111, 1_300, null),
             NrRachTrigger(5, 1_000, 1, 4, true, 4_660), NrRachTry(5, 1_000, 1, 1, 3, 0, false, true, true, 17, 33, 100, 7, tick, RadioTick(893, 2), 17_000, 4),
+            RachDelay(5, 1_000, 1, false, 30), RachDelay(5, 1_000, 1, true, 20),
         )
         for (log in logs) assertEquals(told(log), told(QcDecode.log(AccessMask.rach(raw, log, mask)!!) as RachLog))
         val end = RachAttemptEnd(5, 1_000, 1, 1, 0, true, 9, null, null, null, null, null, null, null, earfcn = 1_300, pci = 429)

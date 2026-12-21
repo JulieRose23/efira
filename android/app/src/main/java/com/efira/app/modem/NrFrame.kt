@@ -33,15 +33,22 @@ data class NrDuplexing(
      * RRC gave none: then the phone's own maximum applies.
      */
     val pMax: Int? = null,
+    /** Paired MIB ssb-SubcarrierOffset for a cell's SIB1; null on dedicated configs and where no MIB was paired. */
+    val ssbOffset: Int? = null,
+    /**
+     * Whether this dedicated config spoke for uplink frequency info (frequencyInfoUL present, or inherited from one
+     * that had it): when true and [pMax] is null, p-Max was lifted and must not fall back to an older SIB1.
+     */
+    val ulInfo: Boolean = true,
 )
 
 /** What RRC gave for an NR frequency (keyed by SSB channel): SSB subcarrier spacing (kHz) and band, where given. */
 data class SsbCarrier(val spacingKhz: Int?, val band: Int?)
 
 /**
- * A SIM's NR serving-cell frame structure from SA RRC: the SSB subcarrier offset from the PCell's MIB, and the TDD
- * patterns of the PCell and of each SCell by index. [pci] is the PCell these belong to, where a message named it (a
- * handover's target; Shannon's MIB and SIB1 name none).
+ * A SIM's NR serving-cell frame structure from SA RRC: the active dedicated SpCell ([pci], [ssbOffset], [pcell],
+ * [ssbArfcn]) set by reconfigurations with sync, configured SCells by index, and per-cell broadcast caches ([nrSib1],
+ * [nrSib1ByNci], [mibOffsets]) populated by MIB and SIB1 without overwriting the active SpCell.
  */
 data class NrFrame(
     val pci: Int? = null,
@@ -102,40 +109,193 @@ data class NrFrame(
      */
     val lteTxPorts: Map<LteCellId, Int> = emptyMap(),
     /**
+     * Each SCell's downlink transmission mode (1-10) as RRC last set it (radioResourceConfigDedicatedSCell antennaInfo),
+     * by channel and PCI: Shannon names its PCell's only, Qualcomm an SCell's only while it has data. Kept like
+     * [lteWidths], but an SCell added without a mode loses the old one ([withLteBands]).
+     */
+    val lteModes: Map<LteCellId, Int> = emptyMap(),
+    /** The cell under each SCell index: a later change names the index alone (mode 4, then 9 in a message of its own). */
+    val lteScells: Map<Int, LteCellId> = emptyMap(),
+    /**
      * The cell group's limit on the phone's total transmit power, dBm: the smaller of physicalCellGroupConfig's p-NR-FR1
      * and p-UE-FR1 (vodafone.de: 23 in SA and on the NSA leg). Both are Need R: a physicalCellGroupConfig without them
      * lifts the limit.
      */
     val groupPMax: Int? = null,
-)
+    /**
+     * Each NR cell's broadcast configuration from its SIB1 (band, TDD patterns, carrier width, p-Max), by SSB channel
+     * and PCI (the newest 64 cells): scanning a neighbour's SIB1 or camping back on a cell whose SIB1 was already read
+     * keeps what that cell broadcast. Top-level frame only.
+     */
+    val nrSib1: Map<NrCellId, NrDuplexing> = emptyMap(),
+    /**
+     * Each NR cell's broadcast configuration from its SIB1, by its 36-bit cellIdentity (NCI; the newest 64 cells):
+     * matches a SIB1 whose log names no PCI or SSB channel against the reading's own NCI. Top-level frame only.
+     */
+    val nrSib1ByNci: Map<Long, NrDuplexing> = emptyMap(),
+    /**
+     * Each NR cell's MIB ssb-SubcarrierOffset where the log names SSB channel and PCI (the newest 64 cells). Top-level
+     * frame only.
+     */
+    val mibOffsets: Map<NrCellId, Int> = emptyMap(),
+) {
+    /**
+     * Broadcast SIB1 configuration for the cell identified by ([ssb], [pci]) when named, else by [nci], checked
+     * against [band] (including multi-band carriers sharing [ssb]).
+     */
+    internal fun sib1For(pci: Int?, ssb: Long?, band: Int?, nci: Long?): NrDuplexing? {
+        if (pci != null && ssb != null) {
+            nrSib1[NrCellId(ssb, pci)]?.takeIf { fitsNrBand(it.band, ssb, band) }?.let { return it }
+        }
+        if (nci != null) {
+            nrSib1ByNci[nci]?.takeIf {
+                fitsNrBand(it.band, ssb, band) &&
+                    (it.pci == null || pci == null || it.pci == pci) &&
+                    (it.ssbArfcn == null || ssb == null || it.ssbArfcn == ssb)
+            }?.let { return it }
+        }
+        return null
+    }
+
+    /** MIB ssb-SubcarrierOffset belonging to [cell]: active sync cell, named MIB cache, or paired SIB1. */
+    fun ssbOffsetOf(cell: RadioCell): Int? {
+        val pci = cell.pci
+        val ssb = cell.arfcn?.toLong()
+        if (this.pci != null && pci != null && this.pci == pci &&
+            (ssbArfcn == null || ssb == null || ssbArfcn == ssb) &&
+            fitsNrBand(pcell?.band, ssb, cell.band)
+        ) {
+            ssbOffset?.let { return it }
+        }
+        if (pci != null && ssb != null) {
+            mibOffsets[NrCellId(ssb, pci)]?.let { return it }
+        }
+        return sib1For(pci, ssb, cell.band, cell.cellId)?.ssbOffset
+    }
+
+    /** TDD configuration belonging to [cell]: active sync cell or its own SIB1. */
+    fun tddOf(cell: RadioCell): NrDuplexing? {
+        val pci = cell.pci
+        val ssb = cell.arfcn?.toLong()
+        if (this.pci != null && pci != null && this.pci == pci &&
+            (ssbArfcn == null || ssb == null || ssbArfcn == ssb) &&
+            fitsNrBand(pcell?.band, ssb, cell.band)
+        ) {
+            pcell?.takeIf { it.patterns.isNotEmpty() }?.let { return it }
+        }
+        return sib1For(pci, ssb, cell.band, cell.cellId)?.takeIf { it.patterns.isNotEmpty() }
+    }
+
+    /**
+     * Copy of this frame with legacy top-level fields (`pci`, `ssbOffset`, `pcell`, and `secondary.pcell`) resolved
+     * for [sim]'s serving NR cell via [ssbOffsetOf] and [tddOf], so JSON viewers reading the dumped frame match the
+     * app's NR Config page while keeping all other fields intact.
+     */
+    fun forView(sim: SimRadio): NrFrame {
+        val primary = sim.primary
+        if (primary?.rat == Rat.NR) {
+            val tdd = tddOf(primary)?.let { d ->
+                if (primary.band != null && d.band != null && d.band != primary.band) d.copy(band = primary.band) else d
+            }
+            return copy(pci = primary.pci, ssbOffset = ssbOffsetOf(primary), pcell = tdd)
+        }
+        val nsa = primary?.rat == Rat.LTE && (
+            sim.mode == NetworkMode.NR_NSA || !sim.diag?.nr.isNullOrEmpty() ||
+                sim.cells.any { it.rat == Rat.NR && it.role == CellRole.SECONDARY }
+            )
+        if (nsa && secondary != null) {
+            val leg = (sim.cells.firstOrNull { it.rat == Rat.NR && it.role == CellRole.SECONDARY }
+                ?: sim.diag?.nr?.let { list ->
+                    list.firstOrNull { it.pcell == true } ?: list.firstOrNull { it.pcell != false } ?: list.firstOrNull()
+                }?.let { c ->
+                    RadioCell(
+                        rat = Rat.NR, role = CellRole.SECONDARY, pci = c.pci, arfcn = c.arfcn.toInt(),
+                        band = c.band ?: com.efira.app.modem.qc.nrBandForArfcn(c.arfcn),
+                    )
+                })?.takeIf { it.pci != null || it.arfcn != null }
+            if (leg != null) {
+                val tdd = secondary.tddOf(leg)?.let { d ->
+                    if (leg.band != null && d.band != null && d.band != leg.band) d.copy(band = leg.band) else d
+                }
+                return copy(secondary = secondary.copy(pcell = tdd))
+            }
+        }
+        return this
+    }
+
+    /** Clears active dedicated connection state while retaining network and per-cell broadcast caches. */
+    internal fun withoutDedicated(): NrFrame = copy(
+        pci = null, ssbOffset = null, pcell = null, scells = emptyMap(), group = null, servCellIndex = null,
+        ssbArfcn = null, secondary = null, groupPMax = null,
+    )
+}
+
+/**
+ * Whether [cellBand] (first entry of a SIB1 or dedicated band list) is compatible with a reading's [band] on [ssb].
+ * Accepts multi-band (MFBI) overlap when [cellBand] also holds [ssb].
+ */
+internal fun fitsNrBand(cellBand: Int?, ssb: Long?, band: Int?): Boolean {
+    if (cellBand == null) return true
+    if (band != null && cellBand == band) return true
+    if (ssb != null) {
+        val holding = com.efira.app.modem.qc.nrBandsForArfcn(ssb)
+        if (holding.isNotEmpty()) return cellBand in holding
+    }
+    return band == null
+}
 
 /** An LTE cell by its downlink channel and PCI. */
 data class LteCellId(val earfcn: Long, val pci: Int)
 
+/** An NR cell by its SSB channel and PCI. */
+data class NrCellId(val arfcn: Long, val pci: Int)
+
 /**
  * Builds [NrFrame] from NR signalling as it passes.
  *
- * - MIB: ssb-SubcarrierOffset (the MIB's four bits as is).
- * - SIB1: band and TDD patterns of the serving cell (servingCellConfigCommon).
+ * - MIB: ssb-SubcarrierOffset (the MIB's four bits as is), keyed by (SSB channel, PCI) when named; unnamed MIBs pair
+ *   only with an adjacent unnamed SIB1 or an active MCG sync awaiting its MIB.
+ * - SIB1: band, TDD patterns, width, p-Max and paired MIB offset (servingCellConfigCommon), stored per (SSB channel,
+ *   PCI) when named and per 36-bit cellIdentity (NCI) when present; never overwrites the active dedicated SpCell.
  * - RRC Setup, RRC Reconfiguration: the MCG's CellGroupConfig. A sync (handover) names the new PCell with its
  *   spCellConfigCommon, which lacks patterns on FDD (and the band on the same frequency). The MIB offset belongs to
- *   the old cell unless the sync keeps the PCI (Shannon logs the new cell's MIB within a second; 216 handovers on a
- *   vodafone.de drive). SCells are added with sCellConfigCommon, changed without it (keeping theirs) and released by
- *   index; fullConfig resets them. Each SCell's uplink ([NrDuplexing.uplink]) comes from its sCellConfigDedicated.
- * - RRC Setup, RRC Release, RRC Reestablishment: end the connection's SCells and NR-DC's SCG.
+ *   the old cell unless the sync keeps the PCI (the target cell's unnamed MIB follows within a second). SCells are
+ *   added with sCellConfigCommon, changed without it (keeping theirs) and released by index; fullConfig resets them
+ *   and NR-DC's SCG. Each SCell's uplink ([NrDuplexing.uplink]) comes from its sCellConfigDedicated.
+ * - RRC Setup, RRC Release, RRC Reestablishment: clear the active dedicated SpCell, SCells and NR-DC's SCG while
+ *   retaining broadcast caches.
  * - NR-DC on SA: the SCG from the nr-SCG an NR reconfiguration carries, read like EN-DC's (PSCell, SCells); released by
  *   the reconfiguration's mrdc-SecondaryCellGroupConfig (or release and add).
  * - NSA: the SCG from the NR reconfiguration inside LTE's (or logged on its own by some modems), read like the MCG
  *   (PSCell from its sync, SCells by index). LTE's nr-Config release (or release and add) ends it, as does LTE's
  *   connection ending or restarting; an NR RRC Setup means the SIM is on SA. LTE SIB2: whether NR may be added
  *   (upperLayerIndication-r15).
- * - LTE reconfigurations: the downlink width and transmit ports of each cell added as an SCell and whether it got an
- *   uplink ([NrFrame.lteWidths], [NrFrame.lteTxPorts], [NrFrame.lteUplinks]).
+ * - LTE reconfigurations: the downlink width and transmit ports of each cell added as an SCell, whether it got an
+ *   uplink ([NrFrame.lteWidths], [NrFrame.lteTxPorts], [NrFrame.lteUplinks]), and its transmission mode, also when
+ *   changed later ([NrFrame.lteModes]).
  * - Power limits: each cell's p-Max with its band (SIB1, a sync, sCellConfigCommon; a sync without frequencyInfoUL
- *   keeps the old one, as for the band), each group's p-NR-FR1 from its CellGroupConfig, ended by RRC Setup and Release.
+ *   inherits only from the active SpCell or the connection's source cell, as for the band), each group's p-NR-FR1 from
+ *   its CellGroupConfig, ended by RRC Setup and Release.
  */
 class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
+    private class PendingMib(val at: Long, val offset: Int)
+    private class PendingSib1(val at: Long, val ncis: List<Long>)
+
     private val sims = HashMap<Int, NrFrame>()
+    /** Last unnamed MIB per SIM, waiting for an unnamed SIB1 that immediately follows it. */
+    private val pendingMib = HashMap<Int, PendingMib>()
+    /** Last unnamed SIB1 without a preceding MIB, waiting for a same-ms unnamed MIB right after it. */
+    private val pendingSib1 = HashMap<Int, PendingSib1>()
+    /** Time of the last MCG sync that left ssbOffset null; cleared on SCG sync, SIB1, or connection end. */
+    private val awaitingMcgMib = HashMap<Int, Long>()
+    /** Serving NR PCell reported by a reading during the current connection, for intra-frequency HO after RRC Setup. */
+    private val connServing = HashMap<Int, RadioCell>()
+
+    /** Records the SIM's serving NR PCell from a reading so an intra-frequency sync after RRC Setup can name its source. */
+    @Synchronized
+    fun serving(slot: Int, cell: RadioCell?) {
+        if (cell == null) connServing.remove(slot) else connServing[slot] = cell
+    }
 
     /** True if [message] changed anything. */
     @Synchronized
@@ -148,27 +308,124 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
         val before = sims[slot] ?: NrFrame()
         val after = when (message.name) {
             // Also NR-DC's SCG (38.331 5.3.7.2: reestablishment releases it; RRC Release ends the connection).
-            "RRC Release" -> before.copy(scells = emptyMap(), secondary = null, groupPMax = null)
-            "RRC Reestablishment" -> before.copy(scells = emptyMap(), secondary = null)
+            "RRC Release", "RRC Reestablishment" -> {
+                pendingMib.remove(slot)
+                pendingSib1.remove(slot)
+                awaitingMcgMib.remove(slot)
+                connServing.remove(slot)
+                before.withoutDedicated()
+            }
             // LTE connection ends or restarts: the NR leg goes too (reestablishment releases it, 36.331 5.3.7.2).
             "RRC Connection Release", "RRC Connection Setup", "RRC Connection Reestablishment" -> before.copy(secondary = null)
             else -> {
                 val tree = decode(message) ?: return false
                 when (message.name) {
-                    "MIB" -> tree.find("ssb-SubcarrierOffset")?.value?.toIntOrNull()?.let { before.copy(pci = message.pci, ssbOffset = it) } ?: before
-                    "SIB1" -> tree.find("servingCellConfigCommon")?.let { before.copy(pci = message.pci ?: before.pci, pcell = duplexing(it, sib = true)) } ?: before
-                    "RRC Connection Reconfiguration" -> leg(before, tree)
+                    "MIB" -> onMib(slot, before, message, tree)
+                    "SIB1" -> onSib1(slot, before, message, tree)
+                    "RRC Connection Reconfiguration" -> leg(slot, before, tree)
                     // LTE SIB2: the first PLMN's entry (36.331: one per SIB1 PLMN, same order).
                     "System Information" -> tree.all("sib2").firstOrNull()?.let { sib2 ->
                         before.copy(upperLayer = sib2.child("plmn-InfoList-r15")?.children?.firstOrNull()?.child("upperLayerIndication-r15")?.value == "true")
                     } ?: before
-                    else -> leg(configured(if (message.name == "RRC Setup") before.copy(scells = emptyMap(), secondary = null, groupPMax = null) else before, tree), tree)
+                    else -> {
+                        val base = if (message.name == "RRC Setup") {
+                            pendingMib.remove(slot)
+                            pendingSib1.remove(slot)
+                            awaitingMcgMib.remove(slot)
+                            connServing.remove(slot)
+                            before.withoutDedicated()
+                        } else {
+                            before
+                        }
+                        leg(slot, configured(slot, base, message, tree), tree)
+                    }
                 }
             }
         }
         if (after == before) return learned
         sims[slot] = after
         return true
+    }
+
+    /**
+     * Records a MIB's ssb-SubcarrierOffset. Named MIBs are stored in [NrFrame.mibOffsets] and update the active sync
+     * cell's offset only when PCI and SSB channel match. Unnamed MIBs pair with an adjacent unnamed SIB1 or an active
+     * MCG sync awaiting its MIB; orphan neighbour MIBs and post-SCG-sync MIBs are ignored.
+     */
+    private fun onMib(slot: Int, before: NrFrame, message: L3Message, tree: AsnNode): NrFrame {
+        val offset = tree.find("ssb-SubcarrierOffset")?.value?.toIntOrNull() ?: return before
+        val pci = message.pci
+        if (pci != null) {
+            val arfcn = message.arfcn?.toLong()
+            if (arfcn != null) {
+                val key = NrCellId(arfcn, pci)
+                val mibOffsets = newest(before.mibOffsets, mapOf(key to offset), MAX_NR_CELLS)
+                val updateSync = before.pci == pci && (before.ssbArfcn == null || before.ssbArfcn == arfcn)
+                return before.copy(mibOffsets = mibOffsets, ssbOffset = if (updateSync) offset else before.ssbOffset)
+            }
+            if (before.pcell != null && before.pci != null && before.pci != pci) return before
+            return before.copy(pci = pci, ssbOffset = offset)
+        }
+        val waiting = pendingSib1.remove(slot)
+        if (waiting != null && message.at == waiting.at) {
+            val updates = waiting.ncis.mapNotNull { nci -> before.nrSib1ByNci[nci]?.let { nci to it.copy(ssbOffset = offset) } }.toMap()
+            if (updates.isNotEmpty()) {
+                return before.copy(nrSib1ByNci = newest(before.nrSib1ByNci, updates, MAX_NR_CELLS))
+            }
+        }
+        pendingMib[slot] = PendingMib(message.at, offset)
+        val syncAt = awaitingMcgMib[slot]
+        if (tree.find("cellBarred")?.value != "barred" && syncAt != null && before.pci != null && before.ssbOffset == null && message.at - syncAt in 0L..SYNC_MIB_MS) {
+            awaitingMcgMib.remove(slot)
+            return before.copy(ssbOffset = offset)
+        }
+        return before
+    }
+
+    /**
+     * Records a SIB1's servingCellConfigCommon in [NrFrame.nrSib1] (when SSB channel and PCI are named) and in
+     * [NrFrame.nrSib1ByNci] (for each 36-bit cellIdentity present), without overwriting the active dedicated SpCell.
+     */
+    private fun onSib1(slot: Int, before: NrFrame, message: L3Message, tree: AsnNode): NrFrame {
+        val common = tree.find("servingCellConfigCommon") ?: return before
+        val pci = message.pci
+        val arfcn = message.arfcn?.toLong()
+        val ncis = sib1Ncis(tree)
+        if ((pci == null || arfcn == null) && ncis.isEmpty()) return before
+        awaitingMcgMib.remove(slot)
+        val pairedOffset = if (pci != null && arfcn != null) {
+            before.mibOffsets[NrCellId(arfcn, pci)]
+        } else {
+            pendingMib.remove(slot)?.takeIf { message.at - it.at in 0L..MIB_SIB1_MS }?.offset
+        }
+        val cell = duplexing(common, sib = true).copy(pci = pci, ssbArfcn = arfcn, ssbOffset = pairedOffset)
+        val nrSib1 = if (pci != null && arfcn != null) {
+            newest(before.nrSib1, mapOf(NrCellId(arfcn, pci) to cell), MAX_NR_CELLS)
+        } else {
+            before.nrSib1
+        }
+        val nrSib1ByNci = if (ncis.isNotEmpty()) {
+            val updates = ncis.associateWith { nci ->
+                if (pairedOffset != null) cell else cell.copy(ssbOffset = before.nrSib1ByNci[nci]?.ssbOffset)
+            }
+            newest(before.nrSib1ByNci, updates, MAX_NR_CELLS)
+        } else {
+            before.nrSib1ByNci
+        }
+        if (pci == null && pairedOffset == null && ncis.isNotEmpty()) {
+            pendingSib1[slot] = PendingSib1(message.at, ncis)
+        } else {
+            pendingSib1.remove(slot)
+        }
+        return before.copy(nrSib1 = nrSib1, nrSib1ByNci = nrSib1ByNci)
+    }
+
+    /** Distinct 36-bit cellIdentity values from a SIB1's cellAccessRelatedInfo. */
+    private fun sib1Ncis(tree: AsnNode): List<Long> {
+        val list = tree.find("cellAccessRelatedInfo")?.child("plmn-IdentityInfoList") ?: return emptyList()
+        return list.children.mapNotNull { entry ->
+            entry.child("cellIdentity")?.value?.let(com.efira.app.modem.asn1.ReadableTree::bits)?.takeIf { it.second == 36 }?.first
+        }.distinct()
     }
 
     /** Adds the NR frequencies [message] names to its SIM's [NrFrame.ssbCarriers]; true if anything was new. */
@@ -193,7 +450,8 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
      * Adds widths, transmit ports and uplinks of LTE cells an RRC Connection Reconfiguration adds as SCells
      * ([NrFrame.lteWidths], [NrFrame.lteTxPorts], [NrFrame.lteUplinks]): each sCellToAddModList-r10 (and -Ext-r13)
      * entry with its cell (cellIdentification: PCI and channel; channels above 65535 in dl-CarrierFreq-v1090) and common
-     * part. A cell changed without them keeps them. True if any is new.
+     * part. A cell changed without them keeps them. An entry without a cell changes the SCell of its index: its
+     * transmission mode ([NrFrame.lteModes]). True if any is new.
      */
     private fun learnLteScells(message: L3Message, slot: Int): Boolean {
         if (message.layer != L3Layer.LTE_RRC || message.name != "RRC Connection Reconfiguration") return false
@@ -201,37 +459,51 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
         val widths = LinkedHashMap<LteCellId, Double>()
         val uplinks = LinkedHashMap<LteCellId, Boolean>()
         val ports = LinkedHashMap<LteCellId, Int>()
+        val before = sims[slot] ?: NrFrame()
+        val scells = HashMap(before.lteScells)
+        var modes = before.lteModes
         for (item in tree.all("sCellToAddModList-r10").flatMap { it.children } + tree.all("sCellToAddModListExt-r13").flatMap { it.children }) {
-            val identity = item.child("cellIdentification-r10") ?: item.child("cellIdentification-r13") ?: continue
+            val index = (item.child("sCellIndex-r10") ?: item.child("sCellIndex-r13"))?.value?.toIntOrNull()
+            val mode = item.find("transmissionMode-r10")?.value?.let(::transmissionMode)
+            val identity = item.child("cellIdentification-r10") ?: item.child("cellIdentification-r13")
+            if (identity == null) {
+                val cell = scells[index ?: continue] ?: continue
+                if (mode != null) modes = newest(modes, mapOf(cell to mode))
+                continue
+            }
             val earfcn = (item.child("dl-CarrierFreq-v1090") ?: identity.child("dl-CarrierFreq-r10") ?: identity.child("dl-CarrierFreq-r13"))
                 ?.value?.toLongOrNull() ?: continue
             val pci = (identity.child("physCellId-r10") ?: identity.child("physCellId-r13"))?.value?.toIntOrNull() ?: continue
-            val common = item.child("radioResourceConfigCommonSCell-r10") ?: item.child("radioResourceConfigCommonSCell-r13") ?: continue
             val cell = LteCellId(earfcn, pci)
+            if (index != null) scells[index] = cell
+            modes = if (mode != null) newest(modes, mapOf(cell to mode)) else modes - cell
+            val common = item.child("radioResourceConfigCommonSCell-r10") ?: item.child("radioResourceConfigCommonSCell-r13") ?: continue
             uplinks[cell] = common.child("ul-Configuration-r10") != null
             val down = common.child("nonUL-Configuration-r10")
             LTE_WIDTHS[down?.child("dl-Bandwidth-r10")?.value]?.let { widths[cell] = it }
             LTE_TX_PORTS[down?.child("antennaInfoCommon-r10")?.child("antennaPortsCount")?.value]?.let { ports[cell] = it }
         }
-        if (uplinks.isEmpty()) return false
-        val before = sims[slot] ?: NrFrame()
         val after = before.copy(
             lteWidths = newest(before.lteWidths, widths), lteUplinks = newest(before.lteUplinks, uplinks), lteTxPorts = newest(before.lteTxPorts, ports),
+            lteModes = modes, lteScells = scells,
         )
         if (after == before) return false
         sims[slot] = after
         return true
     }
 
-    /** [kept] with [told] put last (the newest), at most MAX_LTE_CELLS. */
-    private fun <T> newest(kept: Map<LteCellId, T>, told: Map<LteCellId, T>): Map<LteCellId, T> {
+    /** "tm4" → 4, "tm9-v1020" → 9. */
+    private fun transmissionMode(name: String): Int? = name.removePrefix("tm").substringBefore('-').toIntOrNull()?.takeIf { it in 1..10 }
+
+    /** [kept] with [told] put last (the newest), at most [limit]. */
+    private fun <K, V> newest(kept: Map<K, V>, told: Map<K, V>, limit: Int = MAX_LTE_CELLS): Map<K, V> {
         if (told.isEmpty()) return kept
         val merged = LinkedHashMap(kept)
         for ((cell, value) in told) {
             merged.remove(cell)
             merged[cell] = value
         }
-        while (merged.size > MAX_LTE_CELLS) merged.remove(merged.keys.first())
+        while (merged.size > limit) merged.remove(merged.keys.first())
         return merged
     }
 
@@ -278,16 +550,33 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
     @Synchronized
     fun snapshot(): Map<Int, NrFrame> = HashMap(sims)
 
-    private fun configured(before: NrFrame, tree: AsnNode): NrFrame {
+    private fun configured(slot: Int, before: NrFrame, message: L3Message, tree: AsnNode): NrFrame {
         val group = tree.find("masterCellGroup") ?: return before
-        return grouped(if (tree.find("fullConfig") != null) before.copy(scells = emptyMap()) else before, group)
+        val base = if (fullConfig(tree)) before.copy(scells = emptyMap(), secondary = null) else before
+        val source = if (message.pci != null && message.arfcn != null) NrCellId(message.arfcn.toLong(), message.pci) else null
+        val serving = if (source == null) connServing[slot] else null
+        val (after, synced) = grouped(base, group, source, serving)
+        if (synced) {
+            pendingMib.remove(slot)
+            pendingSib1.remove(slot)
+            connServing.remove(slot)
+            if (after.ssbOffset == null && after.pci != null) awaitingMcgMib[slot] = message.at else awaitingMcgMib.remove(slot)
+        }
+        return after
     }
+
+    /**
+     * Whether the message itself asks for the full configuration (38.331 5.3.5.11: whatever was configured before goes,
+     * NR-DC's SCG too), not only the SCG's reconfiguration inside it.
+     */
+    private fun fullConfig(node: AsnNode): Boolean =
+        node.name == "fullConfig" || (node.name != "mrdc-SecondaryCellGroupConfig" && node.children.any(::fullConfig))
 
     /**
      * The NSA leg: released (or released for re-adding) by LTE's nr-Config, then updated from each SCG in an NR
      * reconfiguration in the message: the one inside LTE's, or the message itself.
      */
-    private fun leg(before: NrFrame, tree: AsnNode): NrFrame {
+    private fun leg(slot: Int, before: NrFrame, tree: AsnNode): NrFrame {
         var secondary = before.secondary
         for (config in tree.all("nr-Config-r15")) {
             if (config.child("release") != null || config.child("setup")?.child("endc-ReleaseAndAdd-r15")?.value == "true") secondary = null
@@ -297,34 +586,60 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
             if (config.child("release") != null || config.child("setup")?.child("mrdc-ReleaseAndAdd")?.value == "true") secondary = null
         }
         val nrdcIes = tree.all("nr-SCG").flatMap { it.all("rrcReconfiguration") }
+        var anySync = false
         for (ies in tree.all("rrcReconfiguration")) {
             val group = ies.child("secondaryCellGroup") ?: continue
             val nrdc = nrdcIes.any { it === ies }
             // A group of the other kind is not built upon.
             val frame = secondary?.takeIf { it.nrdc == nrdc } ?: NrFrame(nrdc = nrdc)
-            secondary = grouped(if (ies.all("fullConfig").isNotEmpty()) frame.copy(scells = emptyMap()) else frame, group)
+            val (updated, synced) = grouped(if (ies.all("fullConfig").isNotEmpty()) frame.copy(scells = emptyMap()) else frame, group)
+            secondary = updated
+            if (synced) anySync = true
+        }
+        if (anySync) {
+            awaitingMcgMib.remove(slot)
+            pendingMib.remove(slot)
+            pendingSib1.remove(slot)
         }
         return if (secondary == before.secondary) before else before.copy(secondary = secondary)
     }
 
-    /** Applies a CellGroupConfig: a sync names a new SpCell; SCells are released and added by index. */
-    private fun grouped(before: NrFrame, group: AsnNode): NrFrame {
+    /**
+     * Applies a CellGroupConfig: a sync names a new SpCell; SCells are released and added by index. Returns the new
+     * frame and whether a reconfigurationWithSync was applied.
+     */
+    private fun grouped(before: NrFrame, group: AsnNode, source: NrCellId? = null, serving: RadioCell? = null): Pair<NrFrame, Boolean> {
         var frame = before
+        var synced = false
         group.child("cellGroupId")?.value?.toIntOrNull()?.let { frame = frame.copy(group = it) }
         group.child("spCellConfig")?.child("servCellIndex")?.value?.toIntOrNull()?.let { frame = frame.copy(servCellIndex = it) }
         group.child("physicalCellGroupConfig")?.let { physical ->
             frame = frame.copy(groupPMax = listOfNotNull(physical.child("p-NR-FR1"), physical.child("p-UE-FR1")).mapNotNull { it.value?.toIntOrNull() }.minOrNull())
         }
         group.child("spCellConfig")?.child("reconfigurationWithSync")?.child("spCellConfigCommon")?.let { common ->
+            synced = true
             val pci = common.child("physCellId")?.value?.toIntOrNull()
             val same = pci != null && pci == frame.pci
-            // An intra-frequency handover has no band or width (frequencyInfoDL comes only for a new one), nor p-Max
-            // (frequencyInfoUL likewise): keep them.
+            val hasUl = common.child("uplinkConfigCommon")?.child("frequencyInfoUL") != null
+            // An intra-frequency handover omits frequencyInfoDL/UL: inherit only from the active SpCell, named source
+            // cell, or the current connection's serving cell matched by its own SIB1, never from a neighbour's SIB1.
+            val inherited = frame.pcell
+                ?: source?.let { frame.nrSib1[it] }
+                ?: serving?.let { frame.sib1For(it.pci, it.arfcn?.toLong(), it.band, it.cellId) }
             val pcell = duplexing(common, sib = false).let { told ->
-                if (told.band != null) told else told.copy(band = frame.pcell?.band, widthMhz = told.widthMhz ?: frame.pcell?.widthMhz)
-            }.let { told -> if (common.child("uplinkConfigCommon")?.child("frequencyInfoUL") != null) told else told.copy(pMax = frame.pcell?.pMax) }
+                if (told.band != null) told else told.copy(band = inherited?.band, widthMhz = told.widthMhz ?: inherited?.widthMhz)
+            }.let { told ->
+                if (hasUl) told.copy(ulInfo = true)
+                else if (told.band == null || inherited?.band == null || told.band == inherited.band) {
+                    told.copy(pMax = inherited?.pMax, ulInfo = inherited?.ulInfo == true)
+                } else {
+                    told.copy(ulInfo = false)
+                }
+            }
             val ssb = common.child("downlinkConfigCommon")?.child("frequencyInfoDL")?.child("absoluteFrequencySSB")?.value?.toLongOrNull()
-            frame = frame.copy(pci = pci, ssbOffset = frame.ssbOffset.takeIf { same }, pcell = pcell, ssbArfcn = ssb ?: frame.ssbArfcn)
+                ?: frame.ssbArfcn ?: source?.arfcn ?: serving?.arfcn?.toLong()
+            val offset = if (same) frame.ssbOffset else if (pci != null && ssb != null) frame.mibOffsets[NrCellId(ssb, pci)] else null
+            frame = frame.copy(pci = pci, ssbOffset = offset, pcell = pcell, ssbArfcn = ssb)
         }
         val scells = frame.scells.toMutableMap()
         group.child("sCellToReleaseList")?.children?.forEach { item -> item.value?.toIntOrNull()?.let(scells::remove) }
@@ -343,7 +658,7 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
                 scells[index]?.let { scells[index] = it.copy(uplink = true) }
             }
         }
-        return frame.copy(scells = scells)
+        return frame.copy(scells = scells) to synced
     }
 
     /**
@@ -407,6 +722,12 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
         const val MAX_FREQUENCIES = 64
         /** Max LTE cell widths kept per SIM; the oldest is dropped first. */
         const val MAX_LTE_CELLS = 64
+        /** Max NR cells' SIB1 configs / MIB offsets kept per SIM; the oldest is dropped first. */
+        const val MAX_NR_CELLS = 64
+        /** Max delay, ms, from an unnamed MIB to its paired unnamed SIB1: measured pairs arrive within 450 ms (most within 100 ms). */
+        const val MIB_SIB1_MS = 1_000L
+        /** Max delay, ms, from an MCG sync without an offset to its target cell's unnamed MIB: measured sync-to-MIB arrivals are 0–100 ms. */
+        const val SYNC_MIB_MS = 1_000L
         /** LTE downlink widths, MHz, by dl-Bandwidth value (RB count). */
         val LTE_WIDTHS = mapOf("n6" to 1.4, "n15" to 3.0, "n25" to 5.0, "n50" to 10.0, "n75" to 15.0, "n100" to 20.0)
         /** LTE transmit antenna ports by antennaPortsCount value (36.331 AntennaInfoCommon). */

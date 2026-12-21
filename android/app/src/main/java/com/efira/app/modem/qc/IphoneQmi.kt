@@ -392,7 +392,7 @@ object IphoneQmi {
                 val first = index == 0
                 cells += RadioCell(
                     rat = Rat.NR, role = CellRole.SECONDARY,
-                    pci = cell.pci, arfcn = cell.arfcn, band = nrBandForArfcn(cell.arfcn.toLong()), bandwidthKhz = cell.widthKhz,
+                    pci = cell.pci, arfcn = cell.arfcn, band = soleNrBand(cell.arfcn.toLong()), bandwidthKhz = cell.widthKhz,
                     rsrp = (if (first) signal?.nrRsrp?.toDouble() else null) ?: cell.rsrp,
                     rsrq = (if (first) signal?.nrRsrq?.toDouble() else null) ?: cell.rsrq,
                     sinr = if (first) signal?.nrSnr else null,
@@ -410,18 +410,18 @@ object IphoneQmi {
             if (arfcn != null || pci != null) cells += RadioCell(
                 rat = Rat.NR, role = CellRole.PRIMARY, mcc = network?.mcc, mnc = network?.mnc,
                 tac = system.nrTac ?: sa?.tac, cellId = system.nrCellId ?: sa?.cellId,
-                pci = pci, arfcn = arfcn, band = arfcn?.let { nrBandForArfcn(it.toLong(), mcc = network?.mcc?.toIntOrNull()) },
+                pci = pci, arfcn = arfcn, band = arfcn?.let { soleNrBand(it.toLong()) },
                 bandwidthKhz = sa?.widthKhz?.takeIf { sa.arfcn == arfcn },
                 rsrp = signal?.nrRsrp?.toDouble(), rsrq = signal?.nrRsrq?.toDouble(), sinr = signal?.nrSnr,
             )
             if (sa != null) {
                 for (cell in apple.sa.drop(1)) cells += RadioCell(
                     rat = Rat.NR, role = CellRole.SECONDARY, pci = cell.pci, arfcn = cell.arfcn,
-                    band = nrBandForArfcn(cell.arfcn.toLong(), mcc = network?.mcc?.toIntOrNull()), bandwidthKhz = cell.widthKhz,
+                    band = soleNrBand(cell.arfcn.toLong()), bandwidthKhz = cell.widthKhz,
                 )
                 for (cell in apple.nr) cells += RadioCell(
                     rat = Rat.NR, role = CellRole.SECONDARY, pci = cell.pci, arfcn = cell.arfcn,
-                    band = nrBandForArfcn(cell.arfcn.toLong(), mcc = network?.mcc?.toIntOrNull()), bandwidthKhz = cell.widthKhz,
+                    band = soleNrBand(cell.arfcn.toLong()), bandwidthKhz = cell.widthKhz,
                     rsrp = cell.rsrp, rsrq = cell.rsrq,
                 )
             }

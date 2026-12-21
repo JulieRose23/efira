@@ -188,11 +188,12 @@ internal fun CardRows(content: @Composable () -> Unit) {
             var y = 0
             var any = false
             placeables.forEachIndexed { index, placeable ->
-                // Zero-height children (a popup's anchor, an empty slot) get no line.
+                // Zero-height children (a popup's anchor, an empty slot) get no line. A row folding away takes its
+                // line's room down with it, so the card does not jump by a stroke when the row leaves.
                 if (placeable.height > 0) {
                     if (any) {
                         ys += y
-                        y += stroke
+                        y += minOf(stroke, placeable.height)
                     }
                     any = true
                 }

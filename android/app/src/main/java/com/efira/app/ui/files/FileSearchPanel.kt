@@ -133,6 +133,8 @@ fun FileSearchPanel(
     search: FileSearchState,
     files: List<CellFiles.Entry>,
     techs: Int,
+    /** Networks taken off the map. */
+    hidden: Set<String>,
     from: () -> LatLon?,
     onSite: (FileFound) -> Unit,
     /** Maximum height. */
@@ -143,12 +145,12 @@ fun FileSearchPanel(
     val density = LocalDensity.current
     val query = search.query
     val place by rememberUpdatedState(from)
-    LaunchedEffect(files, techs, query) {
+    LaunchedEffect(files, techs, hidden, query) {
         val changed = search.answered != query
         // Debounce typing.
         if (changed && search.answered != null) delay(TYPING_MS)
         val here = place()
-        val result = withContext(Dispatchers.Default) { CellFileSearch.find(files, techs, query, here) { isActive } }
+        val result = withContext(Dispatchers.Default) { CellFileSearch.find(files, techs, query, here, hidden) { isActive } }
         search.result = result
         search.answered = query
         if (changed) search.list.requestScrollToItem(0)
@@ -243,16 +245,17 @@ private fun FoundRow(found: FileFound, withFile: Boolean, onClick: () -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Box(Modifier.height(20.dp), contentAlignment = Alignment.Center) {
-            FileMark(fileColor(site.operator), hollow = site.techs and CellTech.LEGACY.inv() == 0, size = 14.dp)
+            FileMark(site, size = 15.dp)
         }
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(site.name, style = AppType.smSemibold, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                found.distanceM?.let { Text(distanceText(it), style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground, maxLines = 1) }
+                found.distanceM?.let { Text((if (site.approximate) "~" else "") + distanceText(it), style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground, maxLines = 1) }
             }
             for (line in foundLines(found)) {
                 Text(line, style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            (site.address ?: site.description)?.let { Text(it, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             if (withFile) Text(found.entry.name, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }

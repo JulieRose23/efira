@@ -62,6 +62,8 @@ class GsmMaskTest {
         // Immediate assignment: the training sequence is the cell's colour code, so it is masked too.
         assertEquals(setOf("trainingSequence"), changed(masked("2d063f100d204a7f914a010040b708a096748b2b2b2b2b2b", packet = false)) - "tlli")
         assertEquals(emptySet<String>(), changed(masked("7f", packet = false, channel = "RACH", uplink = true)))
+        assertEquals(emptySet<String>(), changed(masked("0672", packet = false, channel = "RACH", uplink = true)))
+        assertEquals(emptySet<String>(), changed(masked("7f", packet = true, uplink = true)))
     }
 
     @Test

@@ -248,11 +248,13 @@ object ModemTrack {
      * [levelColor] colours the value [metric] picks (RSRP, RSRQ, SINR, RSSI, PUSCH transmit power, or the DL or UL rate)
      * by the modem's legend for the technology it was measured on; [noData] colours stretches with no reading near them,
      * or without that value. With [nsaLeg], an LTE reading with an NR leg (EN-DC) uses the leg's value, coloured as NR, falling
-     * back to the anchor's. Cells stay the LTE anchor's.
+     * back to the anchor's. Cells stay the LTE anchor's. With [nrOnly], only readings with NR ([hasNr]) get dots: the
+     * rest, and fixes with no reading near, leave a gap. Cells, their order and the handover count still cover every
+     * reading, so cell colours stay the same either way.
      */
     fun build(
         places: List<Timed<LatLon>>, samples: List<Sample>, metric: TrackMetric, levelColor: (Double, Rat) -> Int, noData: Int,
-        nsaLeg: Boolean = true,
+        nsaLeg: Boolean = true, nrOnly: Boolean = false,
     ): ModemTrackView {
         // Serving cells, handover count, and how each served (first, last, time, times).
         val order = LinkedHashMap<Long, Int>()
@@ -357,13 +359,19 @@ object ModemTrack {
                 // A fix: nearby readings become its dots; with none near, it is a no-data dot itself.
                 val before = samples.getOrNull(reading - 1)
                 val near = (before != null && next.at - before.at <= SAMPLE_REACH_MS) || (sample != null && sample.at - next.at <= SAMPLE_REACH_MS)
-                if (!near) dot(next.value, noData, next.at, -1)
+                if (!near && !nrOnly) dot(next.value, noData, next.at, -1)
                 fix++
                 continue
             }
             sample ?: break
             reading++
-            val place = (places.getOrNull(fix - 1)?.takeIf { sample.at - it.at <= FIX_REACH_MS } ?: next?.takeIf { it.at - sample.at <= SAMPLE_REACH_MS })?.value
+            val found = (places.getOrNull(fix - 1)?.takeIf { sample.at - it.at <= FIX_REACH_MS } ?: next?.takeIf { it.at - sample.at <= SAMPLE_REACH_MS })?.value
+            // A hidden reading breaks its cell's stretch, so a cell label never lands on the gap.
+            val place = found?.takeIf { !nrOnly || hasNr(sample) }
+            if (found != null && place == null) {
+                endRun()
+                runCell = null
+            }
             if (place != null) {
                 dot(place, colorOf(sample), sample.at, sample.cellId?.let { order[it] } ?: -1)
                 if (sample.cellId != runCell) {
@@ -431,6 +439,9 @@ object ModemTrack {
         }
         return metres
     }
+
+    /** NR in use: an SA reading, or an LTE one with an NR leg (its SS-RSRP signals that the leg exists). */
+    fun hasNr(sample: Sample): Boolean = sample.rat == Rat.NR || sample.nrRsrp != null
 
     /**
      * The value [metric] picks from a reading (RSRP, RSRQ, SINR, RSSI, PUSCH transmit power, or the DL or UL rate in

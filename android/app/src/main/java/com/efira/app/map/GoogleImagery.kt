@@ -29,7 +29,7 @@ internal interface GoogleImagery {
     /** Tile URL templates of the labels (roads, places) drawn over it. */
     fun labels(): List<String>
 
-    /** Tile for the base map picker thumbnail (Podil and the Dnipro at zoom 13). */
+    /** Tile for the base map picker thumbnail (a city view at zoom 13). */
     fun thumbnail(): String
 
     /** Maximum zoom of the imagery, and with its labels. */
@@ -72,23 +72,22 @@ internal object GoogleImageryHeaders : Interceptor {
     }
 
     /**
-     * Routes MapLibre's requests through a client with this interceptor where the build's imagery needs it, and with
-     * [OsmTileAgent.own] where the build has its own OSM tile agent, on the same dispatcher as MapLibre's own client
-     * (20 requests per host). Otherwise MapLibre keeps its own client.
+     * Routes MapLibre's requests through the app's client: with [FileSiteTiles], with this interceptor where the build's
+     * imagery needs it and with [OsmTileAgent.own] where the build has its own OSM tile agent. The dispatcher is as in
+     * MapLibre's own client (20 requests per host).
      */
     @Volatile
     private var installed = false
 
     /** Call after MapLibre.getInstance (MapEngine): MapLibre's HTTP layer must be initialised. */
     fun install() {
-        val agent = OsmTileAgent.own
-        if (installed || (!googleImagery.signsRequests && agent == null)) return
+        if (installed) return
         installed = true
         val dispatcher = Dispatcher().apply { maxRequestsPerHost = 20 }
-        val client = OkHttpClient.Builder().dispatcher(dispatcher)
+        val client = OkHttpClient.Builder().dispatcher(dispatcher).addInterceptor(FileSiteTiles).addInterceptor(MapGlyphs)
         if (googleImagery.signsRequests) client.addInterceptor(GoogleImageryHeaders)
-        if (agent != null) client.addInterceptor(agent)
-        HttpRequestUtil.setOkHttpClient(client.build())
+        OsmTileAgent.own?.let(client::addInterceptor)
+        HttpRequestUtil.setOkHttpClient(MapOnline.held(client.build()))
     }
 }
 

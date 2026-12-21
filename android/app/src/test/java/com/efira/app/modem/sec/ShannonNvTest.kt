@@ -31,6 +31,26 @@ class ShannonNvTest {
         assertNull(answers[5])
     }
 
+    /**
+     * While another process holds the channel open, an answer left unread is taken for the next command's (Exynos 5400,
+     * one unread "AT"): each later answer is the previous item's. That is no value, not an empty one.
+     */
+    @Test
+    fun answersOutOfStepAreNoValues() {
+        val output = listOf(
+            "#0", "AT", "OK",
+            "#1", "+GOOGGETNV: \"!SAEL3.Manual.Band.Select Enb/ Dis\",0,\"00\"", "OK",
+            "#2", "+GOOGGETNV: \"GL3.Edge_Band_Config\",0,\"0F\"", "OK",
+        ).joinToString("\n")
+        val answers = ShannonNv.answers(output, 3)
+        val asked = listOf("!SAEL3.Manual.Band.Select Enb/ Dis", "GL3.Edge_Band_Config", "UL3.Etc.max_band")
+        assertEquals(listOf(null, null, null), asked.indices.map { answers[it]!!.value(asked[it]) })
+        assertEquals(listOf(false, true, true), asked.indices.map { answers[it]!!.ofAnother(asked[it]) })
+        // In step: its own value, and a missing item names none.
+        assertFalse(answers[1]!!.ofAnother(asked[0]))
+        assertFalse(ShannonNv.answers("#0\n+GOOGGETNV: Invalid NV id or NV name\nERROR", 1)[0]!!.ofAnother(asked[0]))
+    }
+
     @Test
     fun theNameTableIsTheMostNameLikeStretchBetweenSourcePaths() {
         val strings = listOf("RX_REORD", "UECAPA_REL12_CATEGORY_DL", "LteRrcDb_UpdateSupportedBandCombBWDL", "../a/b.c") +
@@ -192,5 +212,67 @@ class ShannonNvTest {
         val restored = tweak.offWrites { name, index -> disabled[name]?.elements?.getOrNull(index) }
         assertEquals(listOf("00,00", "00,00", "00,00", "00,00", "00,00", "00,00", "01"), restored.map { ShannonNv.hex(it.value) })
         assertTrue(tweak.offWrites { _, _ -> null }.isEmpty())
+    }
+
+    @Test
+    fun stageBTweaksOrderCountsDetectSim2AndGateWidths() {
+        val nrHpue = ShannonTweaks.all.single { it.key == "nr_hpue_pc2" }
+        val nrWrites = nrHpue.onWrites()
+        val numAt = nrWrites.indexOfFirst { it.name == "!NRCOMM_HPUE_SUPPORTED_BANDS_NUM" }
+        assertEquals(10, numAt)
+        val sim1Bands = List(10) { if (it < 5) nrWrites[it].value else byteArrayOf(0, 0) }
+        val sim2On = List(10) { if (it >= 5) nrWrites[it].value else byteArrayOf(0, 0) }
+        val partialMap = mapOf(
+            "!NRCOMM_HPUE_SUPPORTED_BANDS" to NvValue("b", List(10) { if (it < 5) nrWrites[it].value else byteArrayOf(0, 0) }),
+            "!NRCOMM_HPUE_SUPPORTED_BANDS_NUM" to NvValue("n", listOf(byteArrayOf(5), byteArrayOf(2))),
+            "!NRCAPA_NSA_HPUE_SUPPORTED" to NvValue("s1", listOf(byteArrayOf(1))),
+            "!NRCAPA_NSA_HPUE_SUPPORTED_DS" to NvValue("s2", listOf(byteArrayOf(0))),
+            "!NRCAPA_NSA_HPUE_BANDS" to NvValue("b1", List(5) { nrWrites[it].value }),
+            "!NRCAPA_NSA_HPUE_BANDS_DS" to NvValue("b2", List(5) { byteArrayOf(0, 0) }),
+        )
+        assertEquals(true to false, nrHpue.simStates(partialMap))
+        assertEquals(false, nrHpue.state(partialMap))
+        assertNull(nrHpue.state(partialMap + ("!NRCOMM_HPUE_SUPPORTED_BANDS_NUM" to NvValue("n", listOf(byteArrayOf(5, 0), byteArrayOf(5, 0))))))
+        assertTrue(sim1Bands[0].contentEquals(byteArrayOf(0x26, 0x00)))
+        assertTrue(sim2On[9].contentEquals(byteArrayOf(0x4E, 0x00)))
+
+        val lteHpue = ShannonTweaks.all.single { it.key == "lte_hpue" }
+        val lteWrites = lteHpue.onWrites()
+        assertEquals(4, lteWrites.indexOfFirst { it.name == "!LTE.COMMON.HPUE.SUPPORTED_BANDS_NUM" })
+        val lteRead = mapOf(
+            "!LTE.COMMON.HPUE.SUPPORTED_BANDS" to NvValue("l", listOf(byteArrayOf(0x26), byteArrayOf(0x29), byteArrayOf(0), byteArrayOf(0), byteArrayOf(0x26), byteArrayOf(0), byteArrayOf(0), byteArrayOf(0))),
+            "!LTE.COMMON.HPUE.SUPPORTED_BANDS_NUM" to NvValue("ln", listOf(byteArrayOf(2), byteArrayOf(1))),
+        )
+        assertEquals(true to false, lteHpue.simStates(lteRead))
+        assertTrue(lteHpue.offWrites { _, _ -> null }.isEmpty())
+
+        val qrb = ShannonTweaks.all.single { it.key == "nr_quick_rb" }
+        val qrbRead = mapOf(
+            "!SAEL3.NR_QUICK_RB_SUPPORT" to NvValue("a", listOf(byteArrayOf(1))),
+            "!SAEL3_DS.NR_QUICK_RB_SUPPORT" to NvValue("b", listOf(byteArrayOf(0))),
+        )
+        assertEquals(true to false, qrb.simStates(qrbRead))
+
+        val opti = ShannonTweaks.all.single { it.key == "opti_combo_off" }
+        assertEquals(listOf(2, 2), opti.offWrites { _, _ -> null }.map { it.value[0].toInt() })
+        assertEquals(listOf(0, 0), opti.onWrites().map { it.value[0].toInt() })
+
+        // Width mismatch on a non-required-all tweak skips the bad element rather than falsely returning true/false.
+        val simBand = ShannonTweaks.all.single { it.key == "sim_band_filter" }
+        assertNull(simBand.state(mapOf("!NRRRC.SIM_BASED_BAND_LIST_SUPPORT" to NvValue("x", listOf(byteArrayOf(0, 0))))))
+    }
+
+    @Test
+    fun untestedTweaksMatchHardwareAudit() {
+        val untested = setOf(
+            "lte_laa", "tbs_r12", "lte_ul_64qam", "lte_dl_256qam",
+            "lte_4layer_tm3_tm4", "omc_plmn_filter", "vonr", "nr_ext_n77",
+        )
+        val tried = setOf(
+            "lte_hpue", "overheating_ind", "sim_band_filter",
+            "nr_hpue_pc2", "nr_quick_rb", "nr_bcs5", "opti_combo_off",
+        )
+        assertEquals(untested, ShannonTweaks.all.filter { !it.tested }.map { it.key }.toSet())
+        assertTrue(tried.all { key -> ShannonTweaks.all.single { it.key == key }.tested })
     }
 }

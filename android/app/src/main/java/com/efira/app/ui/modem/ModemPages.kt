@@ -77,6 +77,7 @@ import com.efira.app.modem.ResolvedSim
 import com.efira.app.modem.SimRadio
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
+import com.efira.app.ui.settings.coversFade
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 
@@ -165,6 +166,27 @@ internal fun SubtitleWithVoice(text: String, voice: String?, style: androidx.com
     }
 }
 
+/**
+ * A satellite before a title's network type while the SIM is served from one ([com.efira.app.modem.Satellite]). It fades
+ * in as its room opens, so the type moves over rather than jumps. [size] follows the title's font: 21 dp beside the
+ * page's 24 sp, 14 dp beside the map's 16 sp, so the head's morph between them scales both alike.
+ */
+@Composable
+internal fun RowScope.SatelliteMark(shown: Boolean, size: androidx.compose.ui.unit.Dp) {
+    AnimatedVisibility(
+        shown,
+        enter = fadeIn(tween(VOICE_IN_MS, delayMillis = VOICE_OUT_MS / 2)) +
+            expandHorizontally(tween(VOICE_SIZE_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing), expandFrom = Alignment.Start),
+        exit = fadeOut(tween(VOICE_OUT_MS)) +
+            shrinkHorizontally(tween(VOICE_SIZE_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing), shrinkTowards = Alignment.Start),
+    ) {
+        AppIcon(
+            R.drawable.ic_satellite_network, Modifier.padding(end = size * 0.3f), tint = appColors.foreground, size = size,
+            description = androidx.compose.ui.res.stringResource(R.string.modem_satellite),
+        )
+    }
+}
+
 /** The voice part's fade in and out and its width change, ms. */
 private const val VOICE_IN_MS = 200
 private const val VOICE_OUT_MS = 140
@@ -182,9 +204,9 @@ internal fun SimSwitch(sims: List<ResolvedSim>, picked: Int, onSim: (Int) -> Uni
     SimSlotSwitch(remember(read) { read }, picked, onSim, modifier)
 }
 
-/** [SimSwitch] by the slots read. */
+/** [SimSwitch] by the slots read; [icon] false leaves out the SIM icon (28 dp) where the row is short of room. */
 @Composable
-internal fun SimSlotSwitch(read: List<Int>, picked: Int, onSim: (Int) -> Unit, modifier: Modifier = Modifier) {
+internal fun SimSlotSwitch(read: List<Int>, picked: Int, onSim: (Int) -> Unit, modifier: Modifier = Modifier, icon: Boolean = true) {
     if (read.isEmpty()) return
     val colors = appColors
     val host = LocalSimMenu.current
@@ -204,10 +226,10 @@ internal fun SimSlotSwitch(read: List<Int>, picked: Int, onSim: (Int) -> Unit, m
             .onGloballyPositioned { bounds[0] = it.boundsInRoot() }
             .lensBar(lens)
             .background(colors.foreground.copy(alpha = 0.08f), CircleShape)
-            .padding(top = 3.dp, bottom = 3.dp, end = 3.dp),
+            .padding(start = if (icon) 0.dp else 3.dp, top = 3.dp, bottom = 3.dp, end = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AppIcon(R.drawable.ic_sim, tint = colors.mutedForeground, size = 15.dp, modifier = Modifier.padding(start = 8.dp, end = 8.dp))
+        if (icon) AppIcon(R.drawable.ic_sim, tint = colors.mutedForeground, size = 15.dp, modifier = Modifier.padding(start = 8.dp, end = 8.dp))
         // The lens moves first and the page switches after SIM_SLIDE_MS: composing the other SIM's page would stall
         // the slide halfway. Cleared once the SIM is shown, or after SIM_SETTLE_MS.
         var leading by remember { mutableStateOf<Int?>(null) }
@@ -366,7 +388,7 @@ internal class SimFade(private val shift: Float) {
     val content: Modifier = Modifier.graphicsLayer {
         this.alpha = this@SimFade.alpha.value
         translationY = travel.value * shift
-    }
+    }.coversFade { alpha.value }
 
     val title: Modifier = Modifier.graphicsLayer { this.alpha = this@SimFade.alpha.value }
 

@@ -25,8 +25,12 @@ class TensorBandsTest {
         var takes = true
         var rat = "+ERAT: 23,0,22,128"
 
+        /** Commands refused by their start. */
+        var refuses = emptyList<String>()
+
         fun at(command: String): String {
             sent += command
+            if (refuses.any { command.startsWith(it) }) throw IOException("$command: ERROR")
             return when {
                 command == "AT+EPBSE?" -> "+EPBSE: $lte"
                 command == "AT+EPBSE=?" -> "+EPBSE: 154,147,4294967295,255,127,0,0,0,0,0"
@@ -229,6 +233,23 @@ class TensorBandsTest {
         assertEquals(own, forcing.read().technologies)
         assertEquals(emptyMap<String, String>(), memory.map)
         assertEquals(emptyList<String>(), modem.writes)
+    }
+
+    @Test
+    fun clearAllPutsTheBandsBackWhenTheNetworkTypeIsRefused() {
+        forcing.apply(ForcingCommand.Technologies(setOf(Rat.LTE)))
+        forcing.apply(ForcingCommand.Bands(BandFamily.LTE, setOf(3)))
+        modem.refuses = listOf("AT+ERAT=")
+        val failure = runCatching { forcing.apply(ForcingCommand.ClearAll(forcing.read())) }.exceptionOrNull()
+        assertTrue(failure?.message.orEmpty(), failure?.message.orEmpty().startsWith("Network type: AT+ERAT="))
+        assertEquals(lteStart, modem.lte)
+        assertEquals(nrStart, modem.nr)
+        // The network type is still to be restored: the next clear tries it again.
+        modem.refuses = emptyList()
+        modem.sent.clear()
+        forcing.apply(ForcingCommand.ClearAll(forcing.read()))
+        assertTrue(modem.sent.any { it.startsWith("AT+ERAT=") })
+        assertEquals(setOf(Rat.GSM, Rat.WCDMA, Rat.LTE, Rat.NR), forcing.read().technologies)
     }
 
     // ── The cell lock ──

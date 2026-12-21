@@ -169,9 +169,12 @@ class GsmBroadcastTracker {
         if (message.layer != L3Layer.GSM_RR) return false
         val slot = slots.getOrPut(message.sim - 1, ::Slot)
         if (message.channel == "RACH") {
-            val ra = message.pdu.singleOrNull()?.toInt()?.and(0xFF) ?: return false
-            val neci = slot.cells.values.lastOrNull()?.neci ?: true
-            val cause = GsmRr.establishmentCause(ra, neci)
+            val octets = message.pdu.map { it.toInt() and 0xFF }
+            val cause = when (octets.size) {
+                1 -> GsmRr.establishmentCause(octets[0], slot.cells.values.lastOrNull()?.neci ?: true)
+                2 -> GsmRr.packetCause((octets[0] shl 8) or octets[1])
+                else -> return false
+            }
             return (slot.cause != cause).also { slot.cause = cause }
         }
         val at = GsmRr.start(message) ?: return false
@@ -530,6 +533,16 @@ object GsmRr {
         neci && ra shr 4 == 0b0000 -> "Location Updating"
         neci && ra shr 4 == 0b0001 -> "Other Procedures"
         !neci && ra shr 5 == 0b000 -> "Location Updating"
+        else -> "Reserved"
+    }
+
+    /** What an EGPRS packet channel request's 11 bits ask for (TS 44.060 §11.2.5a). */
+    fun packetCause(request: Int): String = when {
+        request shr 10 == 0 || request shr 8 == 0b101 || request shr 5 == 0b110101 -> "One Phase Packet Access"
+        request shr 5 == 0b110000 || request shr 5 == 0b111000 -> "Two Phase Packet Access"
+        request shr 5 == 0b110011 || request shr 5 == 0b111001 -> "Signalling"
+        request shr 5 == 0b110110 -> "Dedicated Channel"
+        request shr 5 == 0b110111 -> "Emergency Call"
         else -> "Reserved"
     }
 

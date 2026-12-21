@@ -334,6 +334,7 @@ private fun CellLine(served: ServedCell, cell: ResolvedCell?, now: Boolean, onCl
 private fun codeLabel(rat: com.efira.app.modem.Rat): String = when (rat) {
     com.efira.app.modem.Rat.LTE, com.efira.app.modem.Rat.NR -> "PCI"
     com.efira.app.modem.Rat.WCDMA -> "PSC"
+    com.efira.app.modem.Rat.CDMA, com.efira.app.modem.Rat.EVDO -> "PN"
     com.efira.app.modem.Rat.GSM -> "BSIC"
 }
 

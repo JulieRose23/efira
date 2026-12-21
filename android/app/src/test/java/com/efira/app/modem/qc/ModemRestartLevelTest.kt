@@ -43,4 +43,27 @@ class ModemRestartLevelTest {
         assertEquals(unknown, ModemRestartLevel.refusal(""))
         assertEquals(unknown, ModemRestartLevel.refusal(null))
     }
+
+    @Test
+    fun checkReturnsLabelAlongsideRefusal() {
+        val related = ModemRestartLevel.check("subsys modem RELATED\nrproc")
+        assertNull(related.refusal)
+        assertEquals("msm_subsys: RELATED", related.label)
+
+        val system = ModemRestartLevel.check("subsys modem SYSTEM\nrproc")
+        assertEquals("the modem's restart level is SYSTEM, so the whole phone would restart", system.refusal)
+        assertEquals("msm_subsys: SYSTEM", system.label)
+
+        val rprocOn = ModemRestartLevel.check("subsys\nrproc 4080000.remoteproc-mss enabled")
+        assertNull(rprocOn.refusal)
+        assertEquals("remoteproc-mss: enabled", rprocOn.label)
+
+        val rprocOff = ModemRestartLevel.check("subsys\nrproc 4080000.remoteproc-mss disabled")
+        assertNotNull(rprocOff.refusal)
+        assertEquals("remoteproc-mss: disabled", rprocOff.label)
+
+        val unknown = ModemRestartLevel.check("")
+        assertNotNull(unknown.refusal)
+        assertNull(unknown.label)
+    }
 }

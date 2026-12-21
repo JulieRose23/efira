@@ -17,6 +17,10 @@ static int items_whole, no_lstat, subsystem = 0x13, piece = 4096, dir_dies_at, s
 static int space_shift, space_odd;              /* STATFS numbers 4 bytes later; invalid numbers */
 static unsigned char nv[2][2][128];             /* items 10 and 11 of each SIM */
 static int nv_set[2][2];
+/* EFS2 DIAG caches the last reply to a sequenced command and replays it when the exact request (same sequence number)
+ * repeats; any other EFS command clears the slot. */
+static unsigned char dup_req[4096], dup_rsp[4096];
+static int dup_req_n, dup_rsp_n;
 
 static struct node *find(const char *path) {
     for (int i = 0; i < 400; i++) if (nodes[i].kind != GONE && !strcmp(nodes[i].path, path)) return &nodes[i];
@@ -58,7 +62,7 @@ static void put32(unsigned char *b, int at, int32_t v) { memcpy(b + at, &v, 4); 
 static int32_t get32(const unsigned char *b, int at) { int32_t v; memcpy(&v, b + at, 4); return v; }
 
 /* Writes the answer to an EFS command into [a]; returns its length. */
-static int efs_answer(const unsigned char *q, int n, unsigned char *a) {
+static int efs_exec(const unsigned char *q, int n, unsigned char *a) {
     memset(a, 0, 600);
     memcpy(a, q, 4);
     const char *path = (const char *)q + 4;
@@ -211,19 +215,39 @@ static int efs_answer(const unsigned char *q, int n, unsigned char *a) {
         node = find(path);
         if (!node || node->kind != ITEM || node->size != size) { put32(a, 8, node ? 34 : 2); return 14; }
         put32(a, 4, size);
+        memcpy(a + 12, q + 12, 2);
         memcpy(a + 14, node->data, (size_t)size);
         return 14 + size;
     }
     case EFS_SYNC:
+        memcpy(a + 4, q + 4, 2);
         memcpy(a + 6, &(int32_t){ 77 }, 4);
         if (nothing_to_sync) memcpy(a + 10, &(int32_t){ 306 }, 4);
         return 14;
     case EFS_SYNC_STATUS:
         assert(get32(q, 6) == 77);
+        memcpy(a + 4, q + 4, 2);
         a[6] = ++status_asks >= 2;
         return 11;
     }
     return -1;
+}
+
+static int efs_answer(const unsigned char *q, int n, unsigned char *a) {
+    int sequenced = q[2] == EFS_PUT || q[2] == EFS_GET || q[2] == EFS_SYNC || q[2] == EFS_SYNC_STATUS;
+    if (sequenced && n == dup_req_n && !memcmp(q, dup_req, (size_t)n)) {
+        memcpy(a, dup_rsp, (size_t)dup_rsp_n);
+        return dup_rsp_n;
+    }
+    dup_req_n = 0;
+    int length = efs_exec(q, n, a);
+    if (sequenced && length > 0 && n <= (int)sizeof dup_req && length <= (int)sizeof dup_rsp) {
+        memcpy(dup_req, q, (size_t)n);
+        dup_req_n = n;
+        memcpy(dup_rsp, a, (size_t)length);
+        dup_rsp_n = length;
+    }
+    return length;
 }
 
 /* Writes the modem's answer to a command packet into [buf]; returns its length, 0 for no answer. */
@@ -404,6 +428,10 @@ static void reading(void) {
     /* A modem that returns item files only whole (GET): by the listed size, else by STAT's. */
     items_whole = 1;
     expect(ask("{\"cmd\":\"efs_read\",\"path\":\"/nv/item_files/mode\",\"size\":2}"), "{\"ok\":true,\"size\":2,\"end\":true,\"how\":\"get\",\"hex\":\"0500\"}");
+    /* A second GET without other EFS commands between them must still use a new sequence number and read fresh bytes. */
+    find("/nv/item_files/mode")->data[0] = 6;
+    expect(ask("{\"cmd\":\"efs_read\",\"path\":\"/nv/item_files/mode\",\"size\":2}"), "{\"ok\":true,\"size\":2,\"end\":true,\"how\":\"get\",\"hex\":\"0600\"}");
+    find("/nv/item_files/mode")->data[0] = 5;
     expect(ask("{\"cmd\":\"efs_read\",\"path\":\"/nv/item_files/mode\"}"), "\"how\":\"get\",\"hex\":\"0500\"}");
     expect(ask("{\"cmd\":\"efs_read\",\"path\":\"/nv/item_files/mode\",\"size\":3}"), "{\"ok\":false,\"error\":\"open\",\"errno\":2}");
     expect(ask("{\"cmd\":\"efs_read\",\"path\":\"/nv/item_files/none\"}"), "{\"ok\":false,\"error\":\"open\",\"errno\":2}");
@@ -501,10 +529,15 @@ static void writing(void) {
     expect(ask("{\"cmd\":\"efs_chmod\",\"path\":\"/policyman/item\",\"mode\":4096,\"wide\":true}"), "bad mode");
     assert(find("/policyman/item")->mode == 0160444);
 
-    /* Commit: the sync plus its two follow-up commands, and a token to poll with. */
+    /* Commit: the sync plus its two follow-up commands, and a token to poll with. Back-to-back SYNC and SYNC_STATUS
+     * calls must use fresh sequence numbers so the modem's duplicate-request cache does not replay a stale answer. */
     int before = sent;
     expect(ask("{\"cmd\":\"efs_commit\"}"), "{\"ok\":true,\"sync\":77}\n");
     assert(sent - before == 3);
+    nothing_to_sync = 1;
+    expect(ask("{\"cmd\":\"efs_commit\"}"), "{\"ok\":true,\"synced\":true}\n");
+    nothing_to_sync = 0;
+    expect(ask("{\"cmd\":\"efs_commit\"}"), "{\"ok\":true,\"sync\":77}\n");
     expect(ask("{\"cmd\":\"efs_synced\",\"sync\":77}"), "{\"ok\":true,\"synced\":false}");
     expect(ask("{\"cmd\":\"efs_synced\",\"sync\":77}"), "{\"ok\":true,\"synced\":true}");
     nothing_to_sync = 1;

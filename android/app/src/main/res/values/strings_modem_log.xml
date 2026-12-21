@@ -14,9 +14,13 @@
     <string name="modem_replay_slow">Scrubbing ×%1$s</string>
     <string name="modem_replay_moment">Show this moment</string>
     <string name="modem_log_loading">Opening the log… %1$d%%</string>
+    <!-- A raw modem log (.qmdl, .sdmraw, .muxz, .trp, a .log…) being made a log before it opens. -->
+    <string name="modem_log_making">Reading the raw log… %1$d%%</string>
+    <string name="modem_log_stop_loading">Stop opening</string>
     <string name="modem_log_open_failed">The log did not open: %1$s</string>
+    <string name="modem_log_raw_failed">The raw log did not open: %1$s</string>
     <string name="modem_log_open_file">Open file</string>
-    <string name="modem_log_not_log">This file is not a modem log.</string>
+    <string name="modem_log_not_log">This file is not a modem log, nor a raw one.</string>
     <string name="modem_log_newer">A newer version of the app wrote this log: update the app.</string>
     <string name="modem_log_empty">This log holds no records.</string>
     <!-- Marks: moments marked in a log, as flags on the replay timeline. -->
@@ -31,6 +35,9 @@
     <string name="modem_mark_on_hold">Mark when holding</string>
     <string name="modem_mark_on_hold_hint">The lock puts a mark in the log at the moment it holds the screen.</string>
     <string name="modem_mark_no_service">No service</string>
+    <string name="modem_mark_now">Mark this moment</string>
+    <!-- %1$d: the mark's number in the log. -->
+    <string name="modem_mark_number">Mark %1$d</string>
     <!-- Trimming: a part of a log kept as a log of its own. -->
     <string name="modem_trim">Trim</string>
     <string name="modem_trim_save">Save part</string>
@@ -49,6 +56,12 @@
     <string name="modem_trim_saved">Saved as «%1$s»</string>
     <string name="modem_trim_nothing">Nothing was recorded in this part.</string>
     <string name="modem_trim_failed">The part was not saved: %1$s</string>
+    <!-- Under "Saved as …", what the part is without. -->
+    <string name="modem_trim_lacks">Some records are not in it: they are damaged, or from a newer version of the app.</string>
+    <string name="modem_trim_lacks_end">The end of the original can\'t be read, so it is not in the part.</string>
+    <string name="modem_trim_lacks_unwritten">Its last records are missing: the phone was out of space.</string>
+    <!-- %1$s: the original log's name. -->
+    <string name="modem_trim_not_replaced">«%1$s» was not replaced: some of it can\'t be read. Save the part as a new log instead.</string>
 
     <string name="modem_logs">Logs</string>
     <string name="modem_logs_title">Modem logs</string>
@@ -63,9 +76,17 @@
     <string name="modem_log_discard_confirm">Delete it and start a new log?</string>
     <string name="modem_log_saved_group">Saved</string>
     <string name="modem_log_recent_group">Sessions not saved</string>
-    <string name="modem_log_recent_note">Unsaved: the last 3 sessions, up to 7 days.</string>
+    <string name="modem_log_recent_note">Unsaved: the last 3 sessions.</string>
     <!-- %1$s: Documents/Efira/unsaved, or unsaved in the chosen folder. -->
-    <string name="modem_log_recent_note_where">Unsaved: the last 3 sessions, up to 7 days, in %1$s.</string>
+    <string name="modem_log_recent_note_where">Unsaved: the last 3 sessions, in %1$s.</string>
+    <!-- Unsaved sessions left by an earlier install or another build of the app. Android doesn't show them to this one. -->
+    <string name="modem_log_others">Sessions of another install</string>
+    <!-- %1$s: Documents/Efira/unsaved. -->
+    <string name="modem_log_others_hint">Android hides them from this one, so they stay in %1$s. Give access to see them here and keep only the last 3 in all.</string>
+    <string name="modem_log_others_access">Give access</string>
+    <string name="modem_log_others_wrong">They are in %1$s: choose that folder.</string>
+    <!-- In the line under such a session: "10.12 · 13:24–13:35 · another install · 11m · 256 KB". -->
+    <string name="modem_log_others_mark">another install</string>
     <string name="modem_log_folder">Folder for saved logs</string>
     <string name="modem_log_folder_app">The app\'s folder: Android/data/…/modem_logs/logs</string>
     <!-- Folder under Documents for saved logs when none is chosen. -->
@@ -73,7 +94,7 @@
     <string name="modem_copy_app_folder" translatable="false">Android/data/…/modem_logs/logs</string>
     <string name="modem_log_home_title">Where logs are kept</string>
     <string name="modem_log_home_text">Logs you save, and the ones recorded into a folder, go to %1$s. Open them in Files or any file manager.</string>
-    <string name="modem_log_home_recent">Sessions you don\'t save go to its unsaved folder: the last 3, up to 7 days.</string>
+    <string name="modem_log_home_recent">Sessions you don\'t save go to its unsaved folder; the last 3 are kept.</string>
     <string name="modem_log_home_change">Change folder</string>
     <string name="modem_log_home_ok">OK</string>
     <string name="modem_log_folder_pick">Change</string>
@@ -116,6 +137,12 @@
     <string name="modem_log_diag_hint_sdm">Raw DM log for desktop log analyzers. Not anonymous.</string>
     <string name="modem_log_diag_hint_mtk">Raw logger frames for MediaTek\'s ELT. Not anonymous.</string>
     <string name="modem_log_diag_stop">Stop</string>
+    <string name="modem_log_collect">Collect its cells</string>
+    <string name="modem_log_collect_hint">What your files lack: cells, PCI, channel, TAC, sites.</string>
+    <string name="modem_log_collecting">Going through the log… %1$d%%</string>
+    <string name="modem_log_collected">Collected: %1$d.</string>
+    <string name="modem_log_collected_none">Nothing your files lack.</string>
+    <string name="modem_log_collect_failed">The log could not be read.</string>
     <string name="modem_log_anonymous_failed">No anonymous copy was made: %1$s</string>
     <string name="modem_log_anonymous_mark">Anonymous</string>
     <string name="modem_log_failed">Did not work: %1$s</string>

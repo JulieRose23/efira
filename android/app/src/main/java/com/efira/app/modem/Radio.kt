@@ -3,14 +3,16 @@ package com.efira.app.modem
 import com.efira.app.core.Operator
 import com.efira.app.core.TaStep
 import com.efira.app.modem.qc.lteBandForEarfcn
-import com.efira.app.modem.qc.nrBandForArfcn
+import com.efira.app.modem.qc.soleNrBand
 
 /**
  * Modem readings in one shape regardless of source: Android's telephony (no root), Qualcomm over QMI and DIAG (root),
  * Shannon (Samsung Exynos) over its diagnostic monitor (root), or a script of synthetic readings (debug builds). Null
  * fields are unknown to the source.
  */
-enum class Rat(val label: String) { GSM("GSM"), WCDMA("UMTS"), LTE("LTE"), NR("NR") }
+enum class Rat(val label: String) {
+    GSM("GSM"), WCDMA("UMTS"), LTE("LTE"), NR("NR"), CDMA("CDMA"), EVDO("1xEV"),
+}
 
 /** Serving cell, an aggregated carrier (SCell, or the NR leg on an LTE anchor), or a neighbour. */
 enum class CellRole { PRIMARY, SECONDARY, NEIGHBOUR }
@@ -75,15 +77,21 @@ data class RadioCell(
     fun timingAdvanceMetres(stepM: Double): Double? = if (rat == Rat.LTE) timingAdvance?.let { it * stepM } else null
 
     /**
-     * Band label ("B3", "n78"): the modem's band, else the band holding the channel, as for neighbours that come
-     * without one. An EARFCN lies in one band; an NR-ARFCN maps to the most common band holding it (n78 before n77).
+     * Band label ("B3", "n78", "BC0"): the modem's band, else the band holding the channel, as for neighbours that
+     * come without one. An EARFCN lies in one band; an NR-ARFCN several bands hold (n77/n78) gives none ([soleNrBand]).
      */
-    val bandName: String? get() = (band ?: channelBand)?.let { if (rat == Rat.NR) "n$it" else "B$it" }
+    val bandName: String? get() = (band ?: channelBand)?.let {
+        when (rat) {
+            Rat.NR -> "n$it"
+            Rat.CDMA, Rat.EVDO -> "BC$it"
+            else -> "B$it"
+        }
+    }
 
     private val channelBand: Int? get() = arfcn?.let {
         when (rat) {
             Rat.LTE -> lteBandForEarfcn(it)
-            Rat.NR -> nrBandForArfcn(it.toLong())
+            Rat.NR -> soleNrBand(it.toLong())
             else -> null
         }
     }
@@ -95,7 +103,8 @@ data class RadioCell(
 
 /** The SIM's network mode as far as the source can tell (CA and NSA are guesses without root). */
 enum class NetworkMode(val label: String) {
-    NONE("—"), GSM("2G"), WCDMA("3G"), LTE("LTE"), LTE_CA("LTE-A"), NR_NSA("5G NSA"), NR_SA("5G SA")
+    NONE("—"), GSM("2G"), WCDMA("3G"), LTE("LTE"), LTE_CA("LTE-A"), NR_NSA("5G NSA"), NR_SA("5G SA"),
+    CDMA("CDMA"), EVDO("1xEV"),
 }
 
 /** One SIM's radio state. */
@@ -143,13 +152,25 @@ enum class SourceKind {
      * Android's telephony without root, plus what it gives the shell user via Shizuku: aggregated carriers, data
      * connections, and the radio interface's log for events.
      */
-    SHIZUKU;
+    SHIZUKU,
 
-    /** Root source: signalling and the modem's own measurements are available. */
-    val rooted: Boolean get() = this == QUALCOMM || this == SHANNON || this == MEDIATEK
+    /**
+     * UNISOC / Spreadtrum with root: Android's cells plus the modem's engineering measurements (`AT+SPENGMD`), and its
+     * SMP log stream while raw recording runs; Forcing through Android's radio interface and the vendor's radio tools.
+     */
+    UNISOC,
 
-    /** Forcing (band, RAT and cell locks) works on every root source. */
-    val forcible: Boolean get() = rooted
+    /**
+     * Values another recorder decoded, from a .trp without the modem's own packets, with the layer-3 messages it kept
+     * whole ([com.efira.app.modem.log.RecordedReading]). Of logs only.
+     */
+    RECORDED;
+
+    /** The modem's own measurements and signalling are available: a root source, or a recorder's ([RECORDED]). */
+    val rooted: Boolean get() = this == QUALCOMM || this == SHANNON || this == MEDIATEK || this == UNISOC || this == RECORDED
+
+    /** Forcing (band, RAT and cell locks) works on every root source of the phone itself. */
+    val forcible: Boolean get() = rooted && this != RECORDED
 }
 
 /** Metres per LTE timing advance unit in this source's readings: [chosen] without root, else the modem's 16 Ts. */

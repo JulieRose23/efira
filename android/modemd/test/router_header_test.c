@@ -105,16 +105,17 @@ int main(void) {
     check(n_events == 2 && n_events_unread == 1, "an unknown shape: counted unread");
 
     /* "raws" reports how many came and how many were read. */
-    int pair[2];
-    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
-    write_raws(pair[0]);
-    close(pair[0]);
+    FILE *tmp = tmpfile();
+    check(tmp != NULL, "tmpfile");
+    int fd = fileno(tmp);
+    write_raws(fd);
+    lseek(fd, 0, SEEK_SET);
     static char line[1 << 17];
     size_t got_n = 0;
     ssize_t k;
-    while ((k = read(pair[1], line + got_n, sizeof line - 1 - got_n)) > 0) got_n += (size_t)k;
+    while ((k = read(fd, line + got_n, sizeof line - 1 - got_n)) > 0) got_n += (size_t)k;
     line[got_n] = 0;
-    close(pair[1]);
+    fclose(tmp);
     check(strstr(line, "\"counts\":{\"dci_logs\":[[2,3],[0,0]],\"logs_known\":4,\"events\":2,\"events_unread\":1,\"md_logs\":0,\"md_events\":0,\"md_events_on\":false,\"events_over\":0}") != NULL,
           "raws: the counts");
     const char *b97f = strstr(line, "{\"code\":\"B97F\",\"seen\":2,");

@@ -13,8 +13,9 @@ import com.efira.app.modem.mtk.MtkNrLayouts.Layout
  * part's fields]", a field "name@bit+width", the bit counted from the body's first byte (the version), the first
  * record's and its first part's. Records: "count's bit+width x stride"; "* x stride" as many as the body holds;
  * "x base+part*bit+width" a stride growing with the record's own part count. A name prefix ("UL ", "DL ", "M1 ") is
- * the log section it belongs to; "S " an SCell's. Neighbours come as measuring occasions, each a 32-bit count and its
- * cells: only the first one's are laid out ("occasions" is how many; MtkNr.read walks them all).
+ * the log section it belongs to; "S " an SCell's; "S1 " and "S2 " the serving cell's last two raw samples, the newest
+ * second (version 8). Neighbours come as measuring occasions, each a 32-bit count and its cells: only the
+ * first one's are laid out ("occasions" is how many; MtkNr.read walks them all).
  */
 internal object MtkIcdLayouts {
     const val LTE_SERVING = 0x7001
@@ -34,15 +35,19 @@ internal object MtkIcdLayouts {
     const val LTE_RX = 0x701A
     const val LTE_MAC_DL = 0x7080
     const val LTE_MAC_UL = 0x7081
+    const val LTE_RACH_LATENCY = 0x7082
     const val LTE_RLC_DL = 0x7086
     const val LTE_RLC_UL = 0x7087
+    const val LTE_PDCP_DL = 0x708B
     const val LTE_IP_DL = 0x7090
     const val LTE_IP_UL = 0x7091
     const val LTE_SERVING_INFO = 0x7100
+    const val LTE_SIB_READ = 0x7104
     const val LTE_CA = 0x7105
     const val LTE_RACH_TRY = 0x7581
     const val LTE_RACH_REASON = 0x7582
     const val LTE_RACH_CONFIG = 0x7585
+    const val LTE_RRC_STATE = 0x7602
     const val NR_NEIGHBOUR = 0x9002
     const val NR_RACH = 0x9006
     const val NR_SRS = 0x9008
@@ -52,6 +57,7 @@ internal object MtkIcdLayouts {
     const val NR_PUSCH = 0x9011
     const val NR_ANTENNA = 0x9013
     const val NR_CONFIG = 0x9014
+    const val NR_CSIRS = 0x9016
     const val NR_DMRS = 0x9019
     const val NR_RSSI = 0x9021
     const val NR_SSB_RX = 0x9022
@@ -59,8 +65,11 @@ internal object MtkIcdLayouts {
     const val NR_TPC = 0x9025
     const val NR_TIMING_ERROR = 0x9029
     const val NR_FREQUENCY = 0x9030
+    const val NR_SYNC_BEAM = 0x9033
+    const val NR_PUSCH_STATS = 0x9037
     const val NR_MAC_DL = 0x9080
     const val NR_MAC_UL = 0x9081
+    const val NR_RACH_LATENCY = 0x9082
     const val NR_MAC_UL_STATS = 0x9085
     const val NR_RLC_DL = 0x90AA
     const val NR_RLC_UL = 0x90AB
@@ -71,9 +80,12 @@ internal object MtkIcdLayouts {
     const val NR_TIMING = 0x9506
     const val NR_RACH_START = 0x9580
     const val NR_RACH_TRY = 0x9581
+    const val NR_MAC_TA = 0x9584
     const val NR_DRX = 0x9588
     const val NR_SERVING_EVENT = 0x9601
     const val NR_RRC_STATE = 0x9602
+    const val NR_SCG_FAILURE = 0x960F
+    const val NR_PAGING = 0x9617
 
     private val parsed = HashMap<Int, Map<Int, Layout>>()
 
@@ -128,8 +140,8 @@ internal object MtkIcdLayouts {
             5 | PCI@8+9; Carrier type@17+3; EARFCN@32+17 | 59+5 x288 | RSRP@96+16; RSRP RX0@112+16; RSRP RX1@128+16; RSRQ@144+8; RSRQ RX0@152+8; RSRQ RX1@160+8; SINR@224+8; SINR RX0@232+8; SINR RX1@240+8; Dl Bandwidth@91+3; RSSI@176+16
             6 | PCI@8+9; Carrier type@17+3; EARFCN@32+17 | 59+5 x352 | RSRP@96+16; RSRP RX0@112+16; RSRP RX1@128+16; RSRQ@144+8; RSRQ RX0@152+8; RSRQ RX1@160+8; SINR@224+8; SINR RX0@232+8; SINR RX1@240+8; Dl Bandwidth@91+3; RSSI@176+16
             7 | PCI@8+9; Carrier type@17+3; EARFCN@32+17 | 59+5 x352 | RSRP@128+16; RSRP RX0@144+16; RSRP RX1@160+16; RSRQ@104+8; RSRQ RX0@112+8; RSRQ RX1@120+8; SINR@224+8; SINR RX0@232+8; SINR RX1@240+8; Dl Bandwidth@88+3; RSSI@176+16
-            8 | PCI@8+9; Carrier type@17+3; EARFCN@32+17 | 59+5 x768 | RSRP@128+16; RSRP RX0@144+16; RSRP RX1@160+16; RSRQ@104+8; RSRQ RX0@112+8; RSRQ RX1@120+8; SINR@224+8; SINR RX0@232+8; SINR RX1@240+8; Dl Bandwidth@88+3; RSSI@176+16
-            9,10 | PCI@8+9; Carrier type@17+3; EARFCN@32+17 | 59+5 x768 | RSRP@128+16; RSRP RX0@144+16; RSRP RX1@160+16; RSRQ@104+8; RSRQ RX0@112+8; RSRQ RX1@120+8; SINR@224+8; SINR RX0@232+8; SINR RX1@240+8; BAND@248+8; Dl Bandwidth@88+3; RSSI@176+16
+            8 | PCI@8+9; Carrier type@17+3; EARFCN@32+17 | 59+5 x768 | RSRP@128+16; RSRP RX0@144+16; RSRP RX1@160+16; RSRQ@104+8; RSRQ RX0@112+8; RSRQ RX1@120+8; SINR@224+8; SINR RX0@232+8; SINR RX1@240+8; Dl Bandwidth@88+3; RSSI@176+16; S1 RSRP@464+16; S1 SINR@592+8; S1 SINR RX0@600+8; S1 SINR RX1@608+8; S2 RSRP@672+16; S2 SINR@800+8; S2 SINR RX0@808+8; S2 SINR RX1@816+8
+            9,10 | PCI@8+9; Carrier type@17+3; EARFCN@32+17 | 59+5 x768 | RSRP@128+16; RSRP RX0@144+16; RSRP RX1@160+16; RSRQ@104+8; RSRQ RX0@112+8; RSRQ RX1@120+8; SINR@224+8; SINR RX0@232+8; SINR RX1@240+8; BAND@248+8; Dl Bandwidth@88+3; RSSI@176+16; S1 RSRP@464+16; S1 SINR@592+8; S1 SINR RX0@600+8; S1 SINR RX1@608+8; S2 RSRP@672+16; S2 SINR@800+8; S2 SINR RX0@808+8; S2 SINR RX1@816+8
         """,
         0x7002 to """
             EL1 Neighbor Cell Measurement
@@ -221,6 +233,10 @@ internal object MtkIcdLayouts {
             EL2 MAC Throughput UL
             1,2,3 | EMAC Throughput UL@32+32
         """,
+        0x7082 to """
+            EL2 MAC RACH Latency
+            1 | Msg2 Latency@32+32; Rach Delay@64+32
+        """,
         0x7086 to """
             EL2 RLC Throughput DL
             1 | DL RB Rcv Bits@32+32
@@ -228,6 +244,10 @@ internal object MtkIcdLayouts {
         0x7087 to """
             EL2 RLC Throughput UL
             1 | UL RB Tx Bits@32+32
+        """,
+        0x708B to """
+            EL2 PDCP Throughput DL
+            1,2 | PDCP Throughput DL@32+32
         """,
         0x7090 to """
             EL2 IP Throughput DL
@@ -246,12 +266,13 @@ internal object MtkIcdLayouts {
         """,
         0x7105 to """
             ERRC CA Config Info
+            1 | Enable@8+8 | 24+8 x96 | Earfcn@128+32; Physical Cell ID@160+16; Freq Band Indicator@176+16; DL Bandwidth@192+8; DL State@200+8
             2 | Enable@8+8 | 24+8 x160 | Earfcn@160+32; Physical Cell ID@192+16; Freq Band Indicator@208+16; DL Bandwidth@224+8; DL State@232+8; UL Earfcn@128+32
             3 | Enable@8+8 | 24+8 x192 | Earfcn@160+32; Physical Cell ID@192+16; Freq Band Indicator@208+16; DL Bandwidth@224+8; DL State@232+8; scell index@320+8; UL Earfcn@288+32
         """,
         0x7581 to """
             EL2 MAC RACH Attempt Event
-            1,2 | Rach Attempt Counter@8+8; Rach Result@16+3; Contention Based@19+1; Preamble Index@22+6; Msg3 Grant@32+20; TA Value@52+11; RAR Success@63+1; Temporary CRNTI@64+16; Physical Cell ID@80+16; Earfcn@96+16; Backoff Time@112+10; RA RNTI@122+6; Msg3 Grant Size@160+16
+            1,2 | Rach Attempt Counter@8+8; Rach Result@16+3; Contention Based@19+1; Preamble Index@22+6; Msg3 Grant@32+20; TA Value@52+11; RAR Success@63+1; Temporary CRNTI@64+16; Physical Cell ID@80+16; Earfcn@96+16; Backoff Time@112+10; RA RNTI@122+6; Msg3 Grant Size@240+16
         """,
         0x7582 to """
             EL2 MAC RACH Attempt Reason Event
@@ -261,6 +282,10 @@ internal object MtkIcdLayouts {
             EL2 MAC RACH Configuration Event
             1 | Pmax@32+8; Step Power@16+8; Max Preamble Attempts@24+8; Preamble Initial Power@8+8; Delta Preamble Power Msg 3@40+8; Contention Resolution Timer Value@48+7; Max Retx Msg3@60+4; Group A Preamble Index@64+6; Group B Preamble Index@70+6; Rar Window Size@82+4
             2 | Pmax@8+8; Step Power@16+8; Max Preamble Attempts@24+8; Preamble Initial Power@32+8; Delta Preamble Power Msg 3@40+8; Contention Resolution Timer Value@48+7; Max Retx Msg3@60+4; Group A Preamble Index@64+6; Group B Preamble Index@70+6; Rar Window Size@82+4
+        """,
+        0x7602 to """
+            ERRC State Change Event
+            1,2,3,4 | RRC State@8+8; RRC State Change Cause@16+8
         """,
         0x9002 to """
             NL1 Neighbor Cell Measurement
@@ -339,23 +364,33 @@ internal object MtkIcdLayouts {
         """,
         0x9014 to """
             NL1 Physical Configuration
-            6,7 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@57+7; UL NARFCN@192+22; DL BWP Id@1408+3; DL BWP size@1420+9; DL BWP SCS@1429+3; Max Rank@676+2; UL Max Rank@357+2
-            8 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@57+7; UL NARFCN@192+22; DL BWP Id@1408+3; DL BWP size@1420+9; DL BWP SCS@1429+3; Max Rank@676+2; UL Max Rank@357+2 | * x768 | S PCI@1856+10; S NARFCN@1866+22; S Band@1888+7; S Cell Index@1895+4; S BWP Id@2432+3; S BWP size@2444+9; S BWP SCS@2453+3; S Max Rank@2404+2; S UL Max Rank@2085+2
-            9 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+7; UL NARFCN@192+22; DL BWP Id@1664+3; DL BWP size@1676+9; DL BWP SCS@1685+3; DL BWP Bandwidth@1688+4; Max Rank@932+2; UL Max Rank@357+2 | * x768 | S PCI@2112+10; S NARFCN@2122+22; S Band@2144+7; S Cell Index@2151+4; S BWP Id@2688+3; S BWP size@2700+9; S BWP SCS@2709+3; S Max Rank@2660+2; S UL Max Rank@2341+2
-            10 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+7; UL NARFCN@192+22; DL BWP Id@1664+3; DL BWP size@1676+9; DL BWP SCS@1685+3; DL BWP Bandwidth@1688+4; Max Rank@932+2; UL Max Rank@357+2 | * x768 | S PCI@2176+10; S NARFCN@2186+22; S Band@2208+7; S Cell Index@2215+4; S BWP Id@2752+3; S BWP size@2764+9; S BWP SCS@2773+3; S Max Rank@2724+2; S UL Max Rank@2405+2
-            11 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+7; UL NARFCN@192+22; DL BWP Id@1664+3; DL BWP size@1676+9; DL BWP SCS@1685+3; DL BWP Bandwidth@1688+4; Max Rank@932+3; UL Max Rank@357+2; DL Center Frequency@2208+32; UL Center Frequency@2176+32 | * x1152 | S PCI@2240+10; S NARFCN@2250+22; S Band@2272+7; S Cell Index@2279+4; S BWP Id@3072+3; S BWP size@3084+9; S BWP SCS@3093+3; S BWP Bandwidth@3096+4; S Max Rank@3044+2; S UL Max Rank@2469+2; S DL Center Frequency@3296+32; S UL Center Frequency@3264+32
-            12 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+8; UL NARFCN@192+22; DL BWP Id@1696+3; DL BWP size@1708+9; DL BWP SCS@1717+3; DL BWP Bandwidth@1720+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2240+32; UL Center Frequency@2208+32 | * x1152 | S PCI@2336+10; S NARFCN@2346+22; S Band@2368+8; S Cell Index@2376+4; S BWP Id@3168+3; S BWP size@3180+9; S BWP SCS@3189+3; S BWP Bandwidth@3192+4; S Max Rank@3140+3; S UL Max Rank@2565+2; S DL Center Frequency@3392+32; S UL Center Frequency@3360+32
-            13 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+8; UL NARFCN@192+22; DL BWP Id@1728+3; DL BWP size@1740+9; DL BWP SCS@1749+3; DL BWP Bandwidth@1752+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2272+32; UL Center Frequency@2240+32 | * x1152 | S PCI@3040+10; S NARFCN@3050+22; S Band@3072+8; S Cell Index@3080+4; S BWP Id@3872+3; S BWP size@3884+9; S BWP SCS@3893+3; S BWP Bandwidth@3896+4; S Max Rank@3844+3; S UL Max Rank@3269+2; S DL Center Frequency@4096+32; S UL Center Frequency@4064+32
-            14 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1856+3; DL BWP size@1868+9; DL BWP SCS@1877+3; DL BWP Bandwidth@1880+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2400+32; UL Center Frequency@2368+32 | * x1280 | S PCI@3168+10; S NARFCN@3178+22; S Band@3200+9; S Cell Index@3209+4; S BWP Id@4128+3; S BWP size@4140+9; S BWP SCS@4149+3; S BWP Bandwidth@4152+4; S Max Rank@3972+3; S UL Max Rank@3397+2; S DL Center Frequency@4352+32; S UL Center Frequency@4320+32
-            15,16,17,18,19,20 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1856+3; DL BWP size@1868+9; DL BWP SCS@1877+3; DL BWP Bandwidth@1880+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2400+32; UL Center Frequency@2368+32 | * x1952 | S PCI@3168+10; S NARFCN@3178+22; S Band@3200+9; S Cell Index@3209+4; S BWP Id@4128+3; S BWP size@4140+9; S BWP SCS@4149+3; S BWP Bandwidth@4152+4; S Max Rank@3972+3; S UL Max Rank@3397+2; S DL Center Frequency@4352+32; S UL Center Frequency@4320+32
-            21 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+8; UL NARFCN@192+22; DL BWP Id@1728+3; DL BWP size@1740+9; DL BWP SCS@1749+3; DL BWP Bandwidth@1752+4; DL Carrier Bandwidth@1700+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2272+32; UL Center Frequency@2240+32 | * x1152 | S PCI@3040+10; S NARFCN@3050+22; S Band@3072+8; S Cell Index@3080+4; S BWP Id@3872+3; S BWP size@3884+9; S BWP SCS@3893+3; S BWP Bandwidth@3896+4; S Max Rank@3844+3; S UL Max Rank@3269+2; S DL Center Frequency@4096+32; S UL Center Frequency@4064+32
-            22 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1856+3; DL BWP size@1868+9; DL BWP SCS@1877+3; DL BWP Bandwidth@1880+4; DL Carrier Bandwidth@1829+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2400+32; UL Center Frequency@2368+32 | * x1952 | S PCI@3168+10; S NARFCN@3178+22; S Band@3200+9; S Cell Index@3209+4; S BWP Id@4128+3; S BWP size@4140+9; S BWP SCS@4149+3; S BWP Bandwidth@4152+4; S Max Rank@3972+3; S UL Max Rank@3397+2; S DL Center Frequency@4352+32; S UL Center Frequency@4320+32
-            23 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1856+3; DL BWP size@1868+9; DL BWP SCS@1877+3; DL BWP Bandwidth@1880+4; DL Carrier Bandwidth@1829+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2432+32; UL Center Frequency@2400+32 | * x1984 | S PCI@3232+10; S NARFCN@3242+22; S Band@3264+9; S Cell Index@3273+4; S BWP Id@4192+3; S BWP size@4204+9; S BWP SCS@4213+3; S BWP Bandwidth@4216+4; S Max Rank@4036+3; S UL Max Rank@3461+2; S DL Center Frequency@4416+32; S UL Center Frequency@4384+32
-            24,26 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1856+3; DL BWP size@1868+9; DL BWP SCS@1877+3; DL BWP Bandwidth@1880+4; DL Carrier Bandwidth@1829+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2432+32; UL Center Frequency@2400+32 | * x1984 | S PCI@3296+10; S NARFCN@3306+22; S Band@3328+9; S Cell Index@3337+4; S BWP Id@4256+3; S BWP size@4268+9; S BWP SCS@4277+3; S BWP Bandwidth@4280+4; S Max Rank@4100+3; S UL Max Rank@3525+2; S DL Center Frequency@4480+32; S UL Center Frequency@4448+32
-            25 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+8; UL NARFCN@192+22; DL BWP Id@1728+3; DL BWP size@1740+9; DL BWP SCS@1749+3; DL BWP Bandwidth@1752+4; DL Carrier Bandwidth@1700+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2272+32; UL Center Frequency@2240+32 | * x1536 | S PCI@3072+10; S NARFCN@3082+22; S Band@3104+8; S Cell Index@3112+4; S BWP Id@3904+3; S BWP size@3916+9; S BWP SCS@3925+3; S BWP Bandwidth@3928+4; S Max Rank@3876+3; S UL Max Rank@3301+2; S DL Center Frequency@4128+32; S UL Center Frequency@4096+32
-            27 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1856+3; DL BWP size@1868+9; DL BWP SCS@1877+3; DL BWP Bandwidth@1880+4; DL Carrier Bandwidth@1833+4; Max Rank@965+3; UL Max Rank@390+2; DL Center Frequency@2432+32; UL Center Frequency@2400+32 | * x1984 | S PCI@3296+10; S NARFCN@3306+22; S Band@3328+9; S Cell Index@3337+4; S BWP Id@4256+3; S BWP size@4268+9; S BWP SCS@4277+3; S BWP Bandwidth@4280+4; S Max Rank@4101+3; S UL Max Rank@3526+2; S DL Center Frequency@4480+32; S UL Center Frequency@4448+32
-            28 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1856+3; DL BWP size@1868+9; DL BWP SCS@1877+3; DL BWP Bandwidth@1880+4; DL Carrier Bandwidth@1833+4; Max Rank@965+3; UL Max Rank@390+2; DL Center Frequency@2432+32; UL Center Frequency@2400+32 | * x1984 | S PCI@3424+10; S NARFCN@3434+22; S Band@3456+9; S Cell Index@3465+4; S BWP Id@4384+3; S BWP size@4396+9; S BWP SCS@4405+3; S BWP Bandwidth@4408+4; S Max Rank@4229+3; S UL Max Rank@3654+2; S DL Center Frequency@4608+32; S UL Center Frequency@4576+32
-            29,30,31,32,33 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1856+3; DL BWP size@1868+9; DL BWP SCS@1877+3; DL BWP Bandwidth@1880+5; DL Carrier Bandwidth@1834+5; Max Rank@965+3; UL Max Rank@390+2; DL Center Frequency@2432+32; UL Center Frequency@2400+32 | * x2048 | S PCI@3488+10; S NARFCN@3498+22; S Band@3520+9; S Cell Index@3529+4; S BWP Id@4448+3; S BWP size@4460+9; S BWP SCS@4469+3; S BWP Bandwidth@4472+5; S Max Rank@4293+3; S UL Max Rank@3718+2; S DL Center Frequency@4672+32; S UL Center Frequency@4640+32
+            6 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@57+7; UL NARFCN@192+22; DL BWP Id@1472+3; DL BWP size@1484+9; DL BWP SCS@1493+3; Max Rank@676+2; UL Max Rank@357+2
+            7 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@57+7; UL NARFCN@192+22; DL BWP Id@1504+3; DL BWP size@1516+9; DL BWP SCS@1525+3; Max Rank@676+2; UL Max Rank@357+2
+            8 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@57+7; UL NARFCN@192+22; DL BWP Id@1504+3; DL BWP size@1516+9; DL BWP SCS@1525+3; Max Rank@676+2; UL Max Rank@357+2 | * x768 | S PCI@1856+10; S NARFCN@1866+22; S Band@1888+7; S Cell Index@1895+4; S BWP Id@2528+3; S BWP size@2540+9; S BWP SCS@2549+3; S Max Rank@2404+2; S UL Max Rank@2085+2
+            9 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+7; UL NARFCN@192+22; DL BWP Id@1760+3; DL BWP size@1772+9; DL BWP SCS@1781+3; DL BWP Bandwidth@1784+4; Max Rank@932+2; UL Max Rank@357+2 | * x768 | S PCI@2112+10; S NARFCN@2122+22; S Band@2144+7; S Cell Index@2151+4; S BWP Id@2784+3; S BWP size@2796+9; S BWP SCS@2805+3; S Max Rank@2660+2; S UL Max Rank@2341+2
+            10 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+7; UL NARFCN@192+22; DL BWP Id@1760+3; DL BWP size@1772+9; DL BWP SCS@1781+3; DL BWP Bandwidth@1784+4; Max Rank@932+2; UL Max Rank@357+2 | * x768 | S PCI@2176+10; S NARFCN@2186+22; S Band@2208+7; S Cell Index@2215+4; S BWP Id@2848+3; S BWP size@2860+9; S BWP SCS@2869+3; S Max Rank@2724+2; S UL Max Rank@2405+2
+            11 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+7; UL NARFCN@192+22; DL BWP Id@1760+3; DL BWP size@1772+9; DL BWP SCS@1781+3; DL BWP Bandwidth@1784+4; Max Rank@932+3; UL Max Rank@357+2; DL Center Frequency@2208+32; UL Center Frequency@2176+32 | * x1152 | S PCI@2240+10; S NARFCN@2250+22; S Band@2272+7; S Cell Index@2279+4; S BWP Id@3168+3; S BWP size@3180+9; S BWP SCS@3189+3; S BWP Bandwidth@3192+4; S Max Rank@3044+2; S UL Max Rank@2469+2; S DL Center Frequency@3296+32; S UL Center Frequency@3264+32
+            12 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+8; UL NARFCN@192+22; DL BWP Id@1792+3; DL BWP size@1804+9; DL BWP SCS@1813+3; DL BWP Bandwidth@1816+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2240+32; UL Center Frequency@2208+32 | * x1152 | S PCI@2336+10; S NARFCN@2346+22; S Band@2368+8; S Cell Index@2376+4; S BWP Id@3264+3; S BWP size@3276+9; S BWP SCS@3285+3; S BWP Bandwidth@3288+4; S Max Rank@3140+3; S UL Max Rank@2565+2; S DL Center Frequency@3392+32; S UL Center Frequency@3360+32
+            13 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+8; UL NARFCN@192+22; DL BWP Id@1824+3; DL BWP size@1836+9; DL BWP SCS@1845+3; DL BWP Bandwidth@1848+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2272+32; UL Center Frequency@2240+32 | * x1152 | S PCI@3040+10; S NARFCN@3050+22; S Band@3072+8; S Cell Index@3080+4; S BWP Id@3968+3; S BWP size@3980+9; S BWP SCS@3989+3; S BWP Bandwidth@3992+4; S Max Rank@3844+3; S UL Max Rank@3269+2; S DL Center Frequency@4096+32; S UL Center Frequency@4064+32
+            14 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1952+3; DL BWP size@1964+9; DL BWP SCS@1973+3; DL BWP Bandwidth@1976+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2400+32; UL Center Frequency@2368+32 | * x1280 | S PCI@3168+10; S NARFCN@3178+22; S Band@3200+9; S Cell Index@3209+4; S BWP Id@4224+3; S BWP size@4236+9; S BWP SCS@4245+3; S BWP Bandwidth@4248+4; S Max Rank@3972+3; S UL Max Rank@3397+2; S DL Center Frequency@4352+32; S UL Center Frequency@4320+32
+            15,16,17,18,19,20 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1952+3; DL BWP size@1964+9; DL BWP SCS@1973+3; DL BWP Bandwidth@1976+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2400+32; UL Center Frequency@2368+32 | * x1952 | S PCI@3168+10; S NARFCN@3178+22; S Band@3200+9; S Cell Index@3209+4; S BWP Id@4224+3; S BWP size@4236+9; S BWP SCS@4245+3; S BWP Bandwidth@4248+4; S Max Rank@3972+3; S UL Max Rank@3397+2; S DL Center Frequency@4352+32; S UL Center Frequency@4320+32
+            21 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+8; UL NARFCN@192+22; DL BWP Id@1824+3; DL BWP size@1836+9; DL BWP SCS@1845+3; DL BWP Bandwidth@1848+4; DL Carrier Bandwidth@1700+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2272+32; UL Center Frequency@2240+32 | * x1152 | S PCI@3040+10; S NARFCN@3050+22; S Band@3072+8; S Cell Index@3080+4; S BWP Id@3968+3; S BWP size@3980+9; S BWP SCS@3989+3; S BWP Bandwidth@3992+4; S Max Rank@3844+3; S UL Max Rank@3269+2; S DL Center Frequency@4096+32; S UL Center Frequency@4064+32
+            22 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1952+3; DL BWP size@1964+9; DL BWP SCS@1973+3; DL BWP Bandwidth@1976+4; DL Carrier Bandwidth@1829+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2400+32; UL Center Frequency@2368+32 | * x1952 | S PCI@3168+10; S NARFCN@3178+22; S Band@3200+9; S Cell Index@3209+4; S BWP Id@4224+3; S BWP size@4236+9; S BWP SCS@4245+3; S BWP Bandwidth@4248+4; S Max Rank@3972+3; S UL Max Rank@3397+2; S DL Center Frequency@4352+32; S UL Center Frequency@4320+32
+            23 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1952+3; DL BWP size@1964+9; DL BWP SCS@1973+3; DL BWP Bandwidth@1976+4; DL Carrier Bandwidth@1829+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2432+32; UL Center Frequency@2400+32 | * x1984 | S PCI@3232+10; S NARFCN@3242+22; S Band@3264+9; S Cell Index@3273+4; S BWP Id@4288+3; S BWP size@4300+9; S BWP SCS@4309+3; S BWP Bandwidth@4312+4; S Max Rank@4036+3; S UL Max Rank@3461+2; S DL Center Frequency@4416+32; S UL Center Frequency@4384+32
+            24,26 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1952+3; DL BWP size@1964+9; DL BWP SCS@1973+3; DL BWP Bandwidth@1976+4; DL Carrier Bandwidth@1829+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2432+32; UL Center Frequency@2400+32 | * x1984 | S PCI@3296+10; S NARFCN@3306+22; S Band@3328+9; S Cell Index@3337+4; S BWP Id@4352+3; S BWP size@4364+9; S BWP SCS@4373+3; S BWP Bandwidth@4376+4; S Max Rank@4100+3; S UL Max Rank@3525+2; S DL Center Frequency@4480+32; S UL Center Frequency@4448+32
+            25 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+8; UL NARFCN@192+22; DL BWP Id@1824+3; DL BWP size@1836+9; DL BWP SCS@1845+3; DL BWP Bandwidth@1848+4; DL Carrier Bandwidth@1700+4; Max Rank@964+3; UL Max Rank@389+2; DL Center Frequency@2272+32; UL Center Frequency@2240+32 | * x1536 | S PCI@3072+10; S NARFCN@3082+22; S Band@3104+8; S Cell Index@3112+4; S BWP Id@4000+3; S BWP size@4012+9; S BWP SCS@4021+3; S BWP Bandwidth@4024+4; S Max Rank@3876+3; S UL Max Rank@3301+2; S DL Center Frequency@4128+32; S UL Center Frequency@4096+32
+            27 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1952+3; DL BWP size@1964+9; DL BWP SCS@1973+3; DL BWP Bandwidth@1976+4; DL Carrier Bandwidth@1833+4; Max Rank@965+3; UL Max Rank@390+2; DL Center Frequency@2432+32; UL Center Frequency@2400+32 | * x1984 | S PCI@3296+10; S NARFCN@3306+22; S Band@3328+9; S Cell Index@3337+4; S BWP Id@4352+3; S BWP size@4364+9; S BWP SCS@4373+3; S BWP Bandwidth@4376+4; S Max Rank@4101+3; S UL Max Rank@3526+2; S DL Center Frequency@4480+32; S UL Center Frequency@4448+32
+            28 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1952+3; DL BWP size@1964+9; DL BWP SCS@1973+3; DL BWP Bandwidth@1976+4; DL Carrier Bandwidth@1833+4; Max Rank@965+3; UL Max Rank@390+2; DL Center Frequency@2432+32; UL Center Frequency@2400+32 | * x1984 | S PCI@3424+10; S NARFCN@3434+22; S Band@3456+9; S Cell Index@3465+4; S BWP Id@4480+3; S BWP size@4492+9; S BWP SCS@4501+3; S BWP Bandwidth@4504+4; S Max Rank@4229+3; S UL Max Rank@3654+2; S DL Center Frequency@4608+32; S UL Center Frequency@4576+32
+            29,30,31,32,33 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@1952+3; DL BWP size@1964+9; DL BWP SCS@1973+3; DL BWP Bandwidth@1976+5; DL Carrier Bandwidth@1834+5; Max Rank@965+3; UL Max Rank@390+2; DL Center Frequency@2432+32; UL Center Frequency@2400+32 | * x2048 | S PCI@3488+10; S NARFCN@3498+22; S Band@3520+9; S Cell Index@3529+4; S BWP Id@4544+3; S BWP size@4556+9; S BWP SCS@4565+3; S BWP Bandwidth@4568+5; S Max Rank@4293+3; S UL Max Rank@3718+2; S DL Center Frequency@4672+32; S UL Center Frequency@4640+32
+            34,35 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@2528+3; DL BWP size@2540+9; DL BWP SCS@2549+3; DL BWP Bandwidth@2552+5; DL Carrier Bandwidth@2410+5; Max Rank@965+3; UL Max Rank@390+2; DL Center Frequency@3008+32; UL Center Frequency@2976+32 | * x2624 | S PCI@4064+10; S NARFCN@4074+22; S Band@4096+9; S Cell Index@4105+4; S BWP Id@5120+3; S BWP size@5132+9; S BWP SCS@5141+3; S BWP Bandwidth@5144+5; S Max Rank@4869+3; S UL Max Rank@4294+2; S DL Center Frequency@5248+32; S UL Center Frequency@5216+32
+            36 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@2656+3; DL BWP size@2668+9; DL BWP SCS@2677+3; DL BWP Bandwidth@2680+5; DL Carrier Bandwidth@2538+5; Max Rank@965+3; UL Max Rank@390+2; DL Center Frequency@3136+32; UL Center Frequency@3104+32 | * x2816 | S PCI@4256+10; S NARFCN@4266+22; S Band@4288+9; S Cell Index@4297+4; S BWP Id@5312+3; S BWP size@5324+9; S BWP SCS@5333+3; S BWP Bandwidth@5336+5; S Max Rank@5061+3; S UL Max Rank@4486+2; S DL Center Frequency@5440+32; S UL Center Frequency@5408+32
+            37 | Physical Cell ID@13+10; DL NARFCN@32+22; DL Frequency Band@54+9; UL NARFCN@192+22; DL BWP Id@2688+3; DL BWP size@2700+9; DL BWP SCS@2709+3; DL BWP Bandwidth@2712+5; DL Carrier Bandwidth@2570+5; Max Rank@997+3; UL Max Rank@422+2; DL Center Frequency@3168+32; UL Center Frequency@3136+32 | * x2816 | S PCI@4320+10; S NARFCN@4330+22; S Band@4352+9; S Cell Index@4361+4; S BWP Id@5376+3; S BWP size@5388+9; S BWP SCS@5397+3; S BWP Bandwidth@5400+5; S Max Rank@5125+3; S UL Max Rank@4550+2; S DL Center Frequency@5504+32; S UL Center Frequency@5472+32
+        """,
+        0x9016 to """
+            NL1 Serving Cell CSIRS Measurement
+            1 | RSRP@64+16; SINR@320+8
+            2,3,4 | RSRP@96+16; SINR@352+8
+            5 | RSRP@96+16; SINR@288+8
         """,
         0x9019 to """
             NL1 PDSCH DMRS Measurement
@@ -398,6 +433,20 @@ internal object MtkIcdLayouts {
             NL1 Frequency Error Info
             1,2 | Carrier Index@9+4 | 13+5 x32 | Freq Error@32+32
         """,
+        0x9033 to """
+            NL1 Sync Serving Beam Measurement
+            1 | Carrier index@23+4 | 18+5 x160 | SNR average@128+16; RSRP average@208+16
+            2,3 | Carrier index@24+4 | 18+5 x160 | SNR average@128+16; RSRP average@208+16
+            4 | Carrier index@24+4 | 18+5 x192 | SNR average@128+16; RSRP average@208+16
+            5 | Carrier index@24+4 | 18+5 x352 | SNR average@128+16; RSRP average@208+16
+        """,
+        0x9037 to """
+            NL1 PUSCH Stats
+            1,2 | Cell Index@26+3; Avg Configure Power@64+8; Physical Cell ID@96+10; NARFCN@106+22
+            3,4 | Cell Index@50+3; Avg Configure Power@64+8; Physical Cell ID@96+10; NARFCN@106+22
+            5,6 | Cell Index@50+4; Avg Configure Power@64+8; Physical Cell ID@96+10; NARFCN@106+22
+            7 | Cell Index@50+4; Avg Configure Power@64+8; Physical Cell ID@96+10; NARFCN@106+22; Band@168+9
+        """,
         0x9080 to """
             NL2 MAC Throughput DL
             1,2,3 | NMAC Throughput DL@32+32
@@ -407,9 +456,17 @@ internal object MtkIcdLayouts {
             NL2 MAC Throughput UL
             1,2,3,4 | NMAC Throughput UL@32+32
         """,
+        0x9082 to """
+            NL2 MAC RACH Latency
+            1 | Msg2 Latency@32+32; Rach Delay@64+32
+            2 | Cell group ID@8+1; Msg2 Latency@32+32; Rach Delay@64+32
+        """,
         0x9085 to """
             NL2 MAC UL TX Statistics
-            4,5,6 | Uplink pending data@320+32
+            1 | Num Received Grants@8+12; Received Grant Bytes@160+32; Used Grant Bytes@192+32
+            2 | Cell group ID@8+1; Num Received Grants@9+12; Received Grant Bytes@160+32; Used Grant Bytes@192+32
+            3 | Cell group ID@8+1; Num Received Grants@9+12; Received Grant Bytes@160+32; Used Grant Bytes@192+32; Num Received Grants New Tx@224+32
+            4,5,6 | Cell group ID@8+1; Num Received Grants@9+12; Received Grant Bytes@160+32; Used Grant Bytes@192+32; Uplink pending data@320+32
         """,
         0x90AA to """
             NL2 RLC Throughput DL
@@ -446,13 +503,19 @@ internal object MtkIcdLayouts {
             1 | UE CRNTI@8+16; Reason@28+3; Contention@31+1; Preamble Initial Power@104+8; Step Power@112+8; Max Preamble Attempts@120+8
             2 | UE CRNTI@8+16; Reason@28+3; Contention@31+1; Preamble Initial Power@112+16; Step Power@104+8; Max Preamble Attempts@128+8
             3 | UE CRNTI@9+16; Reason@29+3; Contention@32+1; Preamble Initial Power@128+16; Step Power@120+8; Max Preamble Attempts@144+8
-            4 | UE CRNTI@9+16; Reason@29+3; Contention@32+1; Preamble Initial Power@80+16; Step Power@72+8; Max Preamble Attempts@96+8
+            4 | UE CRNTI@9+16; Reason@29+3; Contention@32+1; Preamble Initial Power@128+16; Step Power@120+8; Max Preamble Attempts@144+8
         """,
         0x9581 to """
             NL2 MAC RACH Attempt Complete Event
             1 | Rach Attempt Counter@8+8; Rach Result@16+3; Contention Based@19+1; Rach Message@20+2; Preamble Index@22+6; TA Value@64+11; RAR Success@75+1; Temporary CRNTI@76+16; NR arfcn@96+32; Physical Cell ID@128+16; RA RNTI@160+16
             2 | Rach Attempt Counter@9+8; Rach Result@17+3; Contention Based@20+1; Rach Message@21+2; Preamble Index@23+6; TA Value@64+11; RAR Success@75+1; Temporary CRNTI@76+16; NR arfcn@96+32; Physical Cell ID@128+16; RA RNTI@160+16
             3,4 | Rach Attempt Counter@9+8; Rach Result@17+3; Contention Based@20+1; Rach Message@21+3; Preamble Index@24+6; TA Value@64+12; RAR Success@77+1; Temporary CRNTI@78+16; NR arfcn@96+32; Physical Cell ID@128+16; RA RNTI@160+16
+        """,
+        0x9584 to """
+            NL2 MAC Timing Advance Event
+            1 | Timer Value@8+14; Timing Advance@22+6; Subframe@28+4; SFN@32+10
+            2 | Cell group ID@8+1; Timer Value@9+14; Timing Advance@23+6; Subframe@32+4; SFN@36+10
+            3 | Cell group ID@8+1; Timer Value@9+14; Timing Advance@23+6; TAG ID@29+2; Subframe@32+4; SFN@36+10; Slot@46+4
         """,
         0x9588 to """
             NL2 MAC DRX Status Event
@@ -471,6 +534,20 @@ internal object MtkIcdLayouts {
         0x9602 to """
             NRRC State Change Event
             1,2,3,4,5,6,7,8,9 | RRC State@8+8
+        """,
+        0x960F to """
+            NRRC SCG Failure Event
+            1,2 | SCG Failure Cause@16+8
+            3,4,5 | SCG Failure Type@16+8
+        """,
+        0x7104 to """
+            ERRC SIB Read Info
+            1,2,3 | MIBSIB Read Result@8+8; Physical Cell ID@16+16; Freq@32+32; Antennas@64+8; Bandwidth@72+8
+        """,
+        0x9617 to """
+            NRRC Paging Event
+            1 | Paging Record Match@8+8 | 16+8 x32 | Paging UE Identity@32+8
+            2 | sfn@16+16; sf@32+8; slot@40+8; Paging Record Match@48+8 | 56+8 x32 | Paging UE Identity@64+8
         """,
     )
 }

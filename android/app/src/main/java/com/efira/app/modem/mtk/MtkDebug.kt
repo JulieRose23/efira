@@ -32,8 +32,9 @@ internal object MtkDebug {
         fun carrier(index: Int?): JSONObject? = index?.takeIf { it in 0..15 }?.let { carriers.getOrPut(it) { JSONObject().put("cc", it) } }
         val levels = HashMap<Int, IntArray>()
         val formats = HashMap<Int, IntArray>()
-        val ofCell = HashMap<Int, Int>()
-        for (k in 0 until (nr?.length() ?: 0)) nr!!.getJSONObject(k).let { ofCell[it.optInt("pci")] = it.optInt("cc") }
+        // A PCI names a carrier only if no other carrier has it (a PCell and an SCell may share one).
+        val ofCell = (0 until (nr?.length() ?: 0)).map { nr!!.getJSONObject(it) }.groupBy { it.optInt("pci") }
+            .mapNotNull { (pci, list) -> list.singleOrNull()?.let { pci to it.optInt("cc") } }.toMap()
         // Freshest per kind and carrier: records come oldest first, later ones replace.
         for (r in fresh) when (r.code) {
             NR_PDCCH -> {

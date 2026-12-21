@@ -68,6 +68,7 @@ class EfiraApp : Application() {
         val cellFiles = CellFiles(app, app.scope)
         val modem = ModemMonitor(app, settings, app.scope, cellFiles = cellFiles)
         val modemPlayer = ModemPlayer(modem, app.scope)
+        val logSweep = com.efira.app.modem.log.LogSweep(modem, cellFiles, settings, app.scope)
         val speedTests = SpeedTests(app, modem, app.scope)
         val scripts = Scripts(app, modem, speedTests, app.scope)
         /**

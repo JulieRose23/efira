@@ -232,4 +232,33 @@ class SdmCallsTest {
         // Registration is not a call.
         assertTrue(!tracker.on(sip(6, true, "REGISTER sip:ims SIP/2.0\r\nCall-ID: r1@x\r\nCSeq: 1 REGISTER\r\n\r\n")))
     }
+
+    @Test
+    fun scellsWithThePcellsPciKeepTheirOwnAntennas() {
+        fun le(size: Int, fill: java.nio.ByteBuffer.() -> Unit) = java.nio.ByteBuffer.allocate(size).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply(fill).array()
+        // 0x19: the PCell and two SCells, B3 1300, B7 2850 and B28 9460, their PCIs in [pcis]; null: the slot is empty.
+        fun carriers(vararg pcis: Int?) = SdmDecode.caInfo(SdmDecode.Bytes(le(43 + 36 * (pcis.size - 1)) {
+            put(1, (pcis.size - 1).toByte())
+            pcis.forEachIndexed { n, pci ->
+                val at = if (n == 0) 10 else 43 + 36 * (n - 1) + 2
+                if (n > 0 && pci != null) { put(at - 2, 1); put(at - 1, 1) }
+                if (pci != null) { putShort(at, pci.toShort()); putInt(at + 2, listOf(1300, 2850, 9460)[n]) }
+            }
+        }))!!
+        // 0x06: UE antennas 4, 4 and 2, in the same order.
+        val phy = SdmDecode.phyParameters(SdmDecode.Bytes(le(82) {
+            putInt(8, 2); putInt(12, 4); putShort(16, 370); putInt(26, 2)
+            putInt(30 + 8, 4); putInt(30 + 12, 4); putShort(30 + 16, 370)
+            putInt(56 + 8, 2); putInt(56 + 12, 2); putShort(56 + 16, 370)
+        }))
+        fun rx(all: List<SdmDecode.Carrier>, entries: List<SdmDecode.PhyParams> = phy) = all.map { c -> SdmDecode.ofCarrier(entries, c, all) { it.pci }?.rxAntennas }
+        assertEquals(listOf(4, 4, 2), rx(carriers(370, 370, 370)))
+        // The first SCell's slot is empty: the second is still the modem's number 2, not the second in the list.
+        assertEquals(listOf(4, 2), rx(carriers(370, null, 370)))
+        // An SCell without an entry of its own has none, not the PCell's.
+        assertEquals(listOf(4, null), rx(carriers(370, 370), phy.take(1)))
+        // Lists that differ around a change: a PCI only one carrier has finds its entry.
+        val other = listOf(phy[0], SdmDecode.PhyParams(12, 2, 2, true, null))
+        assertEquals(listOf(4, 2), rx(carriers(370, null, 12), other))
+    }
 }

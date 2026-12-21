@@ -125,4 +125,113 @@ class MtkNrTest {
         assertNull(MtkNr.serving(unknown))
         assertNull(MtkNr.statistics(listOf(MtkNr.Record(MtkNrLayouts.SERVING, 0, unknown))))
     }
+
+    @Test
+    fun aCarrierNarrowerThanItsBandwidthPartTakesThePartsWidth() {
+        // NL1 Physical Configuration v23 of a Dimensity 1050 on T-Mobile n41 (SA, PCI 464): carrier bandwidth 0 (5 MHz) beside
+        // the active BWP 1 of 273 RBs, bandwidth code 11 (100 MHz). The record as the helper stored it.
+        val hex = "11a80100180a149029b215908634c2799401d4fd17003a03aeef470a6d8000220600000089000000000000001ce807031ce8470a" +
+            "09190300000000008eff0000000000003809000001000000000000000000000000000000000000000000000000000000000000000000" +
+            "000089220000091000040b000000011000040f00000001100004911a00000810000838015201000000000000000000000000000000009000" +
+            "b0ff01151c0028d000010000000000000000000000000000000000000000000000000100d0533200000041910001050050530000000041e1" +
+            "21003900d0532d00000041e921003d005053000000000000000001000000000000000110310b000000004b0400000110310b000000004b04" +
+            "0000a0500c20a0502c20a0504c20a0506c20a0508c20a050ac20000000000000000001"
+        val record = MtkNr.record(0, ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() })!!
+        val primary = MtkNr.configs(record.body).single()
+        assertEquals(464, primary.pci)
+        assertEquals(520110L, primary.arfcn)
+        assertEquals(100, primary.bandwidthMhz)
+        assertEquals(1, primary.bwp)
+    }
+
+    @Test
+    fun csiReportVersionOneReadsCqiAndRank() {
+        // Real 0x9015 v1 body from a Dimensity 800U (n78 60 MHz): 2 reports, first invalid, second CQI 12, RI 2 (rank
+        // 3).
+        val hex = "01020000681e12000000000000000000000000000000000000000000000000000000000069520ac9a0c02280" +
+            "000000000000000000000000000000000000000000000000"
+        val reports = MtkNr.csi(ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() })
+        assertEquals(2, reports.size)
+        assertNull(reports[0].cqi)
+        assertNull(reports[0].rank)
+        assertEquals(0, reports[1].carrier)
+        assertEquals(12, reports[1].cqi)
+        assertEquals(3, reports[1].rank)
+        // A later report with CQI/RI invalid (e.g. a beam report) must not wipe out an earlier valid CQI/RI in the same window.
+        val invalid = hex.substring(0, 72) + hex.substring(8, 72)
+        val hexBytes = { s: String -> ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() } }
+        val serving = MtkNrLayouts.SERVING
+        val stats = DiagStats.parse(MtkNr.statistics(listOf(
+            MtkNr.record(300, raw(serving, body(serving, 6, mapOf("PCI" to 239, "Carrier type" to 0, "SSB_SCS" to 1, "NARFCN" to 628416, "Band" to 78), listOf(
+                mapOf("SSB Index" to 4, "Serving Beam Flag" to 1, "RSRP" to twos(-70, 16), "RSRQ" to twos(-3, 8), "SINR" to twos(28, 8)),
+            ))))!!,
+            MtkNr.record(200, raw(MtkNrLayouts.CSI, hexBytes(hex)))!!,
+            MtkNr.record(100, raw(MtkNrLayouts.CSI, hexBytes(invalid)))!!,
+        ))!!)
+        assertEquals(12, stats.nr.single().cqi)
+        assertEquals(3, stats.nr.single().ri)
+    }
+
+    @Test
+    fun sdapIsNoPdcpRate() {
+        // Real Dimensity 8500 Ultra payloads: 0x90ED v2 (SDAP DL) = 516208 bit/s, 0x90EE v1 (SDAP UL) = 361800 bit/s.
+        // SDAP is not PDCP: without PDCP records the layer rates stay empty.
+        val serving = MtkNrLayouts.SERVING
+        val records = listOf(
+            MtkNr.record(100, raw(serving, body(serving, 6, mapOf("PCI" to 512, "Carrier type" to 0, "SSB_SCS" to 1, "NARFCN" to 641760, "Band" to 78), listOf(
+                mapOf("SSB Index" to 0, "Serving Beam Flag" to 1, "RSRP" to twos(-88, 16), "RSRQ" to twos(-10, 8), "SINR" to twos(15, 8)),
+            ))))!!,
+            MtkNr.record(50, raw(SDAP_DL, hex("020000000000000070e0070000000000")))!!,
+            MtkNr.record(50, raw(SDAP_UL, hex("0100000048850500")))!!,
+        )
+        val stats = DiagStats.parse(MtkNr.statistics(records)!!)
+        assertEquals(1, stats.nr.size)
+        assertNull(stats.nrLayers)
+        assertTrue(SDAP_DL !in MtkNr.CODES && SDAP_UL !in MtkNr.CODES)
+    }
+
+    @Test
+    fun rrcMeasurementAddsNoNeighbour() {
+        // Real records of an NSA n78 carrier (628416, PCI 239): 0x9101 v2 lists intra cells 237, 238 and, as its last
+        // entry, 397 at raw 126/87/47, a cell no L1 neighbour record measured; the L1 0x9002 v1 of 149 ms before.
+        val rrc = MtkNr.Record(NRRC_MEAS_INFO, 0, hex("0200ef00c0960900595b6b000001030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ed00402920000000ee00391e150000008d017e572f000000"), protocol = 1)
+        val l1 = MtkNr.Record(MtkIcdLayouts.NR_NEIGHBOUR, 149, hex("01c09609203c000001000000ee08000093ff93ff93ff0000ddddd800b7ffb7ffbbff0000f2f2ee0001000000ed040000a0ff9bffa0ff0000e6e5e600bbffb7ffbbff0000f9f7f90001000000ed000000a5ff9fffa5ff0000eae9ea00bbffb7ffbbff0000f9f7f90001000000ed0c00009eff98ff9eff0000e4e1e400bbffb7ffbbff0000f8f5f80001000000ed0800009bff95ff9bff0000e1dfe100bbffb7ffbbff0000f7f4f70001000000ee1400009dff9bff9dff0000e4e4e200bbffb7ffbbff0000eeeeec0001000000ee0c000097ff97ff94ff0000e0e0da00b7ffb7ffbbff0000f5f5ed0001000000ee08000093ff93ff93ff0000ddddd900b7ffb7ffbbff0000f2f2ee0001000000ed040000a1ff9bffa1ff0000e6e5e600bbffb7ffbbff0000f9f7f90001000000ed000000a5ff9fffa5ff0000eae9ea00bbffb7ffbbff0000f9f7f90001000000ed0c00009eff98ff9eff0000e4e1e400bbffb7ffbbff0000f8f6f80001000000ed0800009bff96ff9bff0000e1dfe100bbffb7ffbbff0000f7f4f70001000000ee1400009dff9bff9dff0000e4e4e200bbffb7ffbbff0000eeeeec0001000000ee0c000097ff97ff94ff0000e0e0da00b7ffb7ffbbff0000f5f5ed0001000000ee08000094ff94ff93ff0000ddddd800b7ffb7ffbbff0000f2f2ee00"), protocol = 1)
+        val beams = MtkNr.beams(listOf(l1, rrc))!!
+        assertEquals(MtkNr.beams(listOf(l1)).toString(), beams.toString())
+        for (i in 0 until beams.length()) {
+            val row = beams.getJSONArray(i)
+            assertTrue(row.toString(), row.getInt(1) != 397 && !row.isNull(2))
+        }
+        // Alone it yields nothing: neither serving levels nor neighbours.
+        assertNull(MtkNr.beams(listOf(rrc)))
+        assertNull(MtkNr.statistics(listOf(rrc)))
+    }
+
+    @Test
+    fun rrcMeasurementAddsNoCarrier() {
+        // Real records of an SA n41 PCell (464 on 520110, L1 0x9001 v5) and the SCell's 0x9101 v2 of 181 ms before
+        // (ServIndex 1, 464 on 502110, Serv SINR raw 127, valid 0, intra cell 462). L1 reports no SCell here, so
+        // only the PCell is a carrier and nothing is heard on 502110.
+        val pcell = MtkNr.Record(MtkNrLayouts.SERVING, 0, hex("05d08100aeef470a140000002e1d000005010000c4ffc3ffc4ff0000f6f6f600ceffceffceff0000201c20002e1d000003000000c1ffbaffc1ff0000f6f6f600cbffc4ffcbff00001b121b002e1d000004000000b9ffb3ffb9ff0000f6f5f600c4ffbeffc4ff0000150615002e1d000001000000b0ffb0ffaeff0000f5f5f500bcffbcffb9ff00000d090d002e1d000002000000b6ffb3ffb6ff0000f6f5f600c0ffbeffc0ff0000170c17002e1d000000000000b1ffb1ffb0ff0000f6f4f600bdffbdffbbff00000d030d00301d000005010000c5ffc3ffc5ff0000f6f6f600d0ffcdffd0ff0000201c2000301d000003000000c1ffbbffc1ff0000f6f6f600ccffc6ffccff00001b131b00301d000004000000baffb4ffbaff0000f6f5f600c5ffc0ffc5ff000015081500301d000001000000b1ffb1ffb0ff0000f6f5f600bdffbdffbbff00000e0a0e00301d000002000000b5ffb3ffb5ff0000f6f5f600c0ffbeffc0ff0000150b1500301d000000000000b0ffb0ffafff0000f5f4f500bdffbdffbbff00000a030a00321d000005010000c5ffc3ffc5ff0000f6f6f600d0ffcdffd0ff0000201c2000321d000003000000c1ffbcffc1ff0000f6f6f600ccffc7ffccff00001c141c00321d000004000000baffb5ffbaff0000f6f5f600c5ffc0ffc5ff000015091500321d000001000000b2ffb2ffb0ff0000f6f5f600bdffbdffbbff00000e0b0e00321d000002000000b5ffb2ffb5ff0000f6f5f600c0ffbdffc0ff0000150b1500321d000000000000b1ffb1ffafff0000f5f4f500bdffbdffbaff00000a030a00341d000005010000c5ffc2ffc5ff0000f6f6f600cfffcdffcfff0000211c2100341d000003000000c1ffbdffc1ff0000f6f6f600ccffc8ffccff00001c141c00"), protocol = 1)
+        val rrc = MtkNr.Record(NRRC_MEAS_INFO, 181, hex("0201d0015ea907005c417f000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ce01433626000000"), protocol = 1)
+        val stats = MtkNr.statistics(listOf(pcell, rrc))!!
+        val nr = stats.getJSONArray("nr")
+        assertEquals(1, nr.length())
+        val c = nr.getJSONObject(0)
+        assertEquals("0 520110 32.0", "${c.getInt("cc")} ${c.getLong("arfcn")} ${c.getDouble("sinr")}")
+        val beams = stats.getJSONArray("nr_nb")
+        for (i in 0 until beams.length()) assertEquals(520110L, beams.getJSONArray(i).getLong(0))
+        assertEquals(MtkNr.statistics(listOf(pcell)).toString(), stats.toString())
+    }
+
+    private fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+
+    private companion object {
+        /** NRRC Measurement Info: logged by the modem, not read. */
+        const val NRRC_MEAS_INFO = 0x9101
+
+        /** NL2 SDAP Throughput DL / UL: logged by the modem, not read. */
+        const val SDAP_DL = 0x90ED
+        const val SDAP_UL = 0x90EE
+    }
 }

@@ -1,9 +1,9 @@
 /*
- * ul_cc_test.c: the Shannon helper's uplink per carrier (0x83 10, v31; exact bytes after the carriers since v32;
+ * ul_cc_test.c: the Shannon helper's uplink per carrier (0x83 13;
  * sched_record(), sched_turn() in efira-sdmd.c). With uplink CA each carrier sends its own PUSCH: the first carrier's
  * counts as the PCell's, the others' as SCells'. PCell records from an Exynos 5400 in SA on Telekom.de n28; the SCell's
- * are the same records moved to physical-layer carrier 1 (byte 4 = 2) with other blocks, since no Shannon NR uplink
- * CA sample exists. Runs on the computer:
+ * are the same records moved to physical-layer carrier 2 (byte 4) with other blocks, since no Shannon NR uplink
+ * CA sample exists. Carriers 2 and 3 (NR-DC's n79 SCell and n257 PSCell) are told apart. Runs on the computer:
  *   cc -w -I android/modemd/test/host -o /tmp/ul_cc_test android/modemd/test/ul_cc_test.c && /tmp/ul_cc_test
  */
 #include <sys/socket.h>
@@ -32,7 +32,7 @@ static int unhex(const char *s, uint8_t *out) {
 static void feed(const char *hex, int cc, void (*change)(uint8_t *)) {
     uint8_t b[64];
     int n = unhex(hex, b);
-    b[4] = (uint8_t)((b[4] & 0xf0) | (cc * 2));
+    b[4] = (uint8_t)((b[4] & 0xf0) | cc);
     if (change) change(b);
     uint32_t id = rd32(b);
     if (id == 1) nr_power_record(0, b, n); else sched_record(0, id, b, n);
@@ -81,20 +81,25 @@ int main(void) {
     feed(sent, 0, NULL);
     feed(sent, 0, NULL);
     feed(debug, 0, NULL);
-    feed(grant, 1, scell_grant);
-    feed(sent, 1, scell_sent);
-    feed(debug, 1, scell_power);
+    feed(grant, 2, scell_grant);
+    feed(sent, 2, scell_sent);
+    feed(debug, 2, scell_power);
+    feed(sent, 3, NULL);
     second += 1000;
     sched_turn(second);
 
-    const Item *up = item(2), *cc = item(10);
+    const Item *up = item(2), *cc = item(13);
     CHECK(up != NULL, "no uplink item");
     CHECK(cc != NULL, "no uplink-by-carrier item");
     if (!up || !cc) return 1;
-    /* The cell group's totals: three grants, three transmissions. */
-    CHECK(word(up, 4) == 3 && word(up, 20) == 3, "group grants %u sent %u", word(up, 4), word(up, 20));
+    /* The totals of all carriers: three grants, four transmissions. */
+    CHECK(word(up, 4) == 3 && word(up, 20) == 4, "group grants %u sent %u", word(up, 4), word(up, 20));
 
-    const int P = 4, S = 4 + 4 * 36;   /* the PCell's words, the SCell's */
+    /* The PCell's words, the SCell's, each after the carrier's number. */
+    const int P = 12, S = P + 4 * CC_UP, T = S + 4 * CC_UP;
+    CHECK(word(cc, 4) == 3 && word(cc, P - 4) == 0 && word(cc, S - 4) == 2 && word(cc, T - 4) == 3, "carriers %u: %u %u %u", word(cc, 4), word(cc, P - 4),
+          word(cc, S - 4), word(cc, T - 4));
+    CHECK(word(cc, T) == 0 && word(cc, T + 4) == 1 && word(cc, T + 12) == 4, "the PSCell sent %u, %u RB", word(cc, T + 4), word(cc, T + 12));
     CHECK(word(cc, 0) >= 1000, "span %u", word(cc, 0));
     CHECK(word(cc, P) == 2, "PCell grants %u", word(cc, P));
     CHECK(word(cc, P + 4) == 2 && word(cc, P + 8) == 2, "PCell sent %u new %u", word(cc, P + 4), word(cc, P + 8));
@@ -119,16 +124,16 @@ int main(void) {
     CHECK(word(cc, S + 56) == 1 && word(cc, S + 60) == 18 && word(cc, S + 64) == 0 && word(cc, S + 72) == 0,
           "SCell PUSCH %u / %u, PUCCH %u, SRS %u", word(cc, S + 56), word(cc, S + 60), word(cc, S + 64), word(cc, S + 72));
     CHECK(half(cc, S + 80 + 2 * 20) == 1 && half(cc, S + 80 + 2 * 15) == 0, "SCell grants by MCS");
-    /* v32: exact bytes after the four carriers; the PCell's 2 × 1416 bits are 2.832 kbit, cut to 2 in the kbit word. */
-    const int B = 4 + 4 * 36 * NR_CCS;
-    CHECK(word(cc, B) == 354 && word(cc, B + 4) == 354, "PCell bytes %u new %u", word(cc, B), word(cc, B + 4));
-    CHECK(word(cc, B + 8) == 3750 && word(cc, B + 12) == 0, "SCell bytes %u new %u", word(cc, B + 8), word(cc, B + 12));
+    /* The exact bytes after a carrier's words: the PCell's 2 × 1416 bits are 2.832 kbit, cut to 2 in the kbit word. */
+    const int B = 4 * 36;
+    CHECK(word(cc, P + B) == 354 && word(cc, P + B + 4) == 354, "PCell bytes %u new %u", word(cc, P + B), word(cc, P + B + 4));
+    CHECK(word(cc, S + B) == 3750 && word(cc, S + B + 4) == 0, "SCell bytes %u new %u", word(cc, S + B), word(cc, S + B + 4));
 
-    /* A second with nothing sent: zeros (the item stays, its words dropped as trailing zeros), the sums restarted. */
+    /* A second with nothing sent: no carrier listed, the sums restarted. */
     second += 1000;
     sched_turn(second);
-    cc = item(10);
-    CHECK(cc && word(cc, P) == 0 && word(cc, S + 12) == 0, "a quiet second still counts");
+    cc = item(13);
+    CHECK(cc && word(cc, 0) >= 1000 && word(cc, 4) == 0 && word(cc, P) == 0, "a quiet second still counts");
 
     if (failures) { printf("%d failed\n", failures); return 1; }
     printf("ul_cc_test: all passed\n");

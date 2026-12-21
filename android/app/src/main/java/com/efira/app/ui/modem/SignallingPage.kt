@@ -14,6 +14,7 @@ import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
@@ -42,6 +44,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -51,6 +54,7 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.input.ImeAction
 import com.efira.app.core.MessagePane
 import com.efira.app.core.Stored
@@ -64,6 +68,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -73,10 +78,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import com.efira.app.ui.settings.Text
 import androidx.compose.runtime.Composable
@@ -102,6 +110,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.efira.app.R
+import com.efira.app.modem.FileMatch
 import com.efira.app.modem.ModemEvent
 import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.asn1.CapabilityCombos
@@ -125,6 +134,7 @@ import com.efira.app.ui.filters.TickBox
 import com.efira.app.ui.components.ButtonKind
 import com.efira.app.ui.components.GlassModalSheet
 import com.efira.app.ui.components.AppButton
+import com.efira.app.ui.components.longScreenshotTaken
 import com.efira.app.ui.components.pressTint
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.components.screenChange
@@ -139,6 +149,7 @@ import com.efira.app.ui.theme.appColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -162,6 +173,8 @@ internal fun SignallingPage(
     decode: (L3Message) -> AsnNode?,
     onMoment: (Long) -> Unit,
     zoom: Stored<Float>,
+    /** Whether the bytes under a message's fields are unfolded, for every message. */
+    bytes: Stored<Boolean>,
     hiddenKinds: Stored<Set<String>>,
     templates: Stored<List<L3FilterTemplate>>,
     padding: PaddingValues = ListPagePadding,
@@ -186,6 +199,8 @@ internal fun SignallingPage(
     containersOf: (L3Message) -> List<Pair<String, ByteArray>> = { emptyList() },
     /** Takes the list's scroll state (true) and gives it back (false), for the arrow to the newest (NewestArrow). */
     arrow: (ListAt, Boolean) -> Unit = { _, _ -> },
+    /** Stations of the cells the messages name; null without cell files. */
+    stations: MessageStations? = null,
 ) {
     val colors = appColors
     val scope = rememberCoroutineScope()
@@ -198,7 +213,12 @@ internal fun SignallingPage(
     var kept by remember { mutableStateOf<KeptList<L3Message>?>(null) }
     val keep = kept?.takeIf { it.holds(momentMessages) }
     if (kept != null && keep == null) SideEffect { kept = null }
-    val messages = keep?.list ?: momentMessages
+    // Frozen while a long screenshot scrolls so arriving messages do not shift rows between captured frames.
+    val captured = longScreenshotTaken()
+    val frozen = remember { arrayOfNulls<List<L3Message>>(1) }
+    val liveMessages = keep?.list ?: momentMessages
+    if (!captured) frozen[0] = null else if (frozen[0] == null) frozen[0] = liveMessages
+    val messages = frozen[0] ?: liveMessages
     val firstTab = if (firstPane == MessagePane.FIELDS) MessageTab.FIELDS else MessageTab.OVERVIEW
     var tab by remember { mutableStateOf(firstTab) }
     val stepping = remember { Stepping() }
@@ -211,9 +231,23 @@ internal fun SignallingPage(
     // The query applies only while the field is open; closing it keeps the text.
     val words = remember(listQuery, listSearching) { if (listSearching) L3Kinds.words(listQuery) else emptyList() }
     val context = LocalContext.current
-    val picker = remember(words, filter, hints) {
+    // Looked up for the whole list off the main thread when the search opens; new messages' then one by one.
+    var stationsReady by remember(stations) { mutableStateOf(false) }
+    LaunchedEffect(stations, listSearching) {
+        if (stations == null || !listSearching || stationsReady) return@LaunchedEffect
+        withContext(Dispatchers.Default) {
+            for (message in messages) {
+                ensureActive()
+                stations.wordsOf(message)
+            }
+        }
+        stationsReady = true
+    }
+    val picker = remember(words, filter, hints, stationsReady) {
         if (words.isEmpty() && !filter.active) null
-        else ShownMessages(words, filter, if (hints) { message -> message.facts.joinToString(" ") { factText(context, it) } } else null)
+        else ShownMessages(words, filter, if (hints) { message ->
+            message.facts.joinToString(" ") { factText(context, it) } + if (stationsReady) " " + stations?.wordsOf(message) else ""
+        } else null)
     }
     val picked = picker?.update(messages)
     val count = picked?.size ?: messages.size
@@ -341,8 +375,10 @@ internal fun SignallingPage(
                             itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(message.line, style = AppType.smMedium, color = ModemInk.value, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 1.dp))
-                            for (fact in message.facts) {
-                                Box(Modifier.padding(vertical = 2.dp)) { FactChip(fact, factTextHidingIds(context, fact)) }
+                            val found = remember(message, stations) { message.facts.map { stations?.of(it, message.at, written = true).orEmpty() } }
+                            message.facts.forEachIndexed { index, fact ->
+                                val lines = if (found[index].any { it != null }) 2 else 1
+                                Box(Modifier.padding(vertical = 2.dp)) { FactChip(fact, factTextHidingIds(context, fact, found[index]), lines) }
                             }
                         }
                     } else {
@@ -379,33 +415,84 @@ internal fun SignallingPage(
             open = if (id in open) open - id else open + id
         }
         fun change(next: L3Filter) = hiddenKinds.set(next.hidden)
+        var kindQuery by remember { mutableStateOf("") }
+        val kindWords = remember(kindQuery) { L3Kinds.words(kindQuery) }
+        val found = remember(tree, kindWords) { L3Kinds.find(tree, kindWords) }
+        val finding = kindWords.isNotEmpty()
+        var searchFocused by remember { mutableStateOf(false) }
+        val kindList = rememberLazyListState()
+        LaunchedEffect(kindWords) { kindList.scrollToItem(0) }
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.modem_signalling_filter), style = AppType.base.copy(fontWeight = FontWeight(500)), color = colors.foreground, modifier = Modifier.weight(1f))
+            AppButton(stringResource(R.string.modem_filter_clear_all), { change(L3Filter.NONE) }, kind = ButtonKind.GHOST, height = 36.dp, enabled = !filter.showsOnly(tree, emptyList()))
             AppButton(stringResource(R.string.action_reset), { change(L3Filter(emptySet())) }, kind = ButtonKind.GHOST, height = 36.dp, enabled = filter.active)
         }
+        KindSearch(
+            kindQuery, { kindQuery = it }, found.size.takeIf { finding },
+            Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp).onFocusChanged { searchFocused = it.isFocused },
+        ) { keyboard?.hide() }
         Hairline(colors.border)
         FilterTemplates(filter, tree, templates) { change(L3Filter(it.hidden)) }
-        LazyColumn(Modifier.weight(1f, fill = false).animateContentSize(tween(OPEN_MS, easing = OpenEase)), contentPadding = PaddingValues(bottom = 8.dp)) {
-            for (group in tree) {
-                val groupOpen = group.group.name in open
-                item(key = group.group.name) {
-                    FilterRow(0, group.group.title, group.kinds.sumOf { counts[it] ?: 0 }, filter.tick(group.kinds), groupOpen, { flip(group.group.name) }, Modifier.animateItem(OpenFade, OpenMove, CloseFade)) { change(filter.toggle(group)) }
-                }
-                if (!groupOpen) continue
-                for (sub in group.subs) {
-                    // IMS has no channels: its methods sit directly under the group.
-                    val level = if (sub.title.isEmpty()) 1 else 2
-                    val subOpen = sub.title.isEmpty() || sub.wildcard in open
-                    if (sub.title.isNotEmpty()) {
-                        item(key = sub.wildcard) {
-                            FilterRow(1, sub.title, sub.kinds.sumOf { counts[it] ?: 0 }, filter.tick(sub.kinds), subOpen, { flip(sub.wildcard) }, Modifier.animateItem(OpenFade, OpenMove, CloseFade)) { change(filter.toggle(group, sub)) }
+        // While searching, the list keeps at least its height from before, so the sheet's top (and the field) stays put
+        // as results change; only the keyboard moves it.
+        var restHeight by remember { mutableIntStateOf(0) }
+        val holding = finding || (searchFocused && WindowInsets.isImeVisible)
+        val density = LocalDensity.current
+        LazyColumn(
+            Modifier
+                .weight(1f, fill = false)
+                .animateContentSize(tween(OPEN_MS, easing = OpenEase))
+                .onSizeChanged { if (!holding) restHeight = it.height }
+                .heightIn(min = if (holding) with(density) { restHeight.toDp() } else 0.dp),
+            state = kindList,
+            contentPadding = PaddingValues(bottom = 8.dp),
+        ) {
+            if (finding) {
+                if (found.isEmpty()) {
+                    item(key = "found-none") {
+                        Text(
+                            stringResource(R.string.modem_filter_no_match), style = AppType.xs, color = colors.mutedForeground, textAlign = TextAlign.Center,
+                            modifier = Modifier.animateItem(OpenFade, OpenMove, CloseFade).fillMaxWidth().padding(vertical = 14.dp),
+                        )
+                    }
+                } else {
+                    item(key = "found-all") {
+                        val tick = filter.tick(found)
+                        FoundAllRow(
+                            tick, filter.showsOnly(tree, found), Modifier.animateItem(OpenFade, OpenMove, CloseFade),
+                            onTick = { change(if (tick == Tick.ON) filter.hiding(tree, found) else filter.showing(tree, found)) },
+                        ) { change(L3Filter.only(tree, found)) }
+                    }
+                    items(found.size, key = { "found|" + found[it].id }) { index ->
+                        val kind = found[index]
+                        val shown = !filter.hides(kind)
+                        FoundRow(kind, counts[kind] ?: 0, shown, Modifier.animateItem(OpenFade, OpenMove, CloseFade)) {
+                            change(if (shown) filter.hiding(tree, listOf(kind)) else filter.showing(tree, listOf(kind)))
                         }
                     }
-                    if (!subOpen) continue
-                    items(sub.kinds.size, key = { sub.kinds[it].id }) { index ->
-                        val kind = sub.kinds[index]
-                        val toggle = { change(filter.toggle(group, sub, kind)) }
-                        FilterRow(level, kind.name, counts[kind] ?: 0, if (filter.hides(kind)) Tick.OFF else Tick.ON, null, toggle, Modifier.animateItem(OpenFade, OpenMove, CloseFade), toggle)
+                }
+            } else {
+                for (group in tree) {
+                    val groupOpen = group.group.name in open
+                    item(key = group.group.name) {
+                        FilterRow(0, group.group.title, group.kinds.sumOf { counts[it] ?: 0 }, filter.tick(group.kinds), groupOpen, { flip(group.group.name) }, Modifier.animateItem(OpenFade, OpenMove, CloseFade)) { change(filter.toggle(group)) }
+                    }
+                    if (!groupOpen) continue
+                    for (sub in group.subs) {
+                        // IMS has no channels: its methods sit directly under the group.
+                        val level = if (sub.title.isEmpty()) 1 else 2
+                        val subOpen = sub.title.isEmpty() || sub.wildcard in open
+                        if (sub.title.isNotEmpty()) {
+                            item(key = sub.wildcard) {
+                                FilterRow(1, sub.title, sub.kinds.sumOf { counts[it] ?: 0 }, filter.tick(sub.kinds), subOpen, { flip(sub.wildcard) }, Modifier.animateItem(OpenFade, OpenMove, CloseFade)) { change(filter.toggle(group, sub)) }
+                            }
+                        }
+                        if (!subOpen) continue
+                        items(sub.kinds.size, key = { sub.kinds[it].id }) { index ->
+                            val kind = sub.kinds[index]
+                            val toggle = { change(filter.toggle(group, sub, kind)) }
+                            FilterRow(level, kind.name, counts[kind] ?: 0, if (filter.hides(kind)) Tick.OFF else Tick.ON, null, toggle, Modifier.animateItem(OpenFade, OpenMove, CloseFade), toggle)
+                        }
                     }
                 }
             }
@@ -460,6 +547,13 @@ internal fun SignallingPage(
         opened = null
         if (follow) moveTo(last.message)
     }
+    val openSite = LocalOpenFileSite.current
+    val openStation: ((FileMatch) -> Unit)? = openSite?.let { open ->
+        { match ->
+            close()
+            open(match)
+        }
+    }
     GlassModalSheet(opened != null, ::close, cornerRadius = 14.dp, tall = true) {
         val view = shown.value ?: return@GlassModalSheet
         val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -489,9 +583,18 @@ internal fun SignallingPage(
             }
         }
         Hairline(colors.border)
+        fun copy(message: L3Message, text: String, notice: Int = R.string.modem_copied) {
+            if (copied(context, message.name, text)) {
+                Toast.makeText(context, notice, Toast.LENGTH_SHORT).show()
+            } else {
+                tooLong = LongCopy(message, text)
+            }
+        }
         AnimatedContent(view, Modifier.weight(1f, fill = false), transitionSpec = { screenChange(forward) }, label = "message") { open ->
             Column(Modifier.fillMaxWidth()) {
-                MessageBody(open, tab, { tab = it }, searching, query, { query = it }, focusAsked, { focusAsked = false }, zoom)
+                MessageBody(open, tab, { tab = it }, searching, query, { query = it }, focusAsked, { focusAsked = false }, zoom, bytes, stations, openStation) { text ->
+                    copy(open.message, text, R.string.modem_signalling_bytes_copied)
+                }
             }
         }
         if (!keyboard) {
@@ -503,14 +606,7 @@ internal fun SignallingPage(
                     opened = null
                     moveTo(view.message)
                 },
-                onCopy = {
-                    val text = copyText(context, view, view.shows(tab))
-                    if (copied(context, view.message.name, text)) {
-                        Toast.makeText(context, R.string.modem_copied, Toast.LENGTH_SHORT).show()
-                    } else {
-                        tooLong = LongCopy(view.message, text)
-                    }
-                },
+                onCopy = { copy(view.message, copyText(context, view, view.shows(tab), bytes.value, stations)) },
             )
         } else {
             Spacer(Modifier.height(8.dp))
@@ -597,15 +693,22 @@ private suspend fun decodeContents(message: L3Message, decode: (L3Message) -> As
     Decoded(if (header != null) "$header\n$fields" else fields, overview, carriers)
 }
 
-/** Clipboard text: the overview as text when it is shown, else the fields and bytes. */
-private fun copyText(context: android.content.Context, open: OpenMessage, showOverview: Boolean): String {
+/**
+ * Clipboard text: the overview as text when it is shown, else the fields, with the bytes if they are unfolded ([bytes])
+ * or there are no fields.
+ */
+private fun copyText(context: android.content.Context, open: OpenMessage, showOverview: Boolean, bytes: Boolean, stations: MessageStations?): String {
     val message = open.message
     val overview = open.decoded?.overview
     val carriers = open.decoded?.carriers
     if (showOverview) {
         return buildList {
             add(message.name)
-            message.facts.forEach { add(factText(context, it)) }
+            message.facts.forEach { fact ->
+                add(factText(context, fact))
+                val found = stations?.of(fact, message.at).orEmpty()
+                if (found.any { it != null }) fact.cells.forEachIndexed { index, cell -> add("  " + stationLine(context, fact, cell, found[index])) }
+            }
             if (overview != null) {
                 overviewLines(context, overview, message.at).forEach { (title, value) -> add("$title: $value") }
                 add(combosText(overview.lte, overview.endc, overview.nrca))
@@ -615,8 +718,9 @@ private fun copyText(context: android.content.Context, open: OpenMessage, showOv
     }
     // The bytes get their own "Bytes" heading (English, like the fields) so that, pasted, they don't read as the
     // last field's value.
-    val hex = hexDump(message.pdu)
-    return listOfNotNull(message.name, open.decoded?.text?.ifEmpty { null }, hex.ifEmpty { null }?.let { "Bytes\n$it" }).joinToString("\n\n")
+    val fields = open.decoded?.text?.ifEmpty { null }
+    val hex = if (bytes || fields == null) hexDump(message.pdu) else ""
+    return listOfNotNull(message.name, fields, hex.ifEmpty { null }?.let { "Bytes\n$it" }).joinToString("\n\n")
 }
 
 /**
@@ -749,10 +853,16 @@ private fun ColumnScope.MessageBody(
     focusAsked: Boolean,
     onFocused: () -> Unit,
     zoom: Stored<Float>,
+    bytes: Stored<Boolean>,
+    stations: MessageStations?,
+    onStation: ((FileMatch) -> Unit)?,
+    onCopyBytes: (String) -> Unit,
 ) {
     val colors = appColors
     val context = LocalContext.current
     val message = open.message
+    val own = remember(message, stations) { stations?.of(message) }
+    val found = remember(message, stations) { message.facts.map { stations?.of(it, message.at).orEmpty() } }
     val hex = remember(message) { hexDump(message.pdu) }
     val fields = open.decoded?.text
     val overview = open.decoded?.overview
@@ -767,10 +877,10 @@ private fun ColumnScope.MessageBody(
             null -> null
         },
         message.channel,
-        message.arfcn?.let { "${it} / PCI ${hideId(message.pci)}" },
+        message.arfcn?.let { "${it} / PCI ${hideId(message.pci)}" + own?.let { at -> " (${hideIdsIn(stationLabelHidingSite(at))})" }.orEmpty() },
         message.inside,
         message.detail,
-        "${message.pdu.size} B",
+        "${message.pdu.size}\u00A0B",
     )
     Text(facts.joinToString(" · "), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
     if (open.hasOverview) {
@@ -780,28 +890,36 @@ private fun ColumnScope.MessageBody(
         )
     }
     // Fields and bytes form one document so they share the sheet's height, one search and one zoom; it is drawn line
-    // by line, so even thousands of capability lines fit.
-    val bytesTitle = stringResource(R.string.modem_signalling_bytes)
+    // by line, so even thousands of capability lines fit. The bytes fold under their heading, unless there is nothing
+    // else to show: an undecoded message.
+    val bytesTitle = "${stringResource(R.string.modem_signalling_bytes)} · ${message.pdu.size}\u00A0B"
+    val unfolded by bytes.state.collectAsState()
+    val folds = !fields.isNullOrEmpty() && message.pdu.isNotEmpty()
     // SIP is flat text, one header per line: lines wrap rather than scroll sideways.
     val flat = message.layer == L3Layer.SIP
-    val doc = remember(fields, hex, bytesTitle, flat) {
+    val doc = remember(fields, hex, bytesTitle, flat, folds) {
         buildList {
             if (!fields.isNullOrEmpty()) {
                 fields.lineSequence().forEach { add(DocLine(it, flat = flat)) }
-                add(DocLine(""))
+                if (!folds) add(DocLine(""))
             }
-            add(DocLine(bytesTitle, heading = true))
+            add(DocLine(bytesTitle, heading = true, folds = folds))
             hex.lineSequence().forEach { add(DocLine(it)) }
         }
     }
-    val matches = remember(doc, query, finding) { if (finding) findMatches(doc, query) else emptyList() }
-    var current by remember(doc, query) { mutableIntStateOf(0) }
+    // Folded bytes are not searched. They come last, so folding them leaves the fields' matches numbered as they were.
+    val matches = remember(doc, query, finding, unfolded) {
+        if (!finding) return@remember emptyList()
+        findMatches(if (folds && !unfolded) doc.subList(0, doc.indexOfFirst { it.folds }) else doc, query)
+    }
+    var chosen by remember(doc, query) { mutableIntStateOf(0) }
+    val current = chosen.coerceIn(0, matches.lastIndex.coerceAtLeast(0))
     var reveal by remember { mutableIntStateOf(0) }
     // A lambda, not `::step` on a local function: such references compare equal whatever they capture, so Compose
     // would keep the first one (with no matches) and the arrows and Enter would do nothing.
     val step: (Int) -> Unit = { by ->
         if (matches.isNotEmpty()) {
-            current = (current + by).mod(matches.size)
+            chosen = (current + by).mod(matches.size)
             reveal++
         }
     }
@@ -815,11 +933,14 @@ private fun ColumnScope.MessageBody(
     ) { shownTab ->
         Column(Modifier.fillMaxWidth()) {
             if (open.shows(shownTab)) {
-                if (message.facts.isNotEmpty()) FactsOverview(message.facts.map { it to factTextHidingIds(context, it) })
+                // The capability lists scroll by themselves.
+                Column(if (overview == null) Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()) else Modifier) {
+                    if (message.facts.isNotEmpty()) FactsOverview(message.facts.map { it to factTextHidingIds(context, it) }, found, onStation)
+                    if (carriers != null) CarriersOverview(carriers, message.arfcn)
+                }
                 if (overview != null) CapabilityOverview(overview, message.at) { open.combos = it }
-                if (carriers != null) CarriersOverview(carriers, message.arfcn)
             } else {
-                FieldsPane(fields, finding, query, onQuery, focusAsked, onFocused, matches, current, reveal, step, doc, zoom)
+                FieldsPane(fields, finding, query, onQuery, focusAsked, onFocused, matches, current, reveal, step, doc, unfolded, bytes::set, if (hex.isNotEmpty()) ({ onCopyBytes(hex) }) else null, zoom)
             }
         }
     }
@@ -838,6 +959,9 @@ private fun ColumnScope.FieldsPane(
     reveal: Int,
     step: (Int) -> Unit,
     doc: List<DocLine>,
+    unfolded: Boolean,
+    onUnfold: (Boolean) -> Unit,
+    onCopyBytes: (() -> Unit)?,
     zoom: Stored<Float>,
 ) {
     val colors = appColors
@@ -881,7 +1005,9 @@ private fun ColumnScope.FieldsPane(
     } else if (fields.isEmpty()) {
         Text(stringResource(R.string.modem_signalling_raw), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp))
     }
-    MessageText(doc, zoom.value, zoom::set, matches, current, reveal, Modifier.weight(1f, fill = false).padding(horizontal = 16.dp))
+    // Nothing to show yet: only a folded heading.
+    if (fields == null && !unfolded) return
+    MessageText(doc, zoom.value, zoom::set, matches, current, reveal, unfolded, onUnfold, onCopyBytes, Modifier.weight(1f, fill = false).padding(horizontal = 16.dp))
 }
 
 /** [before] and [after] are null at the list's ends. The copy button drops its label when both labels don't fit. */
@@ -997,6 +1123,7 @@ private fun FilterRow(level: Int, title: String, count: Int, tick: Tick, expande
                     AppIcon(R.drawable.ic_chevron_up, Modifier.graphicsLayer { rotationZ = turn }, tint = colors.mutedForeground, size = 16.dp)
                 }
             }
+            val ink by animateColorAsState(if (tick == Tick.OFF) colors.mutedForeground else colors.foreground, tween(OPEN_MS, easing = OpenEase), label = "filter-row")
             Text(
                 title,
                 style = when (level) {
@@ -1004,7 +1131,7 @@ private fun FilterRow(level: Int, title: String, count: Int, tick: Tick, expande
                     1 -> if (expanded != null) AppType.smMedium else AppType.sm
                     else -> AppType.sm
                 },
-                color = if (tick == Tick.OFF) colors.mutedForeground else colors.foreground,
+                color = ink,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
             )
             if (count > 0) Text(count.toString(), style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground, modifier = Modifier.padding(start = 8.dp))
@@ -1013,6 +1140,84 @@ private fun FilterRow(level: Int, title: String, count: Int, tick: Tick, expande
             }
         }
         Hairline(colors.border.copy(alpha = colors.border.alpha * 0.5f), Modifier.padding(start = 16.dp + 24.dp * level.coerceAtMost(1)))
+    }
+}
+
+/** The filter's search of message kinds; [found] is how many it finds, null while it has no words. */
+@Composable
+private fun KindSearch(query: String, onQuery: (String) -> Unit, found: Int?, modifier: Modifier, onDone: () -> Unit) {
+    val colors = appColors
+    // The last count stays while it fades out.
+    val count = remember { intArrayOf(0) }
+    if (found != null) count[0] = found
+    AppTextField(
+        query, onQuery, stringResource(R.string.modem_filter_find), modifier.fillMaxWidth(),
+        icon = R.drawable.ic_search,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
+        keyboardActions = KeyboardActions(onSearch = { onDone() }),
+        textStyle = AppType.sm,
+        trailing = {
+            AnimatedVisibility(found != null, enter = fadeIn(OpenFade) + expandHorizontally(tween(OPEN_MS, easing = OpenEase)), exit = fadeOut(CloseFade) + shrinkHorizontally(tween(OPEN_MS, easing = OpenEase))) {
+                Text(
+                    count[0].toString(), style = AppType.xs.copy(fontFeatureSettings = "tnum"),
+                    color = if (count[0] == 0) colors.destructive else colors.mutedForeground, modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+            AnimatedVisibility(query.isNotEmpty(), enter = fadeIn(OpenFade) + expandHorizontally(tween(OPEN_MS, easing = OpenEase)), exit = fadeOut(CloseFade) + shrinkHorizontally(tween(OPEN_MS, easing = OpenEase))) {
+                Box(Modifier.padding(start = 4.dp).size(32.dp).pressable({ onQuery("") }, shape = CircleShape, pressedScale = 0.9f), contentAlignment = Alignment.Center) {
+                    AppIcon(R.drawable.ic_close, tint = colors.mutedForeground, size = 16.dp, description = stringResource(R.string.modem_signalling_clear))
+                }
+            }
+        },
+    )
+}
+
+/** The found kinds' common row: [tick] is theirs together, [only] whether nothing else is shown. */
+@Composable
+private fun FoundAllRow(tick: Tick, only: Boolean, modifier: Modifier, onTick: () -> Unit, onOnly: () -> Unit) {
+    val colors = appColors
+    Column(modifier) {
+        Row(
+            Modifier.fillMaxWidth().height(46.dp).pressable(onTick, shape = RectangleShape, pressedScale = 1f).padding(start = 16.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(R.string.modem_filter_found_all), style = AppType.smSemibold, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            val faded by animateFloatAsState(if (only) 0.4f else 1f, tween(OPEN_MS, easing = OpenEase), label = "found-only")
+            Text(
+                stringResource(R.string.modem_filter_only), style = AppType.smMedium, color = colors.primary, maxLines = 1,
+                modifier = Modifier.graphicsLayer { alpha = faded }.pressable(onOnly, enabled = !only, shape = RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+            Box(Modifier.size(44.dp).pressable(onTick, shape = CircleShape, pressedScale = 0.9f), contentAlignment = Alignment.Center) {
+                TickBox(tick == Tick.ON, partly = tick == Tick.SOME)
+            }
+        }
+        Hairline(colors.border.copy(alpha = colors.border.alpha * 0.5f), Modifier.padding(start = 16.dp))
+    }
+}
+
+/** A found kind: its name over its group and protocol or channel, which tell apart kinds of the same name. */
+@Composable
+private fun FoundRow(kind: L3Kind, count: Int, shown: Boolean, modifier: Modifier, onTick: () -> Unit) {
+    val colors = appColors
+    val ink by animateColorAsState(if (shown) colors.foreground else colors.mutedForeground, tween(OPEN_MS, easing = OpenEase), label = "found-row")
+    Column(modifier) {
+        Row(
+            Modifier.fillMaxWidth().height(52.dp).pressable(onTick, shape = RectangleShape, pressedScale = 1f).padding(start = 16.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(kind.name, style = AppType.sm, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    if (kind.sub.isEmpty()) kind.group.title else "${kind.group.title} · ${kind.sub}",
+                    style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (count > 0) Text(count.toString(), style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground, modifier = Modifier.padding(start = 8.dp))
+            Box(Modifier.size(44.dp).pressable(onTick, shape = CircleShape, pressedScale = 0.9f), contentAlignment = Alignment.Center) {
+                TickBox(shown)
+            }
+        }
+        Hairline(colors.border.copy(alpha = colors.border.alpha * 0.5f), Modifier.padding(start = 16.dp))
     }
 }
 
@@ -1204,8 +1409,11 @@ private fun LayerTag(layer: L3Layer) {
         L3Layer.LTE_ESM, L3Layer.NR_SM -> colors.emerald
         L3Layer.SIP -> colors.amber
         L3Layer.GSM_RR, L3Layer.GSM_RMAC, L3Layer.UMTS_RRC -> colors.mutedForeground
+        L3Layer.CDMA_1X, L3Layer.EVDO -> colors.amber
         L3Layer.GMM, L3Layer.GSM_MM -> colors.primary
         L3Layer.GSM_SM, L3Layer.GSM_CC, L3Layer.SMS, L3Layer.SS -> colors.emerald
+        L3Layer.LPP, L3Layer.ULP -> colors.primary
+        L3Layer.PC5_RRC -> colors.brandBlue
     }
     Box(Modifier.width(44.dp).height(26.dp).background(tint.copy(alpha = if (colors.isDark) 0.3f else 0.16f), RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) {
         Text(layer.label, style = AppType.px10.copy(fontWeight = FontWeight(700)), color = if (colors.isDark) colors.foreground else tint, maxLines = 1)
@@ -1232,7 +1440,12 @@ internal fun EventsPage(
     var kept by remember { mutableStateOf<KeptList<ModemEvent>?>(null) }
     val keep = kept?.takeIf { it.holds(momentEvents) }
     if (kept != null && keep == null) SideEffect { kept = null }
-    val events = keep?.list ?: momentEvents
+    // Frozen while a long screenshot scrolls so arriving events do not shift rows between captured frames.
+    val captured = longScreenshotTaken()
+    val frozen = remember { arrayOfNulls<List<ModemEvent>>(1) }
+    val liveEvents = keep?.list ?: momentEvents
+    if (!captured) frozen[0] = null else if (frozen[0] == null) frozen[0] = liveEvents
+    val events = frozen[0] ?: liveEvents
     val runs = remember(events) { secondRuns(events) }
     val markInk = colors.foreground.copy(alpha = if (colors.isDark) 0.11f else 0.07f)
     val rows: LazyListScope.() -> Unit = {
@@ -1248,7 +1461,9 @@ internal fun EventsPage(
             val run = if (newestLast) r else count - 1 - r
             val from = runs[run]
             val to = runs[run + 1]
-            stickyHeader(key = "s$from", contentType = "second") { SecondHeading(events[from].at, to - from) }
+            // Unpinned during a long screenshot so second headings do not stamp over rows at stitch seams.
+            if (captured) item(key = "s$from", contentType = "second") { SecondHeading(events[from].at, to - from) }
+            else stickyHeader(key = "s$from", contentType = "second") { SecondHeading(events[from].at, to - from) }
             items(to - from, key = { if (newestLast) from + it else to - 1 - it }, contentType = { "event" }) { i ->
                 val index = if (newestLast) from + i else to - 1 - i
                 val event = events[index]

@@ -16,10 +16,10 @@
  * says so in its "stats".
  *
  * Logs are handled by kind:
- *   - physical-layer logs are decoded here into per-carrier sums (diag_lte.h, diag_nr.h, diag_gsm.h; per-version
- *     layouts in diag_layouts.h), a call's RTP packets into its streams, RTCP into the round trip and RoHC packets
- *     into the header rate (diag_ims.h), all handed over as one JSON line per "stats" (diag_stats.h); the window is
- *     the time since the SIM's last "stats";
+ *   - physical-layer logs are decoded here into per-carrier sums (diag_lte.h, diag_nr.h, diag_wcdma.h, diag_gsm.h,
+ *     diag_nbiot.h; per-version layouts in diag_layouts.h), a call's RTP packets into its streams, RTCP into the round
+ *     trip and RoHC packets into the header rate (diag_ims.h), all handed over as one JSON line per "stats"
+ *     (diag_stats.h); the window is the time since the SIM's last "stats";
  *   - signalling, random access and capability logs are kept as they came (diag_keep.h) and handed over raw: the app
  *     names and decodes them without root;
  *   - while the app requests it, every log and event also goes into the raw stream as it came, with the modem asked
@@ -56,7 +56,7 @@
 #include "efira_socket.h"
 
 /* The app checks the version and replaces a helper of another build with its own. */
-#define HELPER_VERSION "efira-88"
+#define HELPER_VERSION "efira-125"
 /* The socket name; "-name <abstract name>" overrides it, so two helper builds can run on one phone. */
 static const char *socket_name = "efira_diag";
 #define WATCHDOG_MS 15000             /* the app asks about once a second; after this much silence the helper exits */
@@ -102,34 +102,44 @@ static struct source sources[SOURCES] = { [SOC] = { .processor = DIAG_PROC_MSM }
  * random access, capability and combination logs are kept as they came for the app (diag_keep.h); the layer counters
  * give throughput by layer. */
 static uint16_t CODES[] = {
-    /* IMS: RoHC compressed and decompressed packets, every RTP and RTCP packet of a call (diag_ims.h), SIP messages */
-    0x1361, 0x1362, 0x1568, 0x156A, 0x156E,
-    /* WCDMA: RRC signalling */
-    0x412F,
-    /* GSM: burst metrics, TxLev and TA, speech frames, RR signalling, the dedicated channel, RLT, SACCH, C1/C2 */
-    0x506C, 0x5076, 0x5079, 0x512F, 0x5135, 0x5139, 0x513A, 0x51FC,
+    /* CDMA2000 1xRTT and 1xEV-DO: OTA signalling, FER, power control, EV-DO air link / power / state / pilots / debug,
+     * 1x active set and Srch TNG searcher/demod subpackets */
+    0x1004, 0x1005, 0x1006, 0x1007, 0x1008, 0x100E, 0x102C, 0x1068, 0x1069, 0x1076,
+    0x1077, 0x1078, 0x1079, 0x107C, 0x107E, 0x108B, 0x1093, 0x1183, 0x119B, 0x119D,
+    /* IMS: RoHC compressed and decompressed packets, every RTP and RTCP packet of a call (diag_ims.h), SIP messages,
+     * CGPS positioning TX/RX (LPP / SUPL ULP), RTP loss and voice service headers (speech bytes stripped in raw_keep). */
+    0x1361, 0x1362, 0x1386, 0x1387, 0x1568, 0x1569, 0x156A, 0x156E, 0x1914, 0x1915,
+    /* WCDMA: cell reselection, power control, PRACH, BLER, RRC state and cell id, RRC signalling, RLC AM, RACH,
+     * AGC, PN search, active set, HSDPA, HSUPA */
+    0x4005, 0x4023, 0x410D, 0x4116, 0x4125, 0x4127, 0x412F, 0x4138, 0x414A, 0x4160, 0x4176, 0x4179, 0x41AC,
+    0x421C, 0x4222, 0x4342, 0x4344, 0x4345,
+    /* GSM: burst metrics, TxLev and TA, speech frames, TX burst metrics, RR signalling/cell info/DSC, the dedicated channel, RLT, SACCH, C1/C2 */
+    0x506C, 0x5076, 0x5079, 0x5088, 0x512F, 0x5134, 0x5135, 0x5138, 0x5139, 0x513A, 0x51FC,
     /* GPRS: MAC and SM/GMM signalling, the air interface, power control, TBFs, bursts and blocks by timeslot */
-    0x5226, 0x5228, 0x5229, 0x522A, 0x522B, 0x5230, 0x5231, 0x5234, 0x5245, 0x5246,
+    0x5202, 0x520A, 0x5226, 0x5228, 0x5229, 0x522A, 0x522B, 0x5230, 0x5231, 0x5234, 0x5245, 0x5246,
     0x5247, 0x5248, 0x5249, 0x524D, 0x524E, 0x524F, 0x5250, 0x5251, 0x5252, 0x5253,
     /* the same for a dual-SIM modem's second GSM stack, 0xA00 higher (dsds_twin) */
-    0x5A6C, 0x5A76, 0x5A79, 0x5B2F, 0x5B35, 0x5B39, 0x5B3A, 0x5BFC, 0x5C26, 0x5C28,
+    0x5A6C, 0x5A76, 0x5A79, 0x5A88, 0x5B2F, 0x5B34, 0x5B35, 0x5B38, 0x5B39, 0x5B3A, 0x5BFC, 0x5C26, 0x5C28,
     0x5C29, 0x5C2A, 0x5C2B, 0x5C30, 0x5C31, 0x5C34, 0x5C45, 0x5C46, 0x5C47, 0x5C48,
     0x5C49, 0x5C4D, 0x5C4E, 0x5C4F, 0x5C50, 0x5C51, 0x5C52, 0x5C53,
-    /* UMTS: NAS signalling */
-    0x713A,
+    /* UMTS: signalling and vocoder frame headers (speech stripped in raw_keep) */
+    0x713A, 0x7143, 0x7144,
     /* its second-stack twin */
     0x7B3A,
     /* LTE above the physical layer: MAC random access, RLC and PDCP counters, RRC, combinations, NAS */
-    0xB061, 0xB062, 0xB087, 0xB097, 0xB0A4, 0xB0B4, 0xB0C0, 0xB0C1, 0xB0CD, 0xB0E2,
-    0xB0E3, 0xB0EC, 0xB0ED,
+    0xB061, 0xB062, 0xB087, 0xB097, 0xB0A4, 0xB0B4, 0xB0C0, 0xB0C1, 0xB0CD, 0xB0E0,
+    0xB0E1, 0xB0E2, 0xB0E3, 0xB0EA, 0xB0EB, 0xB0EC, 0xB0ED, 0xB0EE,
     /* LTE physical layer: cell search, demapper, PDSCH, PUSCH and its power, the uplink's common configuration, random
      * access, CSF, measurements, carriers */
     0xB115, 0xB126, 0xB139, 0xB14D, 0xB14E, 0xB164, 0xB167, 0xB168, 0xB169, 0xB16A,
     0xB16D, 0xB16E, 0xB173, 0xB179, 0xB184, 0xB193,
+    /* NB-IoT (Cat-NB1/NB2): random access, NPDCCH DCI, NPUSCH TX, NPDSCH stat, system info, reselection, measurements, NPBCH */
+    0xB240, 0xB241, 0xB242, 0xB243, 0xB244, 0xB245, 0xB246, 0xB24B, 0xB24C, 0xB24D,
+    0xB24E, 0xB250,
     /* NR: NAS, RRC, combinations, PDCP and RLC counters, MAC, random access, the physical layer */
     0xB800, 0xB801, 0xB80A, 0xB80B, 0xB821, 0xB823, 0xB825, 0xB826, 0xB842, 0xB84D,
-    0xB860, 0xB868, 0xB883, 0xB884, 0xB887, 0xB889, 0xB88A, 0xB8A7, 0xB8D2, 0xB8D8,
-    0xB8DD,
+    0xB860, 0xB868, 0xB883, 0xB884, 0xB887, 0xB889, 0xB88A,
+    0xB8A7, 0xB8D2, 0xB8D8, 0xB8DD,
     /* NR measurements */
     0xB96A, 0xB975, 0xB97F,
 };
@@ -157,6 +167,7 @@ static long now_ms(void) {
 
 static int write_all(int fd, const char *s, size_t n);
 static void decode_locked(int sub, int tagged, const uint8_t *ptr, int len);
+static void unwrap_1ffb(int sub, const uint8_t *p, int n);
 static void stream_keep(int kind, int sim_number, const uint8_t *p, int n);   /* diag_raw.h */
 static void stream_resubscribe(const struct source *s, int on);
 
@@ -221,10 +232,115 @@ static const char *modem_diag_word(void) {
 static uint32_t raws_listed[LISTED_MOST][3];
 static int raws_listed_n = -1;
 
+static size_t sip_cap_raws_json(char *out, size_t cap);
+static int sip_cap_is_active(void);
+
 #include "diag_md.h"       /* an external modem, read in memory-device mode */
 #include "diag_keep.h"     /* the logs handed over as they came */
+#include "sip_cap.h"       /* userspace IMS SIP capture (AF_PACKET + NETLINK_XFRM) */
 #include "diag_lte.h"
 #include "diag_nr.h"
+
+static struct sip_cap sip_cap;
+static pthread_mutex_t sip_lock = PTHREAD_MUTEX_INITIALIZER;
+static int modem_sip_seen;          /* 0x156E came from the modem itself: drop packet-captured SIP */
+static int sip_only;                /* no DIAG or QRTR, staying alive for userspace SIP capture alone */
+static int sip_wake[2] = { -1, -1 };
+static pthread_t sip_tid;
+static int sip_thread_on;
+
+static int sip_cap_is_active(void) {
+    pthread_mutex_lock(&sip_lock);
+    int on = sip_cap.active;
+    pthread_mutex_unlock(&sip_lock);
+    return on;
+}
+
+static size_t sip_cap_raws_json(char *out, size_t cap) {
+    pthread_mutex_lock(&sip_lock);
+    size_t n = sip_cap_put_json(&sip_cap, out, cap);
+    pthread_mutex_unlock(&sip_lock);
+    return n;
+}
+
+static void sip_on_msg(int uplink, const uint8_t *msg, int len) {
+    uint8_t pkt[L3_MAX];
+    int kept = len > L3_MAX - 16 ? L3_MAX - 16 : len;
+    memset(pkt, 0, 16);
+    pkt[0] = 1;
+    pkt[1] = (uint8_t)(uplink ? 1 : 0);
+    pkt[4] = pkt[6] = (uint8_t)(kept & 0xff);
+    pkt[5] = pkt[7] = (uint8_t)((kept >> 8) & 0xff);
+    memcpy(pkt + 16, msg, (size_t)kept);
+    pthread_mutex_lock(&lock);
+    if (!draining && !modem_sip_seen) l3_keep(0x156E, 1, pkt, 16 + kept);
+    pthread_mutex_unlock(&lock);
+}
+
+#ifdef __linux__
+static void *sip_cap_loop(void *arg) {
+    (void)arg;
+    prctl(PR_SET_NAME, "efira-diagd-sip", 0, 0, 0);
+    for (;;) {
+        struct pollfd pf[3];
+        int np = 0, pkt_i = -1, xfrm_i = -1;
+        pf[np++] = (struct pollfd){ .fd = sip_wake[0], .events = POLLIN };
+        if (sip_cap.pkt_fd >= 0) { pkt_i = np; pf[np++] = (struct pollfd){ .fd = sip_cap.pkt_fd, .events = POLLIN }; }
+        if (sip_cap.xfrm_fd >= 0) { xfrm_i = np; pf[np++] = (struct pollfd){ .fd = sip_cap.xfrm_fd, .events = POLLIN }; }
+        if (poll(pf, (nfds_t)np, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pf[0].revents & (POLLIN | POLLHUP | POLLERR)) break;
+        pthread_mutex_lock(&sip_lock);
+        if (xfrm_i >= 0 && (pf[xfrm_i].revents & (POLLIN | POLLERR))) sip_cap_on_xfrm(&sip_cap);
+        if (pkt_i >= 0 && (pf[pkt_i].revents & POLLIN)) sip_cap_on_pkt(&sip_cap);
+        pthread_mutex_unlock(&sip_lock);
+    }
+    return NULL;
+}
+
+static int sip_cap_start(void) {
+    pthread_mutex_lock(&sip_lock);
+    int ok = sip_cap_open(&sip_cap, sip_on_msg);
+    pthread_mutex_unlock(&sip_lock);
+    if (!ok) return 0;
+    if (pipe2(sip_wake, O_NONBLOCK | O_CLOEXEC) < 0) {
+        pthread_mutex_lock(&sip_lock);
+        sip_cap_close(&sip_cap);
+        pthread_mutex_unlock(&sip_lock);
+        return 0;
+    }
+    if (pthread_create(&sip_tid, NULL, sip_cap_loop, NULL) != 0) {
+        close(sip_wake[0]); close(sip_wake[1]);
+        sip_wake[0] = sip_wake[1] = -1;
+        pthread_mutex_lock(&sip_lock);
+        sip_cap_close(&sip_cap);
+        pthread_mutex_unlock(&sip_lock);
+        return 0;
+    }
+    sip_thread_on = 1;
+    return 1;
+}
+
+static void sip_cap_stop(void) {
+    if (sip_thread_on) {
+        char b = 1;
+        if (write(sip_wake[1], &b, 1) < 0) { /* wake */ }
+        pthread_join(sip_tid, NULL);
+        close(sip_wake[0]);
+        close(sip_wake[1]);
+        sip_wake[0] = sip_wake[1] = -1;
+        sip_thread_on = 0;
+    }
+    pthread_mutex_lock(&sip_lock);
+    sip_cap_close(&sip_cap);
+    pthread_mutex_unlock(&sip_lock);
+}
+#else
+static int sip_cap_start(void) { return 0; }
+static void sip_cap_stop(void) {}
+#endif
 
 /* ── Throughput by layer ─────────────────────────────────────────
  * RLC and PDCP statistics logs count each radio bearer's bytes since setup; a bearer's growth between two logs is its
@@ -259,6 +375,9 @@ static void layer_add(int layer, int rb, uint32_t value) {
 static void layer_log(uint16_t code, const uint8_t *p, int n) { layer_read(code, p, n, layer_add); }
 
 #include "diag_gsm.h"
+#include "diag_wcdma.h"
+#include "diag_nbiot.h"
+#include "diag_cdma.h"
 
 /* ── A log, to its reader ──────────────────────────────────────────────────────────────────────────────────── */
 
@@ -271,11 +390,66 @@ static void layer_log(uint16_t code, const uint8_t *p, int n) { layer_read(code,
 static int dsds_twin(uint16_t c) { return (c >= 0x5A00 && c < 0x6000) || (c >= 0x7B00 && c < 0x7F00); }
 static uint32_t dsds_logs;              /* count, for the stats */
 
-/* Logs with their own reader (diag_lte.h, diag_nr.h); the others are dispatched in decode_locked. */
+/* Whether the phone is on an LTE cell, by its EMM state and substate (TS 24.301, 5.1.3.2). "No cell available" and
+ * "PLMN search" (deregistered also "attach needed") begin a loss; a procedure with the network or normal service ends
+ * it. A PLMN search alternates with "limited service" and "update needed", so these leave it as it was. */
+static void lte_service(int state, int substate) {
+    enum { DEREGISTERED = 1, REGISTERING, REGISTERED, UPDATING, REQUESTING };
+    if (state == DEREGISTERED) {
+        if (substate >= 1 && substate <= 3) S->nas.lte_lost = 1;
+        else if (substate == 4 || substate == 5) S->nas.lte_lost = 0;
+    } else if (state == REGISTERED) {
+        if (substate == 3 || substate == 4) S->nas.lte_lost = 1;
+        else if (substate == 0) S->nas.lte_lost = 0;
+    } else if (state == REGISTERING || state == UPDATING || state == REQUESTING) {
+        S->nas.lte_lost = 0;
+    }
+}
+
+/* Compact non-identifying NAS/CM state logs (no TMSI, GUTI, PLMN, TAC or LAC). */
+static void nas_log(uint16_t code, const uint8_t *p, int n) {
+    if (code == 0xB0EE && n >= 4 && (p[0] == 1 || p[0] == 2)) {
+        S->nas.has_emm = 1;
+        S->nas.emm_state = p[1];
+        S->nas.emm_substate = (int)le16(p + 2);
+        lte_service(S->nas.emm_state, S->nas.emm_substate);
+    } else if (code == 0x184E && n >= 10 && p[9] >= 1) {
+        /* Stack 0 srv_status and srv_domain (+8): v1/v2 at 35/43, v4 at 400/408, v5–v7 at 412/420, v8 at 391/399. */
+        int off = 0;
+        switch (p[0]) {
+        case 1: case 2: off = 35; break;
+        case 4: off = 400; break;
+        case 5: case 6: case 7: off = 412; break;
+        case 8: off = 391; break;
+        }
+        if (off && n >= off + 12) {
+            S->nas.has_cm = 1;
+            S->nas.cm_srv_status = (int)le32(p + off);
+            S->nas.cm_srv_domain = (int)le32(p + off + 8);
+        }
+    } else if (code == 0xB0E5 && n >= 12 && p[0] == 1) {
+        /* Passive LTE NAS ESM Bearer Context Info (v1). */
+        S->esm_bearer.has = 1;
+        S->esm_bearer.ctx_type = p[1];
+        S->esm_bearer.bid = p[2];
+        S->esm_bearer.state = p[3];
+        S->esm_bearer.rbid = p[9];
+        S->esm_bearer.has_qci = p[10] == 1;
+        S->esm_bearer.qci = p[11];
+        S->esm_bearer.at = now_ms();
+    }
+}
+
+/* Logs with their own reader (diag_lte.h, diag_nr.h); the others are dispatched in decode_locked.
+ * 0xB17F (serving cell measurement and S-criterion evaluation) is not read: the modem also writes it for each cell a
+ * cell selection or PLMN search evaluates (TS 36.304 5.2.3), so it cannot name the serving cell; when camped it repeats
+ * 0xB193. */
 static const struct { uint16_t code; void (*read)(const uint8_t *payload, int n); } READERS[] = {
     { 0xB173, b173 }, { 0xB139, b139 }, { 0xB16E, b16e }, { 0xB16D, b16d }, { 0xB126, b126 }, { 0xB14D, b14d },
-    { 0xB14E, b14e }, { 0xB115, b115 }, { 0xB164, b164 }, { 0xB184, b184 }, { 0xB193, b193 }, { 0xB168, b168 }, { 0xB179, b179 },
-    { 0xB883, b883 }, { 0xB884, b884 }, { 0xB8D2, b8d2 }, { 0xB887, b887 }, { 0xB825, b825 }, { 0xB823, b823 },
+    { 0xB14E, b14e }, { 0xB115, b115 }, { 0xB164, b164 }, { 0xB180, b180 }, { 0xB181, b181 },
+    { 0xB184, b184 }, { 0xB193, b193 }, { 0xB168, b168 }, { 0xB179, b179 },
+    { 0xB192, b192 }, { 0xB195, b195 }, { 0xB19E, b19e }, { 0xB18F, b18f }, { 0xB197, b197 },   /* not subscribed: in raw logs only */
+    { 0xB883, b883 }, { 0xB884, b884 }, { 0xB8C9, b8c9 }, { 0xB8D2, b8d2 }, { 0xB887, b887 }, { 0xB825, b825 }, { 0xB823, b823 },
     { 0xB97F, b97f }, { 0xB975, b975 }, { 0xB8D8, b8d8 }, { 0xB8DD, b8dd }, { 0xB96A, b96a }, { 0xB8A7, b8a7 }, { 0xB88A, b88a },
 };
 
@@ -315,8 +489,10 @@ static void sub_seen(int tagged, int sub, uint16_t code) {
 
 /* Dispatches a log to its reader by kind. */
 static void read_log(uint16_t code, int sub, const uint8_t *ptr, const uint8_t *payload, int size) {
-    if (l3_code(code)) l3_keep(code, sub, payload, size);
-    else if (cb_code(code)) cb_keep(code, sub, payload, size);
+    if (code == 0x156E) modem_sip_seen = 1;
+    if (l3_code(code)) {
+        if (nas_keep(code, sub, payload, size)) l3_keep(code, sub, payload, size);
+    } else if (cb_code(code)) cb_keep(code, sub, payload, size);
     for (size_t i = 0; i < sizeof READERS / sizeof READERS[0]; i++)
         if (READERS[i].code == code) { READERS[i].read(payload, size); return; }
     if (code == 0xB087 || code == 0xB097 || code == 0xB0A4 || code == 0xB842 || code == 0xB84D || code == 0xB860 || code == 0xB868)
@@ -324,9 +500,25 @@ static void read_log(uint16_t code, int sub, const uint8_t *ptr, const uint8_t *
     else if (code == RTP_LOG) rtp_log(le_bytes(ptr + 4, 8), payload, size);
     else if (code == RTCP_LOG) rtcp_log(payload, size);
     else if (code == ROHC_UP_LOG || code == ROHC_DOWN_LOG) rohc_log(code == ROHC_UP_LOG, payload, size);
-    else if (code == 0x5231 || code == 0x5234 || (code >= 0x5228 && code <= 0x522B) || (code >= 0x524D && code <= 0x5253)) gprs_log(code, payload, size);
-    else if (code == 0x506C || code == 0x5135 || code == 0x5076 || code == 0x5139 || code == 0x513A || code == 0x5079 || code == 0x51FC ||
-             (code >= 0x5245 && code <= 0x5249)) gsm_log(code, payload, size);
+    else if (code == 0x1914 || code == 0x1915) vocoder_log(code == 0x1914, payload, size);
+    else if (code == 0x7143 || code == 0x7144) umts_vocoder_log(code == 0x7144, payload, size);
+    else if (code == 0x1569) rtp_loss_log(payload, size);
+    else if (code == 0x1FFB) unwrap_1ffb(sub, payload, size);
+    else if (code == 0xB0E5 || code == 0xB0EE || code == 0x184E)
+        nas_log(code, payload, size);
+    else if (code == 0x5202 || code == 0x520A || code == 0x5211 || code == 0x5231 || code == 0x5234 || (code >= 0x5228 && code <= 0x522B) || (code >= 0x524D && code <= 0x5253)) gprs_log(code, payload, size);
+    else if (code == 0x506C || code == 0x5071 || code == 0x5072 || code == 0x5076 || code == 0x5079 || code == 0x5088 ||
+             code == 0x5134 || code == 0x5135 || code == 0x5138 || code == 0x5139 || code == 0x513A ||
+             code == 0x513C || code == 0x51FC || (code >= 0x5245 && code <= 0x5249)) gsm_log(code, payload, size);
+    else if (code == 0x4005 || code == 0x4023 || code == 0x410C || code == 0x410D || code == 0x4110 || code == 0x4111 ||
+             code == 0x4116 || code == 0x4125 || code == 0x4127 || code == 0x4138 || code == 0x414A || code == 0x4160 ||
+             code == 0x4176 || code == 0x4179 || code == 0x41AC || code == 0x421C || code == 0x4222 || code == 0x4342 ||
+             code == 0x4344 || code == 0x4345) wcdma_log(code, payload, size);
+    else if ((code >= 0xB240 && code <= 0xB246) || (code >= 0xB24B && code <= 0xB24E) || code == 0xB250)
+        nbiot_log(code, payload, size);
+    else if (code == 0x100E || code == 0x102C || code == 0x1068 || code == 0x1069 || code == 0x107E ||
+             code == 0x108B || code == 0x1093 || code == 0x1183 || code == 0x119B || code == 0x119D)
+        cdma_log(code, payload, size);
 }
 
 /* Passes a log of SIM [sub] to the readers; [tagged]: the SIM came from the modem (the header in front), not the
@@ -421,6 +613,17 @@ static int EVENT_IDS[] = { 564, 1105, 1129, 1611, 1612, 1638, 1995, 2141, 2201, 
 #define NEVENTS ((int)(sizeof EVENT_IDS / sizeof EVENT_IDS[0]))
 #define DIAG_EVENT_CODE 0x9300
 
+static int event_wanted(uint16_t id) {
+    int lo = 0, hi = NEVENTS - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (EVENT_IDS[mid] == (int)id) return 1;
+        if (EVENT_IDS[mid] < (int)id) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return 0;
+}
+
 /* Whether an event starts at [at] and fills the packet to its end; sets where its payload is. */
 static int event_fits(const uint8_t *p, int len, int at, int *pa, int *pn) {
     if (at + 10 > len) return 0;
@@ -435,17 +638,51 @@ static int event_fits(const uint8_t *p, int len, int at, int *pa, int *pn) {
     return 1;
 }
 
+/* Puts event [id] of SIM [sub] (payload [pn] bytes at [pl]) in the signalling ring and the call's codec state. Called
+ * with the lock held. */
+static void event_ring_locked(int sub, uint16_t id, const uint8_t *pl, int pn) {
+    uint8_t buf[2 + 256];
+    buf[0] = (uint8_t)(id & 0xFF);
+    buf[1] = (uint8_t)(id >> 8);
+    memcpy(buf + 2, pl, (size_t)pn);
+    l3_keep(DIAG_EVENT_CODE, sub, buf, 2 + pn);
+    ims_event(sub - 1, id, pl, pn);
+}
+
+/* An event report of the modem's own came (DCI or the memory-device session): 0x1FFB logs then repeat them. */
+static int events_own;
+
 /* Keeps an event of SIM [sub] ([len] bytes at [event], as DCI gives one; payload [pn] bytes at [pa]) in the raw
  * stream, the signalling ring and the call's codec state. Called with the lock held. */
 static void event_keep_locked(int sub, const uint8_t *event, int len, int pa, int pn) {
     stream_keep(0x60, sub, event, len);
-    uint8_t buf[2 + 256];
-    uint16_t id = (uint16_t)(le16(event) & 0x0FFF);
-    buf[0] = (uint8_t)(id & 0xFF);
-    buf[1] = (uint8_t)(id >> 8);
-    memcpy(buf + 2, event + pa, (size_t)pn);
-    l3_keep(DIAG_EVENT_CODE, sub, buf, 2 + pn);
-    ims_event(sub - 1, id, event + pa, pn);
+    events_own = 1;
+    event_ring_locked(sub, (uint16_t)(le16(event) & 0x0FFF), event + pa, pn);
+}
+
+/* Unwraps 0x1FFB, event reports packed in a log: [u16 length][records]. A record: [u16 word: id in bits 0..11,
+ * payload size in bits 13..14 (3: a length byte follows the time stamp), bit 15 set when the time stamp is 2 bytes,
+ * else 8][time stamp][payload]. Wanted ids go to the signalling ring; neither it nor the codec state reads the stamp,
+ * and the log itself is already in the raw stream. Skipped once the modem's own event reports come. */
+static void unwrap_1ffb(int sub, const uint8_t *p, int n) {
+    if (n < 4 || events_own) return;
+    int end = 2 + (int)le16(p);
+    if (end > n) return;
+    for (int at = 2; at + 2 <= end;) {
+        unsigned word = le16(p + at);
+        int sz_code = (word >> 13) & 3;
+        int from = at + 2 + ((word >> 15) & 1 ? 2 : 8), lead = 0, pn = sz_code;
+        if (from > end) break;
+        if (sz_code == 3) {
+            if (from >= end) break;
+            pn = p[from];
+            lead = 1;
+        }
+        if (from + lead + pn > end) break;
+        uint16_t id = (uint16_t)(word & 0x0FFF);
+        if (event_wanted(id)) event_ring_locked(sub, id, p + from + lead, pn);
+        at = from + lead + pn;
+    }
 }
 
 static void event_from(int src, const uint8_t *ptr, int len) {
@@ -829,7 +1066,7 @@ static void diag_stop(void) {
  * with every resubscription, since a modem may join late (one restarting at boot). */
 #define PROBE_AFTER_MS 1000
 static void modem_probe(void) {
-    if (!dci_send || md_only || qrtr.on || modem_diag == MODEM_JOINED) return;
+    if (!dci_send || md_only || qrtr.on || sip_only || modem_diag == MODEM_JOINED) return;
     n_probes++;
     probe_ms = now_ms();
     probe_dci[0] = modem_on(DIAG_PROC_MSM);
@@ -860,17 +1097,21 @@ static int say(int fd, const char *text) { return write_all(fd, text, strlen(tex
 /* The "stats" of a helper that reads no log: its version, why it reads none, whether a fresh helper might ("retry"),
  * and where its commands go. "raws" answers the same, so the app's debug archive has it. */
 static int say_commands_only(int fd) {
-    char text[2048];
+    char text[2560];
     size_t n = (size_t)snprintf(text, sizeof text, "{\"ok\":true,\"version\":\"" HELPER_VERSION "\",\"no_logs\":\"%s\",\"retry\":%s,\"md_mode\":\"%s\",",
                                 logs_off[0] ? logs_off : "no DCI client", logs_never ? "false" : "true", md_mode);
     n += qrtr_put(text + n, sizeof text - n - 3);
+    if (n + 256 < sizeof text) {
+        text[n++] = ',';
+        n += sip_cap_raws_json(text + n, sizeof text - n - 3);
+    }
     n += (size_t)snprintf(text + n, sizeof text - n, "}\n");
     return write_all(fd, text, n);
 }
 
 static int say_stats(int fd, const char *line) {
-    static char text[16384];
-    if (qrtr.on) return say_commands_only(fd);
+    static char text[49152];
+    if (qrtr.on || sip_only) return say_commands_only(fd);
     const char *which = after(line, "\"sim\":");
     int n = write_stats(text, sizeof text, which ? atoi(which) : 1);
     return n < 0 ? -1 : write_all(fd, text, (size_t)n);
@@ -886,7 +1127,7 @@ static int say_modem_restart(int fd, const char *line) { (void)line; return writ
  * DCI) and the modem's (commands, DCI commands) show whether the two ever met. */
 static int say_raws(int fd, const char *line) {
     (void)line;
-    if (qrtr.on) return say_commands_only(fd);
+    if (qrtr.on || sip_only) return say_commands_only(fd);
     struct qrtr_server listed[LISTED_MOST];
     int n = qrtr_lookup(QRTR_DIAG, QRTR_MODEM * QRTR_CHANNELS + QRTR_COMMANDS, listed, LISTED_MOST);
     pthread_mutex_lock(&lock);
@@ -1025,7 +1266,11 @@ static void session_refused(void) {
     md_refused = 0;
     snprintf(said, sizeof said, "%s", md_state);
     pthread_mutex_unlock(&lock);
-    if (!refused || !md_only || !commands_only()) return;
+    if (!refused || !md_only) return;
+    if (!commands_only()) {
+        if (!sip_cap_is_active()) return;
+        sip_only = 1;
+    }
     md_finish();
     md_only = 0;
     md_want = -1;
@@ -1086,8 +1331,16 @@ int main(int argc, char **argv) {
         return 1;
     }
     /* No DCI client: the helper's own memory-device session; where none can be had but the modem's DIAG service is on
-     * QRTR, commands alone, no logs. */
-    if (!modem_open() && !session_alone(md_arg) && !commands_only()) return 1;
+     * QRTR, commands alone, no logs. On phones with userspace IMS (secims), keep running for SIP capture even when no
+     * DIAG or QRTR path is open yet. */
+    const int want_sip = sip_cap_wanted();
+    if (!modem_open() && !session_alone(md_arg) && !commands_only()) {
+        if (!want_sip || !sip_cap_start()) return 1;
+        memset(&diag, 0, sizeof diag);
+        dci_send = NULL;
+        logs_never = 0;
+        sip_only = 1;
+    }
 
     for (int i = 0; i < SIMS; i++) sims[i].window_start = now_ms();
     /* Which modem is read in MD mode (see md_start); while another process holds that session, DCI only, with MD
@@ -1100,9 +1353,11 @@ int main(int argc, char **argv) {
     else md_want = atoi(md_arg);
     if (md_arg && (!strcmp(md_arg, "auto") || !strcmp(md_arg, "off"))) snprintf(md_mode, sizeof md_mode, "%s", md_arg);
     else if (md_arg && strcmp(md_arg, "external")) snprintf(md_mode, sizeof md_mode, "%d", md_want);
-    if (qrtr.on) md_want = -1;      /* no log is read this way either */
+    if (qrtr.on || sip_only) md_want = -1;      /* no log is read this way either */
     if (md_only && md_want < 0) md_want = DIAG_PROC_MSM;   /* the session is the only way: the SoC's modem */
     if (md_want >= 0) md_start(md_want);
+    /* Start packet SIP capture after the initial MD fork so the child never inherits its thread or sockets. */
+    if (want_sip && !sip_only) sip_cap_start();
 
     long last_request = now_ms();
     const long started = last_request;
@@ -1139,10 +1394,11 @@ int main(int argc, char **argv) {
         if (app.fd >= 0 && (wait[1].revents & (POLLIN | POLLHUP | POLLERR))) client_read(&app, &last_request);
     }
 
+    sip_cap_stop();
     md_finish();   /* modem back to USB mode; first, so the stream going off sends its child no masks */
     stream_set(0);
     if (qrtr.on) qrtr_lost();
-    else if (!md_only) diag_stop();
+    else if (!md_only && !sip_only) diag_stop();
     if (app.fd >= 0) close(app.fd);
     close(listener);
     return 0;

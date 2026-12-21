@@ -1,4 +1,5 @@
-Network names added from Wikipedia (assets/plmn.tsv, from tools/plmn_wikipedia.tsv)
+Network names added from Wikipedia (assets/plmn.tsv, from tools/plmn_wikipedia.tsv) and the choice of the operators in
+assets/network_looks.tsv
 
 Source: the English Wikipedia lists of mobile network codes, by Wikipedia contributors:
   https://en.wikipedia.org/wiki/Mobile_network_codes_in_ITU_region_2xx_(Europe)

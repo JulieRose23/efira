@@ -9,8 +9,8 @@ static const char *const MOD_NAMES[UL_MODS] = { "BPSK", "QPSK", "16QAM", "64QAM"
 static const char *const TX_MODE_NAMES[] = { "SISO", "SMSL", "SMDL" };
 /* Keys of a carrier's levels; per-receiver values go under the same key plus "_rx". */
 static const char *const LTE_LEVEL_NAMES[LTE_LEVELS] = { "rsrp", "rsrq", "sinr" };
-static const char *const NR_LEVEL_NAMES[NR_LEVELS] = { "rsrp", "rsrp_last", "beam_rsrp", "rsrq", "sinr", "csinr", "bsinr" };
-static const int NR_RX_LEVEL_OF[NR_RX_LEVELS] = { [NR_RX_RSRP] = NR_RSRP, [NR_RX_SINR] = NR_SINR, [NR_RX_CSINR] = NR_CSINR };
+static const char *const NR_LEVEL_NAMES[NR_LEVELS] = { "rsrp", "rsrp_last", "beam_rsrp", "rsrq", "sinr", "csinr", "bsinr", "rssi" };
+static const int NR_RX_LEVEL_OF[NR_RX_LEVELS] = { [NR_RX_RSRP] = NR_RSRP, [NR_RX_SINR] = NR_SINR, [NR_RX_CSINR] = NR_CSINR, [NR_RX_RSSI] = NR_RSSI };
 
 /* ── Writing ───────────────────────────────────────────────────────────────────────────────────────────────── */
 
@@ -82,17 +82,20 @@ static void put_level(struct out *o, const char *name, struct held *h, struct me
     if (v) put(o, ",\"%s\":%.2f", name, *v);
 }
 
-/* ,"name_rx":[a,b,null,null]: the same per receiver; omitted when no receiver has a value. */
-static void put_level_rx(struct out *o, const char *name, struct held *h, const struct mean *m, struct cell cell, long now) {
+/* ,"name_rx":[a,b,null,null]: the same per receiver; omitted when no receiver has a value. NR keeps up to RX_CHAINS
+ * receivers, writing four while none above the fourth has a value so 2Rx/4Rx lines keep their shape. */
+static void put_level_rx(struct out *o, const char *name, struct held *h, const struct mean *m, int count,
+                         struct cell cell, long now) {
     const double *v[RX_CHAINS];
-    int any = 0;
-    for (int rx = 0; rx < RX_CHAINS; rx++) {
+    int any = 0, used = 0;
+    for (int rx = 0; rx < count; rx++) {
         v[rx] = held_value(&h[rx], m[rx], cell, now);
-        if (v[rx]) any = 1;
+        if (v[rx]) { any = 1; used = rx + 1; }
     }
     if (!any) return;
+    int shown = count > 4 && used <= 4 ? 4 : count;
     put(o, ",\"%s_rx\":", name);
-    put_numbers(o, v, RX_CHAINS, 2);
+    put_numbers(o, v, shown, 2);
 }
 
 /* Mbit/s for `bytes` in `ms` milliseconds. */
@@ -139,7 +142,11 @@ static struct lte_row lte_row_of(int i, long now) {
      * carrier. */
     int was_pcell = i > 0 && pcell_live && same_cell(c->seen.cell, pcell->seen.cell);
     row.live = !was_pcell && fresh(c->seen.at, now, HOLD_MS);
-    row.listed = c->listed.known && list_current && (!row.live || same_cell(c->listed.cell, c->seen.cell));
+    /* The list outlives its cell (B184 even repeats it as service is lost): without service only a measurement names
+     * one. A PCell still measured is in service whatever EMM says: where logs name no SIM, the loss may be the other
+     * SIM's. */
+    row.listed = c->listed.known && list_current
+                 && (row.live ? same_cell(c->listed.cell, c->seen.cell) : pcell_live || !S->nas.lte_lost);
     row.cell = row.live ? c->seen.cell : row.listed ? c->listed.cell : (struct cell){ 0, -1 };
     /* The list numbers its SCells its own way (an entry has "ml_id" and "ll_id"; the slot is the second), which need
      * not match the carrier the cell's data and measurements come under (seen on an X55: the B3
@@ -200,7 +207,7 @@ static void put_lte_csf(struct out *o, const struct lte_carrier *c, long now) {
     if (w->has_ri || last.ri >= 0) put(o, ",\"ri\":%d", w->has_ri ? w->ri : last.ri);
 }
 
-/* The window's DL blocks beyond count and bytes: errors, MCS, resource blocks, modulation, for all blocks and per
+/* The window's DL blocks beyond count and bytes: MCS, resource blocks, modulation, for all blocks and per
  * codeword where either may be missing (null). */
 static void put_lte_blocks(struct out *o, const struct lte_win *w) {
     struct mean mcs = w->cw[0].mcs;
@@ -215,12 +222,16 @@ static void put_lte_blocks(struct out *o, const struct lte_win *w) {
         mcs_of[cw] = w->cw[cw].mcs.n ? &mcs_cw[cw] : NULL;      /* none without a fresh block (rank 1) */
         mod_cw[cw] = most_counted(w->cw[cw].mod, DL_MODS);
     }
-    put_percent(o, "bler", w->failed, w->blocks);
     put_mean(o, "mcs", mcs);
     put(o, ",\"mcs_cw\":");
     put_numbers(o, mcs_of, 2, 2);
     put_mean(o, "mcs_all", w->mcs_all);
     put_mean(o, "rbs", w->rbs);
+    if (w->dl_rep.n) {
+        put(o, ",\"ce_mode\":\"%s\"", w->ce_mode[1] > w->ce_mode[0] ? "B" : "A");
+        put_mean(o, "dl_rep", w->dl_rep);
+        if (w->has_nb_idx) put(o, ",\"nb_idx\":%d", w->nb_idx);
+    }
     put_used(o, "mod", mods, DL_MODS, DL_MOD_NAMES);
     if (mod_cw[0] < 0 && mod_cw[1] < 0) return;
     put(o, ",\"mod_cw\":[");
@@ -255,17 +266,19 @@ static void put_lte_carrier(struct out *o, int i, const struct lte_row *row, lon
     const struct ca_cell *entry = row->entry;
     if (row->live || row->listed)
         put(o, ",\"earfcn\":%u,\"pci\":%d,\"state\":%d", cell.channel, cell.pci, i == 0 ? 2 : entry ? entry->state : w->blocks > 0 ? 2 : 1);
-    if (entry) {
-        put(o, ",\"band\":%d", entry->band);
-        /* Bandwidth comes as a resource block count or as an index among the six. */
-        for (int k = 0; k < 6; k++)
-            if (entry->bw_raw == k || entry->bw_raw == LTE_WIDTHS[k].blocks) put(o, ",\"bw\":%.1f", LTE_WIDTHS[k].mhz);
-    }
+    if (entry) put(o, ",\"band\":%d", entry->band);
+    /* Bandwidth comes from B184 as a resource block count or as an index among the six; without it, the block count
+     * B18F or B197 named for this cell. */
+    int width = entry && entry->bw_raw >= 0 ? entry->bw_raw : -1;
+    if (width < 0 && cell.pci >= 0 && lte_width_of(cell)) width = lte_width_of(cell);
+    for (int k = 0; k < 6; k++)
+        if (width == k || width == LTE_WIDTHS[k].blocks) put(o, ",\"bw\":%.1f", LTE_WIDTHS[k].mhz);
     /* B193's levels; B179's filtered ones when B193 measured nothing of this cell in the window. */
     int filtered = !w->level[LTE_RSRP].n && w->filtered[LTE_RSRP].n && same_cell(w->filtered_cell, cell);
     for (int kind = 0; kind < LTE_LEVELS; kind++)
         put_level(o, LTE_LEVEL_NAMES[kind], &c->held[kind], filtered && kind != LTE_SINR ? w->filtered[kind] : w->level[kind], cell, now);
-    for (int kind = 0; kind < LTE_LEVELS; kind++) put_level_rx(o, LTE_LEVEL_NAMES[kind], c->held_rx[kind], w->level_rx[kind], cell, now);
+    for (int kind = 0; kind < LTE_LEVELS; kind++)
+        put_level_rx(o, LTE_LEVEL_NAMES[kind], c->held_rx[kind], w->level_rx[kind], LTE_RX_CHAINS, cell, now);
     /* counts of this cell's cyclic prefix in searches: [normal, extended] */
     const struct cp_cell *found = cell.pci < 0 ? NULL : ENTRY_OF(S->cp, cell);
     if (found) put(o, ",\"cp\":[%ld,%ld]", found->normal, found->extended);
@@ -290,6 +303,7 @@ static void put_lte_carrier(struct out *o, int i, const struct lte_row *row, lon
     put_mean(o, "ul_pwr", w->pusch_power);
     put_mean(o, "ul_pucch", w->pucch_power);
     put_percent(o, "ul_bler", w->pusch_repeats, w->pusch);
+    put_percent(o, "bler", w->failed, w->decoded);
     if (w->blocks > 0) put_lte_blocks(o, w);
     put_mean(o, "layers", w->layers);
     if (w->demaps > 0) put_lte_demapper(o, w);
@@ -320,10 +334,22 @@ static int nr_measured(const struct nr_carrier *carrier, long now) {
     return fresh(carrier->seen.at, now, HOLD_MS) && !nr_released(carrier, now);
 }
 
+/* Whether the carriers are what is left of a leg beside LTE whose anchor is lost: the modem keeps its last configuration
+ * as connected until the next one, and alone it would pass for SA. A carrier still measured is no leftover: the phone
+ * went on to NR alone and the configuration that says so has not come yet. */
+static int nr_leg_lost(long now) {
+    if (S->nr_mode != 1 || !S->nas.lte_lost || fresh(S->lte[0].seen.at, now, HOLD_MS)) return 0;
+    for (const struct nr_carrier *carrier = S->nr; carrier < S->nr + NR_SLOTS; carrier++)
+        if (fresh(carrier->seen.at, now, LIVE_MS)) return 0;
+    return 1;
+}
+
 /* The carriers to report, by the modem's carrier number, and which is the PCell (-1: B823 named none of them). B825
  * numbers its cells its own way, and the number changes when an SCell is replaced while the carrier stays: its cells
  * are matched to measured carriers by identity, and one no measured carrier matches stands under its own number. */
 static int nr_rows(struct nr_row *row, long now) {
+    memset(row, 0, NR_SLOTS * sizeof *row);
+    if (nr_leg_lost(now)) return -1;
     for (int i = 0; i < NR_SLOTS; i++) {
         row[i].live = nr_measured(&S->nr[i], now);
         row[i].cfg = row[i].live ? nr_config_of(S->nr[i].seen.cell) : NULL;
@@ -358,6 +384,37 @@ static struct mean nr_sent(const struct nr_win *w, int channel) {
     return w->sent[w->sent[BY_B884][channel].n ? BY_B884 : BY_B8D2][channel];
 }
 
+/* Whether an NR band is unpaired (TS 38.101-1 table 5.2-1, 38.101-2 5.2-1). */
+static int nr_tdd_band(int band) {
+    static const int UNPAIRED[] = { 34, 38, 39, 40, 41, 46, 47, 48, 50, 51, 53, 54, 77, 78, 79, 90, 96, 101, 102, 104 };
+    for (size_t i = 0; i < sizeof UNPAIRED / sizeof UNPAIRED[0]; i++)
+        if (UNPAIRED[i] == band) return 1;
+    return band >= 257;
+}
+
+/* The active downlink bandwidth part; -1: not known. B887 names it from 3.11 on. Before that the uplink's tells it in
+ * TDD, where the two parts of one number are switched together (TS 38.213, 12); in FDD each is switched by itself.
+ * When a log starts mid-session without B825/B823, `band` is 0; from 3 GHz up (NR-ARFCN >= 600000) every 3GPP NR band
+ * (n48, n77, n78, n79, n46, n47, n96, n102, n104 and all FR2) is unpaired TDD. */
+static int nr_bwp(const struct nr_carrier *carrier, int by_blocks, struct cell cell, int band) {
+    if (by_blocks && carrier->tb.bwp >= 0) return carrier->tb.bwp;
+    const struct nr_ul_bwp *up = &carrier->ul_bwp;
+    int unpaired = band ? nr_tdd_band(band) : cell.channel >= 600000;
+    return up->known && unpaired && same_cell(up->cell, cell) ? up->id : -1;
+}
+
+/* How NR serves by the last configuration: "NSA", "SA", or "left": an SA one, but the serving LTE cell was measured since
+ * anything came from NR; NULL before any. Both technologies' carriers stand in the statistics for some seconds after the
+ * phone has changed over, and only one of them is measured on. */
+static const char *nr_mode(void) {
+    if (S->nr_mode == 1) return "NSA";
+    if (S->nr_mode != 2) return NULL;
+    long at = S->nr_cfg_at;
+    for (const struct nr_carrier *c = S->nr; c < S->nr + NR_SLOTS; c++)
+        if (c->seen.at > at) at = c->seen.at;
+    return S->lte[0].seen.at > at ? "left" : "SA";
+}
+
 static void put_nr_carrier(struct out *o, int i, const struct nr_row *row, int pcell, long now, long ms) {
     struct nr_carrier *carrier = &S->nr[i];
     const struct nr_win *w = &carrier->win;
@@ -368,20 +425,26 @@ static void put_nr_carrier(struct out *o, int i, const struct nr_row *row, int p
     put(o, "{\"cc\":%d,\"pcell\":%s,\"pci\":%d,\"arfcn\":%u", i, pcell < 0 ? "null" : pcell == i ? "true" : "false", cell.pci, cell.channel);
     /* Band: the configuration's, else for the PCell the one B823 named. Bandwidth and subcarrier spacing: the
      * configuration's too, else from the carrier's blocks if they are of this cell (for a carrier that is not
-     * configured as far as the helper saw, and for the spacing the oldest configurations lack). */
+     * configured as far as the helper saw, and for the spacing the oldest configurations lack). A cell listed alone
+     * without an uplink (initial) counts as not configured for the width, the DL channel and the layers. */
+    const struct nr_cell *cfg = c && !c->initial ? c : NULL;
     int band = c && c->band ? c->band : pcell == i ? S->nr_pcell.band : 0;
     int by_blocks = c ? nr_cell_is(c, tb->cell) : same_cell(tb->cell, cell);
-    int mhz = c ? c->mhz : by_blocks ? tb->mhz : 0, scs = c && c->scs_khz ? c->scs_khz : by_blocks ? tb->scs_khz : 0;
-    if (c) put(o, ",\"dl_arfcn\":%u", c->dl_channel);
+    int mhz = cfg ? cfg->mhz : by_blocks ? tb->mhz : 0, scs = c && c->scs_khz ? c->scs_khz : by_blocks ? tb->scs_khz : 0;
+    /* In idle there may be neither a configuration nor a block. B823 names only the serving cell. */
+    if (!mhz && pcell == i && same_cell(cell, S->nr_pcell.cell)) mhz = S->nr_pcell.mhz;
+    if (cfg) put(o, ",\"dl_arfcn\":%u", cfg->dl_channel);
     if (c || band) put(o, ",\"band\":%d", band);
     if (c && c->ul_channel && c->ul_channel < 3279166) put(o, ",\"ul_arfcn\":%u", c->ul_channel);
     if (mhz) put(o, ",\"bw\":%d", mhz);
     if (scs) put(o, ",\"scs\":%d", scs);
-    if (c && c->max_layers) put(o, ",\"max_layers\":%d", c->max_layers);
+    int bwp = nr_bwp(carrier, by_blocks, cell, band);
+    if (bwp >= 0) put(o, ",\"bwp\":%d", bwp);
+    if (cfg && cfg->max_layers) put(o, ",\"max_layers\":%d", cfg->max_layers);
     if (c && c->scg) put(o, ",\"scg\":true");
     for (int kind = 0; kind < NR_LEVELS; kind++) put_level(o, NR_LEVEL_NAMES[kind], &carrier->held[kind], w->level[kind], cell, now);
     for (int kind = 0; kind < NR_RX_LEVELS; kind++)
-        put_level_rx(o, NR_LEVEL_NAMES[NR_RX_LEVEL_OF[kind]], carrier->held_rx[kind], w->level_rx[kind], cell, now);
+        put_level_rx(o, NR_LEVEL_NAMES[NR_RX_LEVEL_OF[kind]], carrier->held_rx[kind], w->level_rx[kind], RX_CHAINS, cell, now);
     /* the SSB beam the cell is served on */
     int ssb = nr_serving_ssb(cell, now);
     if (ssb >= 0) put(o, ",\"ssb\":%d", ssb);
@@ -400,9 +463,9 @@ static void put_nr_carrier(struct out *o, int i, const struct nr_row *row, int p
     put_level(o, "ul_pucch", &carrier->held_sent[NR_PUCCH], nr_sent(w, NR_PUCCH), cell, now);
     put_level(o, "ul_srs", &carrier->held_sent[NR_SRS], nr_sent(w, NR_SRS), cell, now);
     put_percent(o, "ul_bler", w->ul_repeat_bytes, w->ul_bytes);
+    put_percent(o, "bler", w->decoded - w->decoded_passed, w->decoded);
     if (w->blocks > 0) {
         int receivers = most_counted(w->rx, 6);
-        put_percent(o, "bler", w->failed, w->blocks);
         put_mean(o, "mcs", w->mcs);
         put_mean(o, "mcs_all", w->mcs_all);
         put_mean(o, "rbs", w->rbs);
@@ -443,11 +506,11 @@ static void put_nr_beams(struct out *o, int silent, long now) {
 
 /* ── The rest of the answer ────────────────────────────────────────────────────────────────────────────────── */
 
-/* The neighbours B193 measured in the last seconds: [EARFCN, PCI, RSRP, RSRQ, SNR], null where none. */
+/* The neighbours measured in the last seconds (B193, and B192, B195 in a raw log): [EARFCN, PCI, RSRP, RSRQ, SNR], null where none. */
 static void put_lte_neighbours(struct out *o, long now) {
     int listed = 0;
     for (const struct lte_nb *nb = S->lte_nb; nb < S->lte_nb + LTE_NB_MAX; nb++) {
-        if (!nb->seen.at || now - nb->seen.at > LTE_NB_HOLD_MS) continue;
+        if (!nb->seen.at || now - nb->seen.at > nb->hold_ms) continue;
         put(o, "%s[%u,%d,%.1f,", listed++ ? "," : ",\"lte_nb\":[", nb->seen.cell.channel, nb->seen.cell.pci, nb->rsrp);
         put_number(o, nb->have_rsrq ? &nb->rsrq : NULL, 1);
         put(o, ",");
@@ -521,6 +584,7 @@ static int write_stats(char *text, size_t cap, int for_sim) {
     struct out o = { text, cap, 0 };
     struct lte_row lte[SLOTS];
     struct nr_row nr[NR_SLOTS];
+    const int sip_on = sip_cap_is_active();
     pthread_mutex_lock(&lock);
     sim_select(for_sim > 1 && for_sim <= SIMS ? for_sim - 1 : 0);
     const long now = now_ms(), ms = now > S->window_start ? now - S->window_start : 1;
@@ -573,13 +637,32 @@ static int write_stats(char *text, size_t cap, int for_sim) {
         if (lte_ta) put(&o, ",\"lte_ta\":%d", S->lte_ta.value);
         if (nr_ta) put(&o, ",\"nr_ta\":%d", S->nr_ta.value);
         if (S->nr_rrc) put(&o, ",\"nr_rrc\":\"%s\"", NR_RRC_WORDS[S->nr_rrc]);
+        const char *mode = nr_mode();
+        if (mode) put(&o, ",\"nr_mode\":\"%s\"", mode);
         /* The last NR preamble's power, held until the next access */
         if (S->nr_prach_at) put(&o, ",\"nr_prach\":%.1f", S->nr_prach_tenths / 10.0);
+        if (S->nas.has_emm || S->nas.has_cm) {
+            int ns = 0;
+            put(&o, ",\"nas\":{");
+            if (S->nas.has_emm) put(&o, "%s\"emm\":%d,\"emm_sub\":%d", ns++ ? "," : "", S->nas.emm_state, S->nas.emm_substate);
+            if (S->nas.has_cm) put(&o, "%s\"cm_srv\":%d,\"cm_dom\":%d", ns++ ? "," : "", S->nas.cm_srv_status, S->nas.cm_srv_domain);
+            put(&o, "}");
+        }
+        if (S->esm_bearer.has && fresh(S->esm_bearer.at, now, HOLD_MS)) {
+            put(&o, ",\"esm\":{\"type\":%d,\"bid\":%d,\"st\":%d,\"rbid\":%d", S->esm_bearer.ctx_type, S->esm_bearer.bid, S->esm_bearer.state, S->esm_bearer.rbid);
+            if (S->esm_bearer.has_qci) put(&o, ",\"qci\":%d", S->esm_bearer.qci);
+            put(&o, "}");
+        }
     }
     if (o.n < cap) o.n += gprs_put(text + o.n, cap - o.n, now, ms);
     if (o.n < cap) o.n += gsm_put(text + o.n, cap - o.n, now);
+    if (o.n < cap) o.n += wcdma_put(text + o.n, cap - o.n, now, ms);
+    if (o.n < cap) o.n += nbiot_put(text + o.n, cap - o.n, now, ms);
+    if (o.n < cap) o.n += cdma_put(text + o.n, cap - o.n, now);
+    if (o.n < cap) o.n += evdo_put(text + o.n, cap - o.n, now);
     if (!silent && o.n < cap) o.n += rtp_put(text + o.n, cap - o.n, ms);
     put(&o, ",\"subs\":[%ld,%ld,%ld,%ld]", sub_counts[0], sub_counts[1], sub_counts[2], sub_counts[3]);
+    if (sip_on) put(&o, ",\"sip_cap\":true");
     for (int i = 0; i < SUB_LOGS && sub_logs[i].n; i++)
         put(&o, "%s[%d,\"%04X\",%ld]", i ? "," : ",\"sub_logs\":[", sub_logs[i].sub, sub_logs[i].code, sub_logs[i].n);
     if (sub_logs[0].n) put(&o, "]");

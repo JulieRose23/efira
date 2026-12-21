@@ -13,6 +13,8 @@ import com.efira.app.R
 import com.efira.app.modem.asn1.MessageDecoder
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -32,6 +34,9 @@ import java.util.concurrent.ConcurrentHashMap
  * A file being written can only move by a rename on the same storage, and a picked folder can't be written like a
  * file. So a session saved while recording stays where it is (in [home] if it began there or in its unsaved, else on
  * the app's own storage) and moves to the chosen folder or [home] when it ends.
+ *
+ * In [home] an app has only the files its own install made ([SharedFiles]). Sessions another install left there are out
+ * of reach ([othersHidden]) until the user gives access to the folder; then they are listed and counted in ([others]).
  */
 class LogStore internal constructor(
     private val context: Context,
@@ -40,6 +45,8 @@ class LogStore internal constructor(
      * managers out of Android/data but lets an app keep its own files here. Null before Android 11.
      */
     private val home: File?,
+    /** What Android lets the app see in [home]. */
+    private val shared: SharedFiles = SharedFiles(context),
 ) {
     constructor(context: Context) : this(context, documentsHome(context))
 
@@ -63,6 +70,8 @@ class LogStore internal constructor(
         internal val parent: Uri? = null,
         /** Holds raw DIAG data, which [diagFile] exports as a file of its own. */
         val diag: Boolean = false,
+        /** An unsaved session of another install of the app ([LogStore.others]). */
+        val others: Boolean = false,
     ) {
         val key: String get() = file?.path ?: document.toString()
     }
@@ -176,13 +185,14 @@ class LogStore internal constructor(
     }
 
     /**
-     * Once: renames a folder named "unsaved" in [dir] that predates the reservation, so its logs aren't pruned as
-     * sessions. False if the rename failed (retried next time).
+     * Once: renames a folder of saved logs named "unsaved" in [dir] that predates the reservation, so they aren't pruned
+     * as sessions. One that holds only sessions ([isSession]; the app's data was cleared) stays. False if the rename
+     * failed (retried next time).
      */
     private fun takeUnsaved(dir: File): Boolean {
         if (prefs.getBoolean(UNSAVED_TAKEN, false)) return true
         val theirs = dir.listFiles { file -> file.isDirectory && file.name.equals(UNSAVED, ignoreCase = true) }?.firstOrNull()
-        if (theirs != null && logFiles(theirs).isNotEmpty()) {
+        if (theirs != null && logFiles(theirs).any { !isSession(it.name) }) {
             var number = 2
             while (File(dir, "$UNSAVED ($number)").exists()) number++
             val renamed = "$UNSAVED ($number)"
@@ -237,9 +247,13 @@ class LogStore internal constructor(
         return id.substringBefore(':') == "primary" && id.substringAfter(':').equals("${Environment.DIRECTORY_DOCUMENTS}/$name", ignoreCase = true)
     }
 
-    /** Sets the folder for saved logs (null: the app's own) and moves logs there, except live ones. Blocking. */
+    /**
+     * Sets the folder for saved logs (null: the app's own) and moves logs there, except live ones. Saved logs of the
+     * former folder stay in it; its unsaved sessions come along, as nothing would delete them there. Blocking.
+     */
     @Synchronized
     fun setFolder(tree: Uri?) {
+        folder?.takeIf { it != tree }?.let(::unsavedBack)
         prefs.edit().apply { if (tree == null) remove(FOLDER) else putString(FOLDER, tree.toString()) }.apply()
         known.clear()
         // Unsaved sessions move too, packed first, as in a prune.
@@ -328,6 +342,7 @@ class LogStore internal constructor(
             }
         }
         for (place in listOfNotNull(recent, unsaved)) for (file in logFiles(place)) out += entry(file, false, null)
+        for (child in others()) out += document(child, null, null, saved = false, others = true)
         for (file in logFiles(saved)) out += entry(file, true, null)
         for (place in subfolders()) {
             val name = names.getOrPut(place.name.lowercase()) { place.name }
@@ -382,7 +397,7 @@ class LogStore internal constructor(
         return out
     }
 
-    private fun document(child: Child, folder: String?, parent: Uri, saved: Boolean = true): Entry {
+    private fun document(child: Child, folder: String?, parent: Uri?, saved: Boolean = true, others: Boolean = false): Entry {
         known[child.uri.toString()]?.let { (l, m, entry) -> if (l == child.size && m == child.modified && entry.folder == folder && entry.saved == saved) return entry }
         // Read in place through the provider's descriptor; only the header and chunk heads are read.
         val opened = runCatching {
@@ -395,10 +410,38 @@ class LogStore internal constructor(
             folder = folder,
             parent = parent,
             diag = opened?.diag?.isNotEmpty() == true,
+            others = others,
         )
         known[child.uri.toString()] = Triple(child.size, child.modified, entry)
         return entry
     }
+
+    /**
+     * Sessions of other installs in [home]'s unsaved: an earlier one, another build. None without access to that folder,
+     * which the user gives ([othersAt]) or has given by choosing a folder it is in.
+     */
+    private fun others(): List<Child> {
+        val place = othersIn ?: return emptyList()
+        val (tree, id) = shared.granted(place) ?: return emptyList()
+        val own = shared.names(place).toSet()
+        return children(tree, id).filter { !it.directory && isLog(it.name) && it.name !in own }
+    }
+
+    /** Whether there are such sessions and no access to them. Blocking. */
+    @Synchronized
+    fun othersHidden(): Boolean = runCatching {
+        val place = unsavedHome()?.takeIf { it.isDirectory } ?: return false
+        shared.granted(place) == null && shared.holdsOthers(place)
+    }.getOrDefault(false)
+
+    private val othersIn: File? = home?.let { File(it, UNSAVED) }
+
+    /** The folder to ask access to for them, and its readable path. */
+    val othersAt: Uri? get() = othersIn?.let(shared::uri)
+    val othersPlace: String get() = "${Environment.DIRECTORY_DOCUMENTS}/${home?.name}/$UNSAVED"
+
+    /** Whether access to [tree] reaches them. */
+    fun reachesOthers(tree: Uri): Boolean = othersIn?.let { shared.under(tree, it) } != null
 
     /**
      * A file to read [entry] from: the log itself on the app's storage, or a cache copy of one in the chosen folder.
@@ -418,6 +461,23 @@ class LogStore internal constructor(
         return copy
     }
 
+    /** The same for going through logs one after another: a copy of its own, which the next one replaces. Blocking. */
+    fun copyForSweep(entry: Entry): File {
+        entry.file?.let { return it }
+        val document = entry.document ?: throw IOException("no log")
+        dropSweepCopy()
+        val copy = File(sweepPlace(), "log.${LogFormat.EXTENSION}")
+        if (!sweepPlace().mkdirs()) throw IOException("cannot write into ${sweepPlace().path}")
+        (resolver.openInputStream(document) ?: throw IOException("cannot read ${entry.name}")).use { input -> copy.outputStream().use { input.copyTo(it) } }
+        return copy
+    }
+
+    fun dropSweepCopy() {
+        sweepPlace().deleteRecursively()
+    }
+
+    private fun sweepPlace() = File(context.cacheDir, "modem_log_sweep")
+
     /** Logs in the chosen folder by the path of their copy from [readable]. */
     private val copies = ConcurrentHashMap<String, Entry>()
 
@@ -429,15 +489,9 @@ class LogStore internal constructor(
 
     class EmptyLog : IOException("the log holds no records")
 
-    /**
-     * Imports a log from elsewhere ([uri], e.g. a received file): checked by its first bytes (nothing else is
-     * copied), copied to the app's storage under its own name and read from there ([keep] as in [readable]). Throws
-     * [LogFormat.NotALog], [LogFormat.NewerFormat], [EmptyLog]. Blocking.
-     */
-    fun imported(uri: Uri, keep: File?): File {
-        val shown = displayName(uri)
-        val name = shown?.takeIf { it.endsWith(".${LogFormat.EXTENSION}", ignoreCase = true) }?.dropLast(LogFormat.EXTENSION.length + 1) ?: shown
-        (resolver.openInputStream(uri) ?: throw IOException("cannot read ${shown ?: uri}")).use { input ->
+    /** True when [uri] holds a modem log of the app's (of any version), by its first bytes. Blocking. */
+    fun isLog(uri: Uri): Boolean = runCatching {
+        (resolver.openInputStream(uri) ?: return false).use { input ->
             val start = ByteArray(LogFormat.CHECKED)
             var read = 0
             while (read < start.size) {
@@ -445,21 +499,149 @@ class LogStore internal constructor(
                 if (count < 0) break
                 read += count
             }
-            LogFormat.check(start.copyOf(read))
-            val copy = newCopy(name, keep)
-            try {
-                copy.outputStream().use { out ->
-                    out.write(start)
-                    input.copyTo(out)
+            runCatching { LogFormat.check(start.copyOf(read)) }.exceptionOrNull() !is LogFormat.NotALog
+        }
+    }.getOrDefault(false)
+
+    /** [imported] for one file. */
+    fun imported(uri: Uri, keep: File?, reading: (Float) -> Unit = {}): File = imported(listOf(uri), keep, reading)
+
+    /**
+     * Imports logs from elsewhere ([uris]: picked files, or a file another app sent) to open, read from the app's
+     * storage ([keep] as in [readable]): a modem log of the app's, told by its first bytes, copied under its own name;
+     * else raw modem logs — one log's files, [RawImport] — copied aside and made a modem log, [reading] getting 0..1 as
+     * that goes. Throws [LogFormat.NotALog], [LogFormat.NewerFormat], [EmptyLog], [RawImport.Refused]; while a raw log
+     * is made, [InterruptedException] when the thread is interrupted. Blocking.
+     */
+    fun imported(uris: List<Uri>, keep: File?, reading: (Float) -> Unit = {}): File {
+        if (uris.size == 1) {
+            val uri = uris[0]
+            val shown = displayName(uri)
+            (resolver.openInputStream(uri) ?: throw IOException("cannot read ${shown ?: uri}")).use { input ->
+                val start = ByteArray(LogFormat.CHECKED)
+                var read = 0
+                while (read < start.size) {
+                    val count = input.read(start, read, start.size - read)
+                    if (count < 0) break
+                    read += count
                 }
-                if (LogFormat.open(copy).chunks.isEmpty()) throw EmptyLog()
-            } catch (failure: IOException) {
-                copy.parentFile?.deleteRecursively()
+                val notOurs = runCatching { LogFormat.check(start.copyOf(read)) }.exceptionOrNull()
+                if (notOurs !is LogFormat.NotALog) {
+                    if (notOurs != null) throw notOurs
+                    val name = shown?.takeIf { it.endsWith(".${LogFormat.EXTENSION}", ignoreCase = true) }?.dropLast(LogFormat.EXTENSION.length + 1) ?: shown
+                    val copy = newCopy(name, keep)
+                    try {
+                        copy.outputStream().use { out ->
+                            out.write(start, 0, read)
+                            input.copyTo(out)
+                        }
+                        if (LogFormat.open(copy).chunks.isEmpty()) throw EmptyLog()
+                    } catch (failure: IOException) {
+                        copy.parentFile?.deleteRecursively()
+                        throw failure
+                    }
+                    return copy
+                }
+            }
+        }
+        return importedRaw(uris, keep, reading)
+    }
+
+    /**
+     * Raw modem logs [uris] made a modem log: each copied under its own name into a folder of its own (the converter
+     * reads them several times, and its readers by path), with its time of last change where the provider tells it (a
+     * log without a clock of its own ends then), then [RawImport]. The copies go when done.
+     */
+    private fun importedRaw(uris: List<Uri>, keep: File?, reading: (Float) -> Unit): File {
+        // Told by the first bytes before anything is copied: a file picked by mistake is not copied whole.
+        if (uris.none { kindOf(it).raw() }) throw LogFormat.NotALog()
+        val places = File(context.cacheDir, "modem_log_raw")
+        // Left by an import the app did not live to finish.
+        places.listFiles().orEmpty().filter { System.currentTimeMillis() - it.lastModified() > RAW_LEFT_MS }.forEach { it.deleteRecursively() }
+        var stamp = System.currentTimeMillis()
+        while (File(places, stamp.toString()).exists()) stamp++
+        val work = File(places, stamp.toString())
+        if (!work.mkdirs()) throw IOException("cannot write into ${places.path}")
+        try {
+            val sizes = uris.map { size(it) ?: 0L }
+            val total = sizes.sum().coerceAtLeast(1L)
+            var copied = 0L
+            val files = uris.mapIndexed { index, uri ->
+                val shown = clean(displayName(uri).orEmpty()).ifEmpty { "log ${index + 1}" }
+                var file = File(work, shown)
+                var number = 2
+                while (file.exists()) file = File(work, "$number $shown").also { number++ }
+                (resolver.openInputStream(uri) ?: throw IOException("cannot read $shown")).use { input ->
+                    file.outputStream().use { out ->
+                        val piece = ByteArray(1 shl 16)
+                        while (true) {
+                            if (Thread.currentThread().isInterrupted) throw InterruptedException("stopped")
+                            val count = input.read(piece)
+                            if (count < 0) break
+                            out.write(piece, 0, count)
+                            copied += count
+                            reading(RAW_COPY_SHARE * (copied.toFloat() / total).coerceAtMost(1f))
+                        }
+                    }
+                }
+                modified(uri)?.let { file.setLastModified(it) }
+                file
+            }
+            val main = files.firstOrNull { RawImport.isRaw(it) && !isSidecar(it) } ?: throw LogFormat.NotALog()
+            val out = newCopy(rawStem(main.name), keep)
+            try {
+                RawImport.convert(context, files, out) { reading(RAW_COPY_SHARE + (1 - RAW_COPY_SHARE) * it) }
+                if (LogFormat.open(out).chunks.isEmpty()) throw EmptyLog()
+            } catch (failure: Exception) {
+                out.parentFile?.deleteRecursively()
                 throw failure
             }
-            return copy
+            return out
+        } finally {
+            work.deleteRecursively()
         }
     }
+
+    /** What a picked file is, by its first 64 KB (as the converter tells it). */
+    private fun kindOf(uri: Uri): efira.raw.Detect.Kind = runCatching {
+        val head = (resolver.openInputStream(uri) ?: return efira.raw.Detect.Kind.UNKNOWN).use { input ->
+            val bytes = ByteArray(RAW_HEAD)
+            var read = 0
+            while (read < bytes.size) {
+                val count = input.read(bytes, read, bytes.size - read)
+                if (count < 0) break
+                read += count
+            }
+            bytes.copyOf(read)
+        }
+        efira.raw.Detect.of(head, size(uri) ?: head.size.toLong(), displayName(uri).orEmpty())
+    }.getOrDefault(efira.raw.Detect.Kind.UNKNOWN)
+
+    /** A .gpx or an .idx: goes with a raw log, is none. */
+    private fun isSidecar(file: File): Boolean =
+        runCatching { efira.raw.Detect.of(file.toPath()) }.getOrNull().let { it == efira.raw.Detect.Kind.GPX || it == efira.raw.Detect.Kind.IDX }
+
+    /** A raw log's name without its kind: «test.log.gz» → «test», «modem.sdmraw» → «modem». */
+    private fun rawStem(name: String): String {
+        var stem = name.removeSuffix(".gz").removeSuffix(".GZ")
+        val dot = stem.lastIndexOf('.')
+        if (dot > 0) stem = stem.substring(0, dot)
+        return stem
+    }
+
+    /** A picked file's size, where the provider tells it. */
+    private fun size(uri: Uri): Long? = runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+        }
+    }.getOrNull()
+
+    /** When a picked file last changed (ms since 1970), where the provider tells it. */
+    private fun modified(uri: Uri): Long? = runCatching {
+        resolver.query(uri, arrayOf(Document.COLUMN_LAST_MODIFIED), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0).takeIf { it > 0 } else null
+        }
+    }.getOrNull() ?: uri.takeIf { it.scheme == "file" }?.path?.let { File(it).lastModified().takeIf { m -> m > 0 } }
 
     /** Display name of a picked file (messengers, Downloads… provide one); else the URI's last segment. */
     private fun displayName(uri: Uri): String? = runCatching {
@@ -505,12 +687,29 @@ class LogStore internal constructor(
     fun save(entry: Entry, name: String, folder: String? = null) {
         layout()
         entry.document?.let { document ->
-            saveDocument(entry, document, name, folder)
+            if (entry.others) saveOthers(entry, document, name, folder) else saveDocument(entry, document, name, folder)
             return
         }
         val file = entry.file ?: return
         val moved = move(file, place(folder, rootOf(file)), name)
         moveOut(only = moved)
+    }
+
+    /** [save] for a session of another install: a copy of it becomes this one's. One still being recorded stays there. */
+    private fun saveOthers(entry: Entry, document: Uri, name: String, folder: String?) {
+        val copy = partFile(entry.name)
+        try {
+            copyIn(document, copy)
+            saveCopy(copy, name, folder)
+        } catch (failure: IOException) {
+            copy.parentFile?.deleteRecursively()
+            throw failure
+        }
+        if (System.currentTimeMillis() - (entry.endedAt ?: 0L) > OVER_MS) delete(entry)
+    }
+
+    private fun copyIn(document: Uri, file: File) {
+        (resolver.openInputStream(document) ?: throw IOException("cannot read ${file.name}")).use { input -> file.outputStream().use { input.copyTo(it) } }
     }
 
     /** [save] for a session in the chosen folder's `unsaved`: moved into its `logs`, then renamed. */
@@ -661,8 +860,7 @@ class LogStore internal constructor(
             moveDocument(child.uri, directory.uri, logs, child.name) ?: throw IOException("could not move ${child.name}")
             known.remove(child.uri.toString())
         }
-        // Only if empty: deleting a directory deletes everything in it.
-        if (children(tree, directory.id).isEmpty()) runCatching { DocumentsContract.deleteDocument(resolver, directory.uri) }
+        dropEmpty(tree, directory)
     }
 
     /** [dropFolderDocuments] on the app's own storage; [live] as in [renameFolder]. */
@@ -724,9 +922,9 @@ class LogStore internal constructor(
     }
 
     /**
-     * Deletes unsaved sessions beyond [KEPT_SESSIONS] (live ones count but stay), older than [KEPT_DAYS] days, or past
-     * [KEPT_BYTES] in total. Logs the app couldn't close (killed, the usual end on a phone) get their open end packed;
-     * ended ones move into the chosen folder. Live logs are never touched ([writing]).
+     * Deletes unsaved sessions beyond the last [KEPT_SESSIONS] (live ones count but stay) or past [KEPT_BYTES] in total.
+     * Those of other installs ([others]) count too. Logs the app couldn't close (killed, the usual end on a phone) get
+     * their open end packed; ended ones move into the chosen folder. Live logs are never touched ([writing]).
      */
     @Synchronized
     fun prune() {
@@ -738,42 +936,50 @@ class LogStore internal constructor(
         packedUpTo = System.currentTimeMillis()
         val inHome = homeThere()?.let { listOf(it) + subfoldersOf(it) }.orEmpty()
         for (place in unsaved + listOf(saved) + subfolders() + inHome) {
-            place.listFiles { file -> file.isFile && file.extension == LogFormat.EXTENSION && file.path !in writing && (place !in inHome || file.lastModified() >= since) }.orEmpty()
+            val inside = filesIn(place)
+            inside.filter { it.extension == LogFormat.EXTENSION && it.path !in writing && (place !in inHome || it.lastModified() >= since) }
                 .forEach { runCatching { LogFormat.repack(it) } }
             // Leftovers of a repack killed halfway.
-            place.listFiles { file -> file.name.endsWith(".${LogFormat.EXTENSION}.part") }.orEmpty().forEach { it.delete() }
+            inside.filter { it.name.endsWith(".${LogFormat.EXTENSION}.part") }.forEach { it.delete() }
         }
         val (live, files) = unsaved.flatMap(::logFiles).partition { it.path in writing }
         // Sessions already moved to the chosen folder's `unsaved` count too.
         val tree = folder
         tree?.let(::unsavedOutOfLogs)
+        tree?.let(::unsavedSetAside)
         val away = tree?.takeUnless(::treeIsHome)?.let { unsavedDocument(it, create = false) }
-            ?.let { dir -> children(tree, dir.id).filter { !it.directory && isLog(it.name) } }.orEmpty()
+            ?.let { dir -> children(tree, dir.id).filter { !it.directory && isLog(it.name) }.map { it to ended(it, dir.uri) } }.orEmpty()
+        // Another build may still be writing one of these: like a live log of this one's, it counts and stays.
+        val (recording, past) = others().partition { System.currentTimeMillis() - it.modified < OVER_MS }
         val sessions = files.map { file ->
             Kept(file.lastModified(), file.length(), { entry(file, false, null).empty }) {
                 file.delete()
                 known.remove(file.path)
             }
-        } + away.map { child ->
-            Kept(child.modified, child.size, { false }) {
+        } + away.map { (child, ended) ->
+            Kept(ended, child.size, { false }) {
                 runCatching { DocumentsContract.deleteDocument(resolver, child.uri) }
                 known.remove(child.uri.toString())
             }
+        } + past.map { child ->
+            Kept(child.modified, child.size, { false }) { runCatching { DocumentsContract.deleteDocument(resolver, child.uri) } }
         }
-        val now = System.currentTimeMillis()
-        val room = KEPT_SESSIONS - live.size
+        val room = KEPT_SESSIONS - live.size - recording.size
         var total = 0L
-        sessions.sortedByDescending { it.modified }.forEachIndexed { index, session ->
+        sessions.sortedByDescending { it.ended }.forEachIndexed { index, session ->
             total += session.size
-            val old = now - session.modified > KEPT_DAYS * 86_400_000L
-            if (index >= room || old || total > KEPT_BYTES || session.empty()) session.drop()
+            if (index >= room || total > KEPT_BYTES || session.empty()) session.drop()
         }
         moveOut()
         moveUnsavedOut()
     }
 
-    /** An unsaved session as [prune] weighs it: last change, size, whether it is empty; [drop] deletes it. */
-    private class Kept(val modified: Long, val size: Long, val empty: () -> Boolean, val drop: () -> Unit)
+    /** An unsaved session as [prune] weighs it: its end, size, whether it is empty; [drop] deletes it. */
+    private class Kept(val ended: Long, val size: Long, val empty: () -> Boolean, val drop: () -> Unit)
+
+    /** When the session in [child] ended: a document's own time is when it was moved there, maybe days later. */
+    private fun ended(child: Child, parent: Uri): Long =
+        listOfNotNull(child.modified.takeIf { it > 0 }, document(child, null, parent, saved = false).endedAt).minOrNull() ?: System.currentTimeMillis()
 
     /** Copies ended unsaved sessions into the chosen folder's `unsaved`, deleting each original once copied. */
     private fun moveUnsavedOut() {
@@ -784,16 +990,35 @@ class LogStore internal constructor(
         for (file in files) copyOut(file, into.uri)
     }
 
+    /** Brings the sessions in [tree]'s `unsaved` back to where they are written, before [tree] goes out of reach. */
+    private fun unsavedBack(tree: Uri) {
+        if (treeIsHome(tree)) return
+        val dir = unsavedDocument(tree, create = false) ?: return
+        val into = (unsavedHome() ?: recent).apply { mkdirs() }
+        for (child in children(tree, dir.id)) {
+            if (child.directory || !isLog(child.name)) continue
+            val ended = ended(child, dir.uri)
+            val file = unique(into, child.name.removeSuffix(".${LogFormat.EXTENSION}"))
+            if (runCatching { copyIn(child.uri, file) }.isFailure) {
+                file.delete()
+                continue
+            }
+            file.setLastModified(ended)
+            runCatching { DocumentsContract.deleteDocument(resolver, child.uri) }
+        }
+        dropEmpty(tree, dir)
+    }
+
     /**
-     * The chosen folder's `unsaved`, created if [create]. On first use, an existing `unsaved` with logs predates the
-     * reservation and becomes "unsaved (2)", as in [takeUnsaved]. Null if absent or unreachable.
+     * The chosen folder's `unsaved`, created if [create]. On first use, an existing `unsaved` with logs a person named
+     * predates the reservation and becomes "unsaved (2)", as in [takeUnsaved]. Null if absent or unreachable.
      */
     private fun unsavedDocument(tree: Uri, create: Boolean): Child? {
         val rootId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull() ?: return null
         val inRoot = children(tree, rootId)
         var found = inRoot.firstOrNull { it.directory && it.name.equals(UNSAVED, ignoreCase = true) }
         if (prefs.getString(UNSAVED_ROOT, null) != tree.toString()) {
-            if (found != null && children(tree, found.id).any { !it.directory && isLog(it.name) }) {
+            if (found != null && children(tree, found.id).any { !it.directory && isLog(it.name) && !isSession(it.name) }) {
                 val taken = inRoot.map { it.name.lowercase() }.toSet()
                 var number = 2
                 while ("$UNSAVED ($number)" in taken) number++
@@ -807,6 +1032,24 @@ class LogStore internal constructor(
         val root = runCatching { DocumentsContract.buildDocumentUriUsingTree(tree, rootId) }.getOrNull() ?: return null
         val made = runCatching { DocumentsContract.createDocument(resolver, root, Document.MIME_TYPE_DIR, UNSAVED) }.getOrNull() ?: return null
         return Child(made, DocumentsContract.getDocumentId(made), UNSAVED, true, 0L, 0L)
+    }
+
+    /**
+     * Moves sessions into [tree]'s `unsaved` from the "unsaved (2)" beside it, where an older version put any it found
+     * there on first use: an earlier install's, another build's, its own before a change of folder. A folder with
+     * anything else in it is a person's.
+     */
+    private fun unsavedSetAside(tree: Uri) {
+        if (treeIsHome(tree)) return
+        val rootId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull() ?: return
+        for (old in children(tree, rootId)) {
+            if (!old.directory || !SET_ASIDE.matches(old.name)) continue
+            val sessions = children(tree, old.id)
+            if (sessions.isEmpty() || sessions.any { it.directory || !isSession(it.name) }) continue
+            val into = unsavedDocument(tree, create = true) ?: return
+            for (child in sessions) moveDocument(child.uri, old.uri, into.uri, child.name) ?: return
+            dropEmpty(tree, old)
+        }
     }
 
     /** Moves sessions an older version put in the chosen folder's `logs/unsaved` into `unsaved`; retried until done. */
@@ -824,7 +1067,7 @@ class LogStore internal constructor(
                     known.remove(child.uri.toString())
                 }
             }
-            if (children(tree, old.id).isEmpty()) runCatching { DocumentsContract.deleteDocument(resolver, old.uri) }
+            dropEmpty(tree, old)
         }
         prefs.edit().remove(UNSAVED_TREE).apply()
     }
@@ -929,6 +1172,79 @@ class LogStore internal constructor(
         moveOut(only = moved)
     }
 
+    /** A log with unreadable places stays: its part lacks them, or can't be told to lack nothing. */
+    class NotWhole : IOException("the log has places that can't be read")
+
+    /**
+     * Puts [part], made from [entry]'s log with [gaps], in its place, under its name. The log goes only once the part is
+     * whole beside it; on any failure before that it stays as it was. False if the log can't be deleted: the part then
+     * stays beside it, numbered. Throws [NotWhole]. Blocking.
+     */
+    @Synchronized
+    fun replace(entry: Entry, part: File, gaps: LogCut.Gaps): Boolean {
+        if (!gaps.replaceable) throw NotWhole()
+        val file = entry.file ?: return replaceDocument(entry, part)
+        if (file.path in writing) throw IOException("${entry.name} is being recorded")
+        val size = part.length()
+        // A name [prune] sweeps if the app is killed halfway, as in [LogFormat.repack].
+        val aside = File(file.parentFile, file.name + ".part")
+        try {
+            if (!part.renameTo(aside)) {
+                part.inputStream().use { input ->
+                    aside.outputStream().use { out ->
+                        input.copyTo(out)
+                        out.fd.sync()
+                    }
+                }
+            }
+            if (size == 0L || aside.length() != size) throw IOException("could not write ${file.name}")
+            Files.move(aside.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } finally {
+            aside.delete()
+        }
+        known.remove(file.path)
+        dropPart(part)
+        return true
+    }
+
+    /** [replace] in the chosen folder, where nothing is replaced in one step: the part is written, read back, renamed. */
+    private fun replaceDocument(entry: Entry, part: File): Boolean {
+        val document = entry.document ?: throw IOException("no log")
+        val into = entry.parent ?: throw IOException("cannot reach ${entry.name}")
+        val made = DocumentsContract.createDocument(resolver, into, MIME, "${nextName(entry.name)}.${LogFormat.EXTENSION}") ?: throw IOException("could not write ${entry.name}")
+        try {
+            (resolver.openOutputStream(made, "w") ?: throw IOException("cannot write ${entry.name}")).use { out -> part.inputStream().use { it.copyTo(out) } }
+            val there = (resolver.openInputStream(made) ?: throw IOException("cannot read ${entry.name}")).use(::checksum)
+            if (there != part.inputStream().use(::checksum)) throw IOException("could not write ${entry.name}")
+        } catch (failure: Exception) {
+            runCatching { DocumentsContract.deleteDocument(resolver, made) }
+            throw failure
+        }
+        dropPart(part)
+        if (!delete(entry)) return false
+        runCatching { DocumentsContract.renameDocument(resolver, made, "${entry.name}.${LogFormat.EXTENSION}") }
+        return true
+    }
+
+    /** CRC and length. */
+    private fun checksum(input: java.io.InputStream): Pair<Long, Long> {
+        val crc = java.util.zip.CRC32()
+        val step = ByteArray(64 * 1024)
+        var length = 0L
+        while (true) {
+            val read = input.read(step)
+            if (read < 0) return crc.value to length
+            crc.update(step, 0, read)
+            length += read
+        }
+    }
+
+    /** Deletes a file made in [partFile]'s place, and the place. */
+    fun dropPart(part: File) {
+        part.delete()
+        part.parentFile?.delete()
+    }
+
     fun defaultName(entry: Entry): String = entry.startedAt?.let(::stamp) ?: entry.name
 
     /** Moves saved logs from the old `saved/` into `logs/`, once. */
@@ -1013,10 +1329,16 @@ class LogStore internal constructor(
 
     private fun subfolders(): List<File> = subfoldersOf(saved)
 
-    /** [root]'s saved-log folders (in [home], all but its unsaved). */
-    private fun subfoldersOf(root: File): List<File> = root.listFiles { file -> file.isDirectory && !isUnsaved(file) }.orEmpty().toList()
+    /** [root]'s saved-log folders (in [home], all but its unsaved and the hidden one of [SharedFiles.holdsOthers]). */
+    private fun subfoldersOf(root: File): List<File> = root.listFiles { file -> file.isDirectory && !isUnsaved(file) && !file.name.startsWith('.') }.orEmpty().toList()
 
-    private fun logFiles(place: File): List<File> = place.listFiles { file -> file.isFile && file.extension == LogFormat.EXTENSION }.orEmpty().toList()
+    /** The app's files in [place]. */
+    private fun filesIn(place: File): List<File> {
+        val names = if (home != null && (place == home || place.parentFile == home)) shared.names(place) else place.list().orEmpty().asList()
+        return names.map { File(place, it) }.filter { it.isFile }
+    }
+
+    private fun logFiles(place: File): List<File> = filesIn(place).filter { it.extension == LogFormat.EXTENSION }
 
     private fun isLog(name: String) = name.endsWith(".${LogFormat.EXTENSION}")
 
@@ -1074,6 +1396,15 @@ class LogStore internal constructor(
         return out
     }
 
+    /** Deletes [directory] if it is known to be empty: whatever is in a directory goes with it. */
+    private fun dropEmpty(tree: Uri, directory: Child) {
+        val inside = DocumentsContract.buildChildDocumentsUriUsingTree(tree, directory.id)
+        runCatching {
+            val empty = resolver.query(inside, arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null)?.use { it.count == 0 }
+            if (empty == true) DocumentsContract.deleteDocument(resolver, directory.uri)
+        }
+    }
+
     private fun move(file: File, folder: File, name: String): File {
         folder.mkdirs()
         val clean = clean(name).ifEmpty { file.nameWithoutExtension }
@@ -1092,10 +1423,20 @@ class LogStore internal constructor(
     }
 
     companion object {
+        /** The bar's share of copying a raw log aside, before it is made a log. */
+        private const val RAW_COPY_SHARE = 0.1f
+
+        /** A raw log's first bytes read to tell its kind (the converter's own look: efira.raw.Detect). */
+        private const val RAW_HEAD = 64 shl 10
+
+        /** A raw import's folder this old is left over from an app gone meanwhile. */
+        private const val RAW_LEFT_MS = 3_600_000L
+
         /** Most unsaved sessions kept, the live one included. */
         const val KEPT_SESSIONS = 3
-        private const val KEPT_DAYS = 7
         private const val KEPT_BYTES = 2L * 1024 * 1024 * 1024
+        /** A log with nothing new for this long has ended: after such a pause the app begins another. */
+        private const val OVER_MS = 30 * 60_000L
         private const val FOLDER = "folder"
         private const val SHUT = "shut_groups"
         private const val OPEN = "open_folders"
@@ -1121,6 +1462,9 @@ class LogStore internal constructor(
 
         /** Appended to a folder's name briefly during a case-only rename. */
         private const val RENAMING = "(renaming)"
+
+        private val SET_ASIDE = Regex("$UNSAVED \\(\\d+\\)", RegexOption.IGNORE_CASE)
+        private val SESSION = Regex("""\d{4}-\d\d-\d\d \d\d-\d\d-\d\d( \(\d+\))*\.${LogFormat.EXTENSION}""")
         private const val LOGS = "logs"
         private const val SHARED = "shared"
 
@@ -1129,6 +1473,9 @@ class LogStore internal constructor(
         private const val TEXT = "text/plain"
 
         fun stamp(at: Long): String = SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.US).format(Date(at))
+
+        /** Whether a file is named as sessions are ([stamp], numbered if taken): nobody gave it a name. */
+        internal fun isSession(file: String): Boolean = SESSION.matches(file)
 
         /** Name for the log continuing [name]: "Trip" → "Trip (2)" → "Trip (3)". */
         fun nextName(name: String): String {

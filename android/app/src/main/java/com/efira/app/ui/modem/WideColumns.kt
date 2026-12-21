@@ -17,10 +17,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** Window width (dp) from which the modem pages stand in columns: Material's expanded width class. */
+/** Window width (dp) from which the map may stand beside the modem pages: Material's expanded width class. */
 internal const val WIDE_FROM_DP = 840
+
+/**
+ * Least width of either half, in dp at page scale 1, in a window narrower than [WIDE_FROM_DP]: an unfolded foldable is
+ * 670 to 830 dp wide, its fold in the middle. Larger pages get one column.
+ */
+private const val HALF_LEAST_DP = 340f
 
 /** The modem column (serving panel and cell table) takes this share of the window, within the bounds below. */
 private const val MODEM_SHARE = 0.36f
@@ -38,22 +45,33 @@ private const val MAP_SHARE = 0.34f
 private const val MAP_LEAST_DP = 340f
 private const val MAP_MOST_DP = 640f
 
+/** A window that changes its width by more than this share at once has been rotated, unfolded or split, not dragged. */
+private const val LEAP_SHARE = 0.25f
+
 /** Switching between arrangements: the pages fade out, change, and fade in, in this time all. */
 internal const val COLUMNS_SWITCH_MS = 220
 
 /** How the modem page stands in a window; the narrow one is the phone's. */
 internal data class Arrangement(
-    /** At least [WIDE_FROM_DP] wide. */
+    /** In columns: at least [WIDE_FROM_DP] wide, or [halves]. */
     val wide: Boolean = false,
     /** The map in a column at the right. */
     val map: Boolean = false,
-    /** The cell table in its own column at the left, under a serving panel of its width. */
+    /**
+     * A column of its own at the left, under a serving panel of its width unless [halves], turning its pages apart
+     * from the pager beside it.
+     */
     val pinned: Boolean = false,
     /** Pages side by side in the pager. */
     val columns: Int = 1,
+    /**
+     * The left column and one page, each half of the window, so that a fold in the middle runs between them. Also where
+     * the map would leave one page beside it (a phone on its side): the map has its own section there.
+     */
+    val halves: Boolean = false,
 ) {
-    /** The same arrangement apart from [columns], which change without the fade. */
-    fun like(other: Arrangement) = wide == other.wide && map == other.map && pinned == other.pinned
+    /** The arrangement apart from [columns], which change without the fade. */
+    val form get() = copy(columns = 1)
 }
 
 /** Width in dp of the map's column in a window [width] dp wide. */
@@ -66,24 +84,34 @@ internal fun mapColumnDp(width: Float): Float = (width * MAP_SHARE).coerceIn(MAP
 internal fun modemColumnDp(width: Float, content: Float, scale: Float): Float =
     (width * MODEM_SHARE).coerceIn(MODEM_LEAST_DP * scale, MODEM_MOST_DP * scale).coerceAtMost(content - PAGE_LEAST_DP * scale)
 
-/** The arrangement of a window [width] dp wide, pages at [scale]; [mapOffered]: the host can show the map beside them. */
-internal fun arrangement(width: Float, scale: Float, mapOffered: Boolean): Arrangement {
-    if (width < WIDE_FROM_DP) return Arrangement()
+/**
+ * The arrangement of a window [window] dp wide, [covered] of it under the system at its sides, pages at [scale];
+ * [mapOffered]: the host can show the map beside them.
+ */
+internal fun arrangement(window: Float, scale: Float, mapOffered: Boolean, covered: Float = 0f): Arrangement {
+    val width = window - covered
+    val halves = Arrangement(wide = true, pinned = true, halves = true).takeIf { width / 2 >= HALF_LEAST_DP * scale }
+    if (window < WIDE_FROM_DP) return halves ?: Arrangement()
     val content = if (mapOffered) width - mapColumnDp(width) else width
     val page = PAGE_LEAST_DP * scale
     val pinned = content >= MODEM_LEAST_DP * scale + page
+    if (!pinned && halves != null) return halves
     val pager = if (pinned) content - modemColumnDp(width, content, scale) else content
     return Arrangement(wide = true, map = mapOffered, pinned = pinned, columns = if (pinned) (pager / page).toInt().coerceIn(1, MOST_COLUMNS) else 1)
 }
 
+/** Whether a window going from one size to another (dp) was rotated, unfolded or split rather than dragged. */
+internal fun leaps(fromWidth: Int, fromHeight: Int, width: Int, height: Int): Boolean =
+    (fromWidth > fromHeight) != (width > height) || abs(width - fromWidth) > fromWidth * LEAP_SHARE
+
 /**
- * The modem page's arrangement on screen ([shown]), as Efira Viewer's in a wide window: the serving panel and the cell
- * table in a column at the left, the other pages beside it, [columns] at a time, and the map at the right. Widths are
- * px, read at layout. [scale] is the pages' scale as drawn.
+ * The modem page's arrangement on screen ([shown]), as Efira Viewer's in a wide window: the serving panel and a page
+ * (first the cell table) in a column at the left, the other pages beside it, [columns] at a time, and the map at the
+ * right. Widths are px, read at layout. [scale] is the pages' scale as drawn.
  */
 @Stable
 internal class WideColumns(start: Arrangement, private val scale: () -> Float) {
-    /** Changed only while the pages are faded out ([fade]), apart from its [Arrangement.columns]. */
+    /** Changed while the pages are faded out ([fade]) or with the window ([leap]), apart from its [Arrangement.columns]. */
     var shown by mutableStateOf(start)
 
     val wide get() = shown.wide
@@ -93,7 +121,7 @@ internal class WideColumns(start: Arrangement, private val scale: () -> Float) {
     /** Opacity of the pages and the serving panel; dips to 0 while [shown] changes. */
     val fade = Animatable(1f)
 
-    /** The sections' width in px, set at layout. */
+    /** The sections' width in px, set at layout before they are measured ([measuredFor]). */
     var width by mutableIntStateOf(0)
 
     /** Paged columns side by side; 1 in a narrow window. */
@@ -102,26 +130,59 @@ internal class WideColumns(start: Arrangement, private val scale: () -> Float) {
     /** [columns] as laid out: it moves there in [COLUMNS_SWITCH_MS], so the pages widen or narrow rather than jump. */
     val columnsShown = mutableFloatStateOf(start.columns.toFloat())
 
+    /** The window [leap] last saw, dp; 0 before the first. */
+    private var lastWidth = 0
+    private var lastHeight = 0
+    private var lastCovered = 0f
+
+    /**
+     * Takes [wanted] at once when the window, or what the system covers at its sides, has changed at a stroke: Android animates that change itself, from the
+     * first frame in the new size, where the old arrangement would stand stretched or squeezed. Called in composition,
+     * before anything reads the arrangement.
+     */
+    fun leap(width: Int, height: Int, covered: Float, wanted: Arrangement) {
+        val leapt = lastWidth > 0 && (covered != lastCovered || leaps(lastWidth, lastHeight, width, height))
+        lastCovered = covered
+        lastWidth = width
+        lastHeight = height
+        if (leapt) take(wanted)
+    }
+
+    /** Takes [wanted] with its number of columns, not moving there. */
+    fun take(wanted: Arrangement) {
+        columnsShown.floatValue = wanted.columns.toFloat()
+        columns = wanted.columns
+        shown = wanted
+    }
+
     /** The map's column; 0 without one. */
     fun mapPx(density: Density): Int = if (!map || width <= 0) 0 else (mapColumnDp(width / density.density) * density.density).roundToInt().coerceAtMost(width)
 
     /** What the pages and the title bar have: the width left of the map. */
     fun contentPx(density: Density): Int = width - mapPx(density)
 
-    /** The serving panel's width on a page: the cell table's column when [pinned], else the pages'. */
+    /** The left column's width when [pinned], else the pages'. */
     fun modemPx(density: Density): Int {
         val content = contentPx(density)
         if (!pinned || width <= 0) return content
+        if (shown.halves) return content / 2
         val scale = scale()
         return (modemColumnDp(width / density.density, content / density.density, scale) * density.density).roundToInt().coerceIn(0, content)
     }
 
+    /** The serving panel is over the left column alone; else over all the pages, which start below it. */
+    val panelBeside get() = pinned && !shown.halves
+
+    /** The serving panel's width on a page. */
+    fun panelPx(density: Density): Int = if (panelBeside) modemPx(density) else contentPx(density)
+
     /** The pager's width. */
     fun pagerPx(density: Density): Int = contentPx(density) - if (pinned) modemPx(density) else 0
 
-    /** The map's card on the full map: in a wide window as wide as a modem column, at the left. */
+    /** The map's card on the full map: in columns as wide as a modem column, at the left. */
     fun cardPx(density: Density): Int {
         if (!wide || width <= 0) return width
+        if (shown.halves) return width / 2
         val dp = width / density.density
         return ((dp * MODEM_SHARE).coerceIn(MODEM_LEAST_DP * scale(), MODEM_MOST_DP * scale()) * density.density).roundToInt().coerceAtMost(width)
     }
@@ -133,7 +194,17 @@ internal class WideColumns(start: Arrangement, private val scale: () -> Float) {
     }
 }
 
-/** The modem column: [WideColumns.modemPx] wide, read at layout. */
+/**
+ * Gives [columns] the window's width before the content is measured. Known only after the first layout, it would
+ * leave the pager 0 px wide there, and a pager of that width moves to its last page.
+ */
+internal fun Modifier.measuredFor(columns: WideColumns): Modifier = layout { measurable, constraints ->
+    if (constraints.hasBoundedWidth) columns.width = constraints.maxWidth
+    val placeable = measurable.measure(constraints)
+    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+}
+
+/** The left column: [WideColumns.modemPx] wide, read at layout. */
 internal fun Modifier.modemColumn(columns: WideColumns): Modifier = widthPx(columns::modemPx)
 
 /** The pages' part of the window, left of the map's column. */

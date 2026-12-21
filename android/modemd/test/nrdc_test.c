@@ -29,8 +29,9 @@ static void put_word(uint8_t *p, int at, uint32_t v) { for (int i = 0; i < 4; i+
 static void put_half(uint8_t *p, int at, unsigned v) { p[at] = (uint8_t)v; p[at + 1] = (uint8_t)(v >> 8); }
 static uint32_t level_q7(double db) { return (uint32_t)(int32_t)lround(db * 128); }
 
-struct nr { int cc, pci; uint32_t ssb, dl; int band; };
-static const struct nr PCELL = { 0, 522, 647328, 650006, 77 };
+/* ul: the uplink channel; a cell listed alone without one is the camped cell, not a configured carrier. */
+struct nr { int cc, pci; uint32_t ssb, dl; int band; uint32_t ul; };
+static const struct nr PCELL = { 0, 522, 647328, 650006, 77, 650006 };   /* TDD: UL on the DL channel */
 /* SCG carriers: numbered from 0 again, 100 MHz apart (1667 channels of 60 kHz). */
 static struct nr scg[7];
 
@@ -49,6 +50,7 @@ static void b825_log(int minor, const struct nr *mcg, int n, const struct nr *se
         c[0] = (uint8_t)cell->cc;
         put_half(c, 1, (unsigned)cell->pci);
         put_word(c, 3, cell->dl);
+        put_word(c, 7, cell->ul);
         put_word(c, 11, cell->ssb);
         put_half(c, 15, (unsigned)cell->band);
         /* 100 MHz: code 14 from 3.3 on (35 and 45 MHz in the list), 12 before */
@@ -74,6 +76,7 @@ static void b825_old(const struct nr *cell, int stray) {
     c[0] = (uint8_t)cell->cc;
     put_half(c, 1, (unsigned)cell->pci);
     put_word(c, 3, cell->dl);
+    put_word(c, 7, cell->ul);
     put_word(c, 11, cell->ssb);
     put_half(c, 15, (unsigned)cell->band);
     c[18] = 12;
@@ -226,6 +229,7 @@ int main(void) {
         p[70] = 5;
         put_half(p + 72, 1, (unsigned)PCELL.pci);
         put_word(p + 72, 3, PCELL.dl);
+        put_word(p + 72, 7, PCELL.ul);
         put_word(p + 72, 11, PCELL.ssb);
         put_half(p + 72, 15, 77);
         p[72 + 18] = 14;

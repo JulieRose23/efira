@@ -1,32 +1,37 @@
 package com.efira.app.modem
 
-import com.efira.app.modem.qc.nrBandIn
 import com.efira.app.modem.qc.nrBandsForArfcn
 import java.util.IdentityHashMap
 
 /**
- * Picks the band of NR cells the modem gives none for (most neighbours) when two bands hold the channel: n77/n78 at
- * 3.3–3.8 GHz, n257/n261 at 27.5–28.35 GHz, n257/n258 at 26.5–27.5 GHz. In order: the band RRC gave the frequency
- * ([frame]'s [NrFrame.ssbCarriers]: measurement objects, SIB4, configured cells), the band of a serving NR cell holding
- * the channel, then the country's band ([nrBandIn], by the SIM's MCC). Otherwise the cell keeps none and
- * [RadioCell.bandName] names the most common band. Without this, Verizon n261 neighbours showed as n257.
+ * Names the band of NR cells given none (most neighbours; QMI names none at all) where several bands hold the channel:
+ * n77/n78 at 3.3–3.8 GHz, n257/n261 at 27.5–28.35 GHz, n41/n90, n1/n65/n66. Only a band something said, in order: the
+ * modem's carrier with the cell's PCI and SSB channel, the band RRC gave the serving cell ([frame]: a sync, SIB1, an
+ * SCell's configuration) or the frequency ([NrFrame.ssbCarriers]: measurement objects, SIB4, configured cells), then
+ * the band of a serving cell on the same SSB channel (the same carrier). Otherwise the cell keeps none and shows none
+ * ([RadioCell.bandName]): no band is picked by country or by use, so Verizon's n261 neighbours never read as n257.
  */
 fun ResolvedSim.withNrBands(frame: NrFrame?): ResolvedSim {
     // Called on every reading; most have no band-less NR cell, so nothing is allocated.
     if (sim.cells.none { it.rat == Rat.NR && it.band == null }) return this
-    val serving = sim.cells.filter { it.rat == Rat.NR && it.role != CellRole.NEIGHBOUR }.mapNotNull { it.band }
-    val mcc = sim.cells.firstNotNullOfOrNull { it.mcc?.toIntOrNull() }
+    val carriers = sim.diag?.nr.orEmpty()
     val told = frame?.ssbCarriers.orEmpty()
+    val sa = isNrSa()
+    val configured = frame?.serving(sa) { cell, _ -> cell.band }
     val named = IdentityHashMap<RadioCell, RadioCell>()
     for (cell in sim.cells) {
         if (cell.rat != Rat.NR || cell.band != null) continue
         val arfcn = cell.arfcn?.toLong() ?: continue
         val holding = nrBandsForArfcn(arfcn)
         if (holding.size < 2) continue
-        val band = told[arfcn]?.band?.takeIf { it in holding }
-            ?: serving.firstOrNull { it in holding }
-            ?: mcc?.let { nrBandIn(holding, it) }
-            ?: continue
+        val serving = cell.role != CellRole.NEIGHBOUR
+        val isPrimary = sa && cell.role == CellRole.PRIMARY
+        val band = sequenceOf(
+            { carriers.firstOrNull { it.pci == cell.pci && it.arfcn == arfcn }?.band },
+            { if (serving) configured?.invoke(cell.pci, arfcn, null, isPrimary, if (isPrimary) cell.cellId else null) else null },
+            { told[arfcn]?.band },
+            { sim.cells.firstOrNull { it !== cell && it.rat == Rat.NR && it.role != CellRole.NEIGHBOUR && it.arfcn == cell.arfcn }?.band },
+        ).firstNotNullOfOrNull { said -> said()?.takeIf { it in holding } } ?: continue
         named[cell] = cell.copy(band = band)
     }
     if (named.isEmpty()) return this
@@ -38,24 +43,72 @@ fun ResolvedSim.withNrBands(frame: NrFrame?): ResolvedSim {
 
 /**
  * Marks NR-DC's secondary cell group among the SIM's NR carriers on SA ([com.efira.app.modem.qc.DiagNrCarrier.scg],
- * [com.efira.app.modem.qc.DiagNrCarrier.pscell]). Qualcomm names the group's carriers (B825's second list), MediaTek
- * only its SpCell, Shannon none; so a carrier also counts as the group's where it is a cell of the SCG RRC configured
- * ([NrFrame.secondary]: PSCell, SCells), by PCI and SSB channel where RRC gave one. The PSCell is the group's carrier
- * matching the PCI of the SpCell set by RRC's sync, and its SSB channel where the sync names one (the group's carriers
- * may share a PCI). Without RRC (anonymized logs zero the SCG) only what the modem named stays marked, and no PSCell.
+ * [com.efira.app.modem.qc.DiagNrCarrier.pscell]). A Shannon modem names the group and its PSCell, Qualcomm the group's
+ * carriers (B825's second list), MediaTek only its SpCell; so a carrier also counts as the group's where it is a cell of
+ * the SCG RRC configured ([NrFrame.secondary]: PSCell, SCells), by PCI and SSB channel where RRC gave one. The PSCell is
+ * the group's carrier matching the PCI of the SpCell set by RRC's sync, and its SSB channel where the sync names one (the
+ * group's carriers may share a PCI). Without RRC (anonymized logs zero the SCG) only what the modem named stays marked.
  * EN-DC's leg ([NrFrame.nrdc] false) is no second NR group: nothing is marked from it.
  */
 fun ResolvedSim.withPscell(frame: NrFrame?): ResolvedSim {
     val diag = sim.diag ?: return this
     val group = frame?.secondary?.takeIf { it.nrdc } ?: return this
     if (sim.mode != NetworkMode.NR_SA && primary?.cell?.rat != Rat.NR) return this
+    if (diag.nr.any { it.pscell }) return this
     fun com.efira.app.modem.qc.DiagNrCarrier.isCell(pci: Int?, ssb: Long?) = pci != null && this.pci == pci && (ssb == null || arfcn == ssb)
     val cells = listOf(group.pci to group.ssbArfcn) + group.scells.values.map { it.pci to it.ssbArfcn }
     val grouped = diag.nr.map { c -> if (c.scg || c.pcell == true || cells.none { (pci, ssb) -> c.isCell(pci, ssb) }) c else c.copy(scg = true) }
+    if (grouped.none { it.scg }) withCountedGroup(group)?.let { return it }
     val at = grouped.indexOfFirst { it.scg && it.isCell(group.pci, group.ssbArfcn) }
     val nr = if (at < 0 || grouped[at].pscell) grouped else grouped.mapIndexed { index, carrier -> if (index == at) carrier.copy(pscell = true) else carrier }
     if (nr.indices.all { nr[it] === diag.nr[it] }) return this
     return ResolvedSim(sim.copy(diag = diag.copy(nr = nr)), operator, primary, secondary, neighbours)
+}
+
+/**
+ * Adds NR-DC's secondary group as RRC configured it ([group]) where the modem's records of it are missing but its MAC
+ * counts the group's cells ([com.efira.app.modem.qc.DiagStats.nrUnnamed], by the serving-cell indices RRC gave): logs of
+ * Shannon helpers before v47. Their levels are those the modem gave them as neighbours, where it did. Null if the MAC
+ * counts none of them.
+ */
+private fun ResolvedSim.withCountedGroup(group: NrFrame): ResolvedSim? {
+    val diag = sim.diag ?: return null
+    val rates = diag.nrUnnamed.associateBy { it.index }
+    val cells = listOfNotNull(group.servCellIndex?.let { index -> group.pcell?.let { index to it.copy(pci = group.pci, ssbArfcn = group.ssbArfcn) } }) +
+        group.scells.entries.sortedBy { it.key }.map { it.key to it.value }
+    if (cells.none { it.first in rates }) return null
+    val heard = neighbours.associateBy { it.cell.pci to it.cell.arfcn }
+    val first = (diag.nr.maxOfOrNull { it.cc } ?: -1) + 1
+    val added = cells.mapNotNull { (index, cell) ->
+        val pci = cell.pci ?: return@mapNotNull null
+        val ssb = cell.ssbArfcn ?: return@mapNotNull null
+        Triple(index, cell, heard[pci to ssb.toInt()]) to (pci to ssb)
+    }
+    if (added.isEmpty()) return null
+    val carriers = added.mapIndexed { n, (told, cell) ->
+        val (index, configured, match) = told
+        val level = match?.cell
+        val rate = rates[index]
+        com.efira.app.modem.qc.DiagNrCarrier(
+            cc = first + n, pcell = false, pci = cell.first, arfcn = cell.second, dlArfcn = null, band = configured.band, bandwidthMhz = configured.widthMhz,
+            scsKhz = null, maxLayers = null, rsrp = level?.rsrp, rsrq = level?.rsrq, sinr = level?.sinr, cqi = null, ri = null, transportBlocks = 0,
+            mbps = rate?.downMbps ?: 0.0, ulMbps = rate?.upMbps?.takeIf { it > 0 }, bler = null, mcs = null, rbs = null, layers = null, modulation = null, rxAntennas = null,
+            ulMacMbps = rate?.upMbps?.takeIf { it > 0 }, dlMacMbps = rate?.downMbps, ssb = level?.beam, scg = true, pscell = index == group.servCellIndex,
+        )
+    }
+    val serving = added.map { (told, cell) ->
+        val (_, configured, match) = told
+        val known = match?.cell ?: RadioCell(rat = Rat.NR, role = CellRole.SECONDARY, pci = cell.first, arfcn = cell.second.toInt())
+        ResolvedCell(
+            known.copy(role = CellRole.SECONDARY, band = configured.band ?: known.band, bandwidthKhz = configured.widthMhz?.times(1000)), match?.azimuth, match?.file,
+        )
+    }
+    val moved = added.mapNotNull { (told, _) -> told.third }
+    val left = neighbours.filter { n -> moved.none { it === n } }
+    return ResolvedSim(
+        sim.copy(cells = sim.cells.filter { it.role != CellRole.NEIGHBOUR } + serving.map { it.cell } + left.map { it.cell }, diag = diag.copy(nr = diag.nr + carriers)),
+        operator, primary, secondary + serving, left,
+    )
 }
 
 /**
@@ -99,76 +152,114 @@ fun ResolvedSim.withNrMaxPower(bands: CapabilityBands?): ResolvedSim {
  */
 fun ResolvedSim.withNrPowerLimit(frame: NrFrame?): ResolvedSim {
     val diag = sim.diag ?: return this
-    val limit = frame?.serving { cell, group -> listOfNotNull(cell.pMax, group.groupPMax).minOrNull() } ?: return this
+    val sa = isNrSa()
+    val limit = frame?.serving(sa, blocksSib1 = { it.ulInfo }) { cell, group -> listOfNotNull(cell.pMax, group.groupPMax).minOrNull() } ?: return this
     val nr = diag.nr.map { c ->
         val band = c.band ?: com.efira.app.modem.qc.nrBandForArfcn(c.arfcn)
-        val dbm = limit(c.pci, c.arfcn, band, c.isMcgPcell())?.toDouble()
+        val dbm = limit(c.pci, c.arfcn, band, c.isMcgPcell(sa), primaryNciFor(c))?.toDouble()
         if (dbm == null || dbm == c.ulPowerLimit) c else c.copy(ulPowerLimit = dbm)
     }
     if (nr.indices.all { nr[it] === diag.nr[it] }) return this
     return ResolvedSim(sim.copy(diag = diag.copy(nr = nr)), operator, primary, secondary, neighbours)
 }
 
-/** Whether a carrier is the MCG PCell: null where the modem did not say (Qualcomm without B823). */
-private fun com.efira.app.modem.qc.DiagNrCarrier.isMcgPcell(): Boolean? = if (scg) false else pcell
+/** True when the SIM is not on EN-DC beside an LTE anchor (covers SA and NONE-mode readings with MCG carriers). */
+private fun ResolvedSim.isNrSa(): Boolean =
+    sim.mode != NetworkMode.NR_NSA && primary?.cell?.rat != Rat.LTE && sim.primary?.rat != Rat.LTE
 
 /**
- * What [pick] gives for the serving cell of the frame (either group) that a carrier or cell is, found by PCI, SSB
- * channel, band and whether it is the MCG PCell ([primary]; null: not known). Cells [pick] gives nothing for are passed
- * over. A cell with the same PCI and SSB channel comes first; then one RRC gave no SSB channel for, matched by PCI.
- * The MCG PCell is such a cell (its SSB channel comes only with a sync, so it may be another cell's), and an SCell
- * can share its PCI on another channel (Jio n78: PCell 100 MHz, SCell 30 MHz, both PCI 302): a carrier known not to be
- * the PCell does not take the PCell's. Null when none gives anything.
+ * The NCI of the MCG PCell carrier [c] in SA, taken from [ResolvedSim.primary] only when its PCI and SSB channel are
+ * known and match [c]; null for SCells, in NSA, or when the reading lacks a matching PCI/channel or NCI.
  */
-private fun <T : Any> NrFrame.serving(pick: (cell: NrDuplexing, group: NrFrame) -> T?): ((pci: Int?, ssb: Long?, band: Int?, primary: Boolean?) -> T?)? {
-    class Told(val pci: Int?, val ssb: Long?, val band: Int?, val value: T, val primary: Boolean)
+private fun ResolvedSim.primaryNciFor(c: com.efira.app.modem.qc.DiagNrCarrier): Long? {
+    if (c.scg || c.pcell == false) return null
+    val p = primary?.cell?.takeIf { it.rat == Rat.NR } ?: return null
+    if (p.pci == null || p.pci != c.pci) return null
+    if (p.arfcn == null || p.arfcn.toLong() != c.arfcn) return null
+    return p.cellId
+}
+
+/** Whether a carrier is the MCG PCell: false in NSA or SCG; null where the modem did not say. */
+private fun com.efira.app.modem.qc.DiagNrCarrier.isMcgPcell(sa: Boolean): Boolean? = if (!sa || scg) false else pcell
+
+/**
+ * What [pick] gives for the serving cell of the frame (MCG and NR-DC SCG in SA; EN-DC SCG only in NSA) matching PCI,
+ * SSB channel and band ([fitsNrBand]). When no active dedicated cell gives a value and the cell is not blocked by
+ * [blocksSib1], falls back in SA to the cell's own SIB1 via [NrFrame.sib1For] (named `(ssb, pci)` or NCI).
+ * Null when none gives anything.
+ */
+private fun <T : Any> NrFrame.serving(
+    sa: Boolean,
+    blocksSib1: (NrDuplexing) -> Boolean = { false },
+    pick: (cell: NrDuplexing, group: NrFrame) -> T?,
+): ((pci: Int?, ssb: Long?, band: Int?, primary: Boolean?, nci: Long?) -> T?)? {
+    class Told(val pci: Int, val ssb: Long?, val band: Int?, val cell: NrDuplexing, val value: T?, val primary: Boolean)
     val told = buildList {
         fun group(group: NrFrame, master: Boolean) {
-            group.pcell?.let { cell -> pick(cell, group)?.let { add(Told(group.pci, group.ssbArfcn.takeIf { !master }, cell.band, it, primary = master)) } }
+            val gPci = group.pci
+            if (gPci != null) {
+                group.pcell?.let { cell -> add(Told(gPci, group.ssbArfcn, cell.band, cell, pick(cell, group), primary = master)) }
+            }
             for (cell in group.scells.values) {
                 val pci = cell.pci ?: continue
-                pick(cell, group)?.let { add(Told(pci, cell.ssbArfcn, cell.band, it, primary = false)) }
+                add(Told(pci, cell.ssbArfcn, cell.band, cell, pick(cell, group), primary = false))
             }
         }
-        group(this@serving, master = true)
-        secondary?.let { group(it, master = false) }
+        if (sa) {
+            group(this@serving, master = true)
+            secondary?.takeIf { it.nrdc }?.let { group(it, master = false) }
+        } else {
+            secondary?.takeIf { !it.nrdc }?.let { group(it, master = false) }
+        }
     }
-    if (told.isEmpty()) return null
-    return { pci, ssb, band, primary ->
-        fun Told.fits() = band == null || this.band == null || band == this.band
-        (told.firstOrNull { t -> t.fits() && t.pci != null && t.pci == pci && t.ssb != null && t.ssb == ssb }
+    val hasSib1 = sa && (nrSib1.isNotEmpty() || nrSib1ByNci.isNotEmpty())
+    if (told.none { it.value != null } && !hasSib1) return null
+    return lookup@{ pci, ssb, band, primary, nci ->
+        val hit = told.firstOrNull { t -> t.value != null && fitsNrBand(t.band, ssb, band) && t.pci == pci && t.ssb != null && t.ssb == ssb }
             ?: told.firstOrNull { t ->
-                t.fits() && when {
-                    t.pci != null -> t.pci == pci && t.ssb == null && !(t.primary && primary == false)
-                    // SIB1 without a PCI (Shannon): only the MCG PCell, matched by band.
-                    else -> primary == true && t.primary && band != null && band == t.band
-                }
-            })?.value
+                t.value != null && fitsNrBand(t.band, ssb, band) && t.pci == pci && t.ssb == null && !(t.primary && primary == false)
+            }
+        if (hit != null) return@lookup hit.value
+        if (!hasSib1 || primary == false) return@lookup null
+        val blocked = told.any { t ->
+            t.primary && fitsNrBand(t.band, ssb, band) && t.pci == pci && (t.ssb == null || t.ssb == ssb) && blocksSib1(t.cell)
+        }
+        if (blocked) return@lookup null
+        val sib = sib1For(pci, ssb, band, nci) ?: return@lookup null
+        val group = if (this@serving.pci == null || this@serving.pci == pci) this@serving else NrFrame()
+        pick(sib, group)
     }
 }
 
 /**
  * Replaces each NR serving carrier's width with the one RRC gave its cell ([frame]: SIB1, a sync, an SCell's
- * sCellConfigCommon): the carrier's width, not the BWP the phone is in. In idle an Exynos 5400 reports the initial
- * BWP: 60 MHz on O2.de's 70 MHz n78 (162 of 189 RBs), 20 on vodafone.de's 25 MHz n3 (106 of 133). SCells and PSCells
- * match by PCI and SSB channel; the PCell by PCI where the frame has one (Shannon's SIB1 has none) and by band, so a
- * SIB1 of another cell read while scanning is ignored, and never an SCell sharing its PCI ([serving]). The modem's
- * width stays where RRC gave none.
+ * sCellConfigCommon): the carrier's width, not the BWP the phone is in. Active dedicated cells match by PCI and SSB
+ * channel (and band via [fitsNrBand]); SIB1 fallback in SA matches by `(ssb, pci)` or NCI only ([serving]). The
+ * modem's width stays where RRC gave none; with neither, the serving cell's of the same PCI and SSB channel.
+ *
+ * Also fills in a carrier's band the modem left out ([carrierBand]): Qualcomm names it only for a carrier it saw
+ * configured (B825), so a recording begun with the NR leg up has none.
  */
 fun ResolvedSim.withNrWidths(frame: NrFrame?): ResolvedSim {
-    val width = frame?.serving { cell, _ -> cell.widthMhz } ?: return this
     val diag = sim.diag
+    val sa = isNrSa()
+    val width = frame?.serving(sa) { cell, _ -> cell.widthMhz }
+    // Called on every reading; without RRC most have nothing to fill in.
+    if (width == null && diag?.nr.orEmpty().none { (it.band ?: 0) == 0 || it.bandwidthMhz == null }) return this
+    val told = frame?.ssbCarriers.orEmpty()
     val nr = diag?.nr?.map { c ->
-        val band = c.band ?: com.efira.app.modem.qc.nrBandForArfcn(c.arfcn)
-        val mhz = width(c.pci, c.arfcn, band, c.isMcgPcell()) ?: return@map c
-        if (mhz == c.bandwidthMhz) c else c.copy(bandwidthMhz = mhz)
+        val band = c.band?.takeIf { it > 0 } ?: carrierBand(c.arfcn, told)
+        val mhz = width?.invoke(c.pci, c.arfcn, band ?: com.efira.app.modem.qc.nrBandForArfcn(c.arfcn), c.isMcgPcell(sa), primaryNciFor(c))
+            ?: c.bandwidthMhz ?: servingWidth(c)
+        if (band == c.band && mhz == c.bandwidthMhz) c else c.copy(band = band, bandwidthMhz = mhz)
     }
     val renamed = IdentityHashMap<RadioCell, RadioCell>()
-    for (cell in sim.cells) {
+    if (width != null) for (cell in sim.cells) {
         if (cell.rat != Rat.NR || cell.role == CellRole.NEIGHBOUR) continue
         val band = cell.band ?: cell.arfcn?.let { com.efira.app.modem.qc.nrBandForArfcn(it.toLong()) }
         // In SA the PCell is PRIMARY and its SCells SECONDARY; beside LTE the leg is SECONDARY, matched in its own group.
-        val mhz = width(cell.pci, cell.arfcn?.toLong(), band, cell.role == CellRole.PRIMARY) ?: continue
+        val isPrimary = sa && cell.role == CellRole.PRIMARY
+        val mhz = width(cell.pci, cell.arfcn?.toLong(), band, isPrimary, if (isPrimary) cell.cellId else null) ?: continue
         if (cell.bandwidthKhz != mhz * 1000) renamed[cell] = cell.copy(bandwidthKhz = mhz * 1000)
     }
     val carriersSame = nr == null || nr.indices.all { nr[it] === diag.nr[it] }
@@ -179,3 +270,18 @@ fun ResolvedSim.withNrWidths(frame: NrFrame?): ResolvedSim {
         operator, primary?.renamed(), secondary.map { it.renamed() }, neighbours.map { it.renamed() },
     )
 }
+
+/**
+ * The band of an NR carrier on SSB channel [arfcn] that the modem named none for: the one RRC gave the frequency
+ * ([told], [NrFrame.ssbCarriers]), else the only band holding the channel (38.101-1 Table 5.4.2.3-1). Null on a
+ * channel several bands hold (n77/n78, n41/n90, n1/n65/n66) that RRC did not name: no band is guessed.
+ */
+private fun carrierBand(arfcn: Long, told: Map<Long, SsbCarrier>): Int? {
+    val holding = nrBandsForArfcn(arfcn)
+    return told[arfcn]?.band?.takeIf { it in holding } ?: holding.singleOrNull()
+}
+
+/** Width, MHz, of the serving NR cell with [c]'s PCI and SSB channel, as the source gave it; null if none is listed. */
+private fun ResolvedSim.servingWidth(c: com.efira.app.modem.qc.DiagNrCarrier): Int? =
+    sim.cells.firstOrNull { it.rat == Rat.NR && it.role != CellRole.NEIGHBOUR && it.pci == c.pci && it.arfcn?.toLong() == c.arfcn }
+        ?.bandwidthKhz?.takeIf { it > 0 }?.let { it / 1000 }

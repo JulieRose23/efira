@@ -12,16 +12,21 @@ static int dl_mod_index(unsigned bits_per_symbol) {
 
 /* Adds a block addressed to the phone to its carrier's window. `mod` is its modulation's index among QPSK … 1024QAM,
  * -1 when the log names none. A retransmission mostly carries an MCS index that only names the modulation (29 to 31,
- * and 28 with QPSK on the 256QAM table): such a block counts for throughput and errors, not for the MCS mean. */
+ * and 28 with QPSK on the 256QAM table): such a block counts for throughput, not for the MCS mean. */
 static void lte_dl_block(struct lte_win *w, int codeword, int passed, int bytes, int rbs, int mcs, int mod) {
     w->blocks++;
     if (passed) w->bytes_passed += bytes;
-    else w->failed++;
     w->cw[codeword].bytes += bytes;
     mean_add(&w->rbs, rbs);
     mean_add(&w->mcs_all, mcs);
     if (mcs < 28 || (mcs == 28 && mod != 0)) mean_add(&w->cw[codeword].mcs, mcs);
     if (mod >= 0) w->cw[codeword].mod[mod]++;
+}
+
+/* Counts a block of any RNTI kind for its carrier's BLER. */
+static void lte_dl_decoded(struct lte_win *w, int passed) {
+    w->decoded++;
+    if (!passed) w->failed++;
 }
 
 /* Versions 3 and 4: first carrier only, record length depending on the block count. A record is a six-byte header plus
@@ -37,6 +42,7 @@ static void b173_early(const uint8_t *p, int n) {
         const uint8_t *rec = take(&log, size);
         if (!rec) return;
         for (const uint8_t *tb = rec + 6; tb < rec + 6 + 6 * (blocks < 2 ? blocks : 2); tb += 6) {
+            lte_dl_decoded(w, tb[0] >> 7);
             if ((tb[1] & 15) > 1) continue;
             lte_dl_block(w, tb[1] >> 4 & 1, tb[0] >> 7, le16(tb + 2) & 0x3FFF, p[0] == 3 ? rec[2] : tb[5], tb[4], -1);
             own = 1;
@@ -45,9 +51,15 @@ static void b173_early(const uint8_t *p, int n) {
     }
 }
 
-/* Table versions: fixed-size records with room for two blocks. Only blocks for the phone's own identity count (RNTI
- * kinds 0 and 1). The codeword is the bit after the RNTI kind: a lone block at rank 2 keeps its own, whatever its
- * slot in the record. */
+/* A block's modulation by its MCS without 256QAM (36.213 table 7.1.7.1-1), as dl_mod_index(); 29-31 are repeats. */
+static int dl_mod_of_mcs(unsigned mcs) {
+    return mcs <= 9 || mcs == 29 ? 0 : mcs <= 16 || mcs == 30 ? 1 : mcs <= 31 ? 2 : -1;
+}
+
+/* Table versions: fixed-size records with room for two blocks. Only blocks for the phone's own identity (RNTI kinds
+ * 0 and 1) count beyond the BLER. The codeword is the bit after the RNTI kind: a lone block at rank 2 keeps its own,
+ * whatever its slot in the record. Versions without a modulation column (5 and 16..20, Cat-M1/pre-256QAM) derive modulation from
+ * the MCS table. Versions 17..20 carry Cat-M1 CE mode, repetition count and narrowband index when repetition_total > 0. */
 static void b173_records(const int32_t *L, const uint8_t *p, int n) {
     int records = whole(n - L[B173_FIRST], (int)f_get(p, L[B173_RECORDS]), L[B173_SIZE]);
     for (const uint8_t *rec = p + L[B173_FIRST]; records-- > 0; rec += L[B173_SIZE]) {
@@ -57,9 +69,21 @@ static void b173_records(const int32_t *L, const uint8_t *p, int n) {
         int own = 0;
         for (unsigned t = 0; t < 2 && t < blocks; t++) {
             const uint8_t *tb = rec + L[B173_TB_FIRST] + t * L[B173_TB_SIZE];
+            lte_dl_decoded(w, (int)f_get(tb, L[B173_PASS]));
             if (f_get(tb, L[B173_RNTI]) > 1) continue;
+            unsigned mcs = f_get(tb, L[B173_MCS]);
             lte_dl_block(w, (int)bits(tb, f_end(L[B173_RNTI]), 1), (int)f_get(tb, L[B173_PASS]), (int)f_get(tb, L[B173_BYTES]),
-                         (int)f_get(tb, L[B173_RBS]), (int)f_get(tb, L[B173_MCS]), dl_mod_index(f_get(tb, L[B173_MOD])));
+                         (int)f_get(tb, L[B173_RBS]), (int)mcs,
+                         !f_has(L[B173_MOD]) ? dl_mod_of_mcs(mcs) : dl_mod_index(f_get(tb, L[B173_MOD])));
+            if (f_has(L[B173_REP_TOTAL])) {
+                unsigned rep_total = f_get(tb, L[B173_REP_TOTAL]);
+                if (rep_total > 0) {
+                    mean_add(&w->dl_rep, (double)rep_total);
+                    w->ce_mode[f_get(tb, L[B173_CE_MODE]) & 1]++;
+                    w->nb_idx = (int)f_get(tb, L[B173_NB_IDX]);
+                    w->has_nb_idx = 1;
+                }
+            }
             own = 1;
         }
         if (own) mean_add(&w->layers, f_get(rec, L[B173_LAYERS]));
@@ -133,11 +157,13 @@ static void b16d_record(const int32_t *L, const uint8_t *rec, int longer) {
         mean_add(&c->win.pucch_power, f_sget(rec, f_moved(L[B16D_PUCCH_POWER], 8 * longer)));
         return;
     }
-    unsigned mcs = f_get(rec, f_moved(L[B16D_MCS], 8 * longer));
-    if (f_has(L[B16D_ANTENNAS])) c->ul_antennas = (struct stamped){ now_ms(), (int)f_get(rec, L[B16D_ANTENNAS]) };
+    if (f_has(L[B16D_ANTENNAS])) c->ul_antennas = (struct stamped){ now_ms(), (int)f_get(rec, f_moved(L[B16D_ANTENNAS], 8 * longer)) };
     c->win.pusch++;
     if (f_get(rec, f_moved(L[B16D_RETX], 8 * longer))) c->win.pusch_repeats++;
-    if (mcs <= 28) mean_add(&c->win.ul_mcs, mcs);       /* 29-31 only name a retransmission's redundancy version */
+    if (f_has(L[B16D_MCS])) {
+        unsigned mcs = f_get(rec, f_moved(L[B16D_MCS], 8 * longer));
+        if (mcs <= 28) mean_add(&c->win.ul_mcs, mcs);       /* 29-31 only name a retransmission's redundancy version */
+    }
 }
 
 /* LTE GM TX Report. Read in two passes: a log that does not end exactly with its last record is ignored entirely, so
@@ -159,14 +185,20 @@ static void b16d(const uint8_t *p, int n) {
 
 /* ── B126: how the downlink is sent ────────────────────────────────────────────────────────────────────────── */
 
+static void scell_b126(int carrier, int pci, int sfn_sf);
+
 /* LTE PDSCH Demapper Configuration: one carrier per log; rank and transmission scheme of each record for the phone,
- * antennas of the last. A transmit antenna code of 3 is unknown and keeps the previous count. */
+ * antennas of the last. A transmit antenna code of 3 is unknown and keeps the previous count. Single-record versions
+ * with a carrier index (103–104, 122–124) also carry the cell's PCI at bit 8, which pairs SCell carriers with B179's RRC
+ * indices when older CSF logs have no SCell index. */
 static void b126(const uint8_t *p, int n) {
     const int32_t *L = n < 8 ? NULL : LAYOUT(B126, p[0]);
-    unsigned carrier = L ? f_get(p, L[B126_CARRIER]) : SLOTS;
+    if (!L || !f_within(L[B126_CARRIER], n)) return;
+    unsigned carrier = f_get(p, L[B126_CARRIER]);
     if (carrier >= SLOTS) return;
     struct lte_win *w = &S->lte[carrier].win;
     int records = whole(n - L[B126_FIRST], f_has(L[B126_RECORDS]) ? (int)f_get(p, L[B126_RECORDS]) : 1, L[B126_SIZE]);
+    int own = 0;
     for (const uint8_t *rec = p + L[B126_FIRST]; records-- > 0; rec += L[B126_SIZE]) {
         if (f_get(rec, L[B126_RNTI]) > 1) continue;
         unsigned tx = f_get(rec, L[B126_TX]) & 3;
@@ -175,13 +207,14 @@ static void b126(const uint8_t *p, int n) {
         w->scheme[f_get(rec, L[B126_SCHEME]) & 15]++;
         if (tx < 3) w->tx = 1 << tx;
         w->rx = (int)(f_get(rec, L[B126_RX]) & 3) + 1;
+        own = 1;
     }
+    if (own && carrier > 0 && !f_has(L[B126_RECORDS])) scell_b126((int)carrier, (int)bits(p, 8, 9), (int)bits(p, 17, 14));
 }
 
 /* ── B14D, B14E, B115: channel state reports and the cyclic prefix ───────────────────────────────────────────
- * Seen on a Snapdragon 750G (X52): B14D version 162, B14E version 163, B115 version 122 (128 from an X105, below).
- * Versions 162-165 of the periodic log and 162-164 of the aperiodic one keep every field used here at the same bits;
- * other versions are skipped. */
+ * Seen on a Snapdragon 435 (B14D version 24, B14E 23), on an X52 (162 and 163, B115 version 122) and later modems
+ * (B115 version 128 from an X105, below). */
 
 /* A codeword's CQI into its window: 1 to 15 into the mean, 0 counted apart; -1 (none) changes nothing. */
 static void csf_cqi(struct lte_win *w, int codeword, int cqi) {
@@ -220,24 +253,33 @@ static void csf_numbers(const uint8_t *p, int n, int newest) {
 }
 
 /* LTE LL1 PUCCH CSF: periodic reports. Type 3 carries the rank, types 2 and 4 the wideband CQI (2 with the precoding
- * matrix); subband reports (type 1) are not counted. A second-codeword CQI of 0 means there is none. */
+ * matrix); subband reports (type 1) are not counted. A second-codeword CQI of 0 means there is none. The oldest
+ * versions count the types from 0. */
 static void b14d(const uint8_t *p, int n) {
     csf_numbers(p, n, 165);
-    if (n < 16 || p[0] < 162 || p[0] > 165) return;
-    int carrier = (int)bits(p, 22, 4), type = (int)bits(p, 34, 4), second = (int)bits(p, 56, 4);
-    if (type == 3) csf_report(carrier, (struct csf){ { -1, -1 }, -1, (int)bits(p, 88, 2) + 1 });
+    const int32_t *L = n < 1 ? NULL : LAYOUT(B14D, p[0]);
+    if (!L || n < L[B14D_LENGTH]) return;
+    int carrier = (int)f_get(p, L[B14D_CARRIER]), type = (int)f_get(p, L[B14D_TYPE]) + L[B14D_TYPE_PLUS];
+    int second = (int)f_get(p, L[B14D_CQI + 1]);
+    if (type == 3) csf_report(carrier, (struct csf){ { -1, -1 }, -1, (int)f_get(p, L[B14D_RANK]) + 1 });
     if (type == 2 || type == 4)
-        csf_report(carrier, (struct csf){ { (int)bits(p, 52, 4), second ? second : -1 }, type == 2 ? (int)bits(p, 60, 4) : -1, -1 });
+        csf_report(carrier, (struct csf){ { (int)f_get(p, L[B14D_CQI]), second ? second : -1 }, type == 2 ? (int)f_get(p, L[B14D_PMI]) : -1, -1 });
 }
 
-/* LTE LL1 PUSCH CSF: reports the cell requests with a grant. Each carries the rank; a single wideband precoding matrix
- * only in modes 2-2 and 3-1 (codes 2 and 4). */
+/* LTE LL1 PUSCH CSF: reports the cell requests with a grant. Each carries the rank; a second codeword's CQI only in
+ * modes 1-2, 2-2 and 3-1 (codes 0, 2 and 4; modes 2-0 and 3-0 report CW0 only, TS 36.213 7.2.1); a single wideband
+ * precoding matrix only in modes 2-2 and 3-1 (codes 2 and 4). */
 static void b14e(const uint8_t *p, int n) {
     csf_numbers(p, n, 164);
-    if (n < 12 || p[0] < 162 || p[0] > 164) return;
-    int mode = (int)bits(p, 32, 3), rank = (int)bits(p, 36, 2) + 1;
-    struct csf r = { { (int)bits(p, 47, 4), rank >= 2 ? (int)bits(p, 51, 4) : -1 }, mode == 2 || mode == 4 ? (int)bits(p, 64, 4) : -1, rank };
-    csf_report((int)bits(p, 22, 4), r);
+    const int32_t *L = n < 1 ? NULL : LAYOUT(B14E, p[0]);
+    if (!L || n < L[B14E_LENGTH]) return;
+    int mode = (int)f_get(p, L[B14E_MODE]), rank = (int)f_get(p, L[B14E_RANK]) + 1;
+    int two_cw = mode == 0 || mode == 2 || mode == 4;
+    struct csf r = {
+        { (int)f_get(p, L[B14E_CQI]), rank >= 2 && two_cw ? (int)f_get(p, L[B14E_CQI + 1]) : -1 },
+        mode == 2 || mode == 4 ? (int)f_get(p, L[B14E_PMI]) : -1, rank,
+    };
+    csf_report((int)f_get(p, L[B14E_CARRIER]), r);
 }
 
 /* A cell an SSS search found on [channel]: its 9-bit identity at bit 16 of the entry, the cyclic prefix it was found
@@ -265,29 +307,22 @@ static void b115(const uint8_t *p, int n) {
 }
 
 /* LTE ML1 GM Common Configuration ("LTE Grant Manager Common Configuration"): the uplink the cell configured, logged
- * at each connection setup. Version (u8), three bytes, then parts each preceded by a presence bit: the uplink
- * frequency (its own bit, then the EARFCN in 16 bits; the width in RBs, 7; its own bit, then the additional spectrum
- * emission, 5), PUCCH (23 bits), power control (38), SRS (its on bit, then 9), the cyclic prefix (1: extended),
- * PUSCH. Version 40, checked on an X52; other versions lay out their parts differently and are skipped. */
-#define B164_VERSION 40
+ * at each connection setup. Version (u8), three bytes, then bit fields of fixed places: every part follows its
+ * presence bit whether present or not. The uplink frequency (its bit, then the EARFCN's own bit and 16 bits, the width
+ * in RBs, 7, the additional spectrum emission's bit and 5), PUCCH, power control, SRS (its bit, the on bit, 9), the
+ * cyclic prefix (its bit, then 1: extended), PUSCH (its bit, 64QAM). PUCCH and power control are 22 and 34 bits in
+ * version 1, 23 and 38 in 2, 23 and 49 in 40. So read, every log of version 2 (MSM8996 to SDM845) and 40 (X52,
+ * SM8250) ends in zeros right after the PUSCH part. */
 static void b164(const uint8_t *p, int n) {
-    if (n < 5 || p[0] != B164_VERSION) return;
-    const int end = n * 8;
-    int at = 32;
-/* A part after its presence bit: skipped when present. */
-#define B164_PART(width) do { if (at >= end) return; if (bits(p, at++, 1)) at += (width); } while (0)
-    if (at >= end) return;
-    if (bits(p, at++, 1)) {           /* the uplink frequency */
-        B164_PART(16);
-        at += 7;
-        B164_PART(5);
+    int pucch, power;
+    switch (n < 1 ? -1 : p[0]) {
+    case 1: pucch = 22; power = 34; break;
+    case 2: pucch = 23; power = 38; break;
+    case 40: pucch = 23; power = 49; break;
+    default: return;
     }
-    B164_PART(23);                    /* PUCCH */
-    B164_PART(38);                    /* power control */
-    if (at >= end) return;
-    if (bits(p, at++, 1)) B164_PART(9);   /* SRS: on bit, then its setup */
-#undef B164_PART
-    if (at + 2 > end || !bits(p, at, 1)) return;
+    const int at = 32 + 31 + 1 + pucch + 1 + power + 11;
+    if (at + 2 > n * 8 || !bits(p, at, 1)) return;
     S->ul_cp = (struct ul_cp){ .known = 1, .extended = (int)bits(p, at + 1, 1) };
 }
 
@@ -335,6 +370,44 @@ static void b184(const uint8_t *p, int n) {
     S->ca_seen = 1;
 }
 
+/* ── B18F, B197: a cell's width ────────────────────────────────────────────────────────────────────────────── */
+
+/* Keeps [cell]'s downlink width in resource blocks; a count that is no LTE width (101: not decoded) is not kept. */
+static void lte_width_learn(struct cell cell, int blocks) {
+    if (cell.pci < 0 || (blocks != 6 && blocks != 15 && blocks != 25 && blocks != 50 && blocks != 75 && blocks != 100)) return;
+    for (struct lte_width *w = S->lte_widths; w < S->lte_widths + LTE_WIDTHS_MAX; w++)
+        if (w->blocks && same_cell(w->cell, cell)) {
+            w->blocks = blocks;
+            return;
+        }
+    S->lte_widths[S->lte_widths_next] = (struct lte_width){ cell, blocks };
+    S->lte_widths_next = (S->lte_widths_next + 1) % LTE_WIDTHS_MAX;
+}
+
+/* [cell]'s downlink width in resource blocks as last named; 0: unknown. */
+static int lte_width_of(struct cell cell) {
+    for (const struct lte_width *w = S->lte_widths; w < S->lte_widths + LTE_WIDTHS_MAX; w++)
+        if (w->blocks && same_cell(w->cell, cell)) return w->blocks;
+    return 0;
+}
+
+/* LTE ML1 AdvRx IC Cell List: one carrier with its channel, serving cell and downlink width in resource blocks. Read
+ * for that width only, which stands in for B184's where a raw log has no B184 (recorded without it). Its widths
+ * equal B184's. It comes in bursts, so the width is kept per cell. */
+static void b18f(const uint8_t *p, int n) {
+    const int32_t *L = n < 1 ? NULL : LAYOUT(B18F, p[0]);
+    if (!L || n < L[B18F_LENGTH]) return;
+    lte_width_learn((struct cell){ f_get(p, L[B18F_EARFCN]), (int)f_get(p, L[B18F_PCI]) }, (int)f_get(p, L[B18F_BLOCKS]));
+}
+
+/* LTE ML1 Serving Cell Information, logged when the modem decodes a serving cell's MIB: its channel, identity and the
+ * MIB's downlink width. Without a decoded MIB the width is 0, 101 or the last one, and is not taken. */
+static void b197(const uint8_t *p, int n) {
+    const int32_t *L = n < 1 ? NULL : LAYOUT(B197, p[0]);
+    if (!L || n < L[B197_LENGTH] || !f_get(p, L[B197_MIB])) return;
+    lte_width_learn((struct cell){ f_get(p, L[B197_EARFCN]), (int)f_get(p, L[B197_PCI]) }, (int)f_get(p, L[B197_BLOCKS]));
+}
+
 /* Whether B184's list belongs to the PCell measured now. */
 static int ca_list_current(void) {
     const struct lte_carrier *pcell = &S->lte[0];
@@ -350,6 +423,8 @@ static int ca_list_current(void) {
  *   - the CSF reports carry both numbers (B14D and B14E: "Carrier Index" at bit 22, "Scell Index" at bit 26 in
  *     versions 142 and 161-165 / 161-164), and B179 names the cell under its RRC index about every 200 ms: together
  *     they give the cell's carrier;
+ *   - single-record B126 with a carrier index (versions 103–104, 122–124) carries both the cell's PCI (bit 8) and the
+ *     modem's carrier index, pairing them against B179's RRC cells when CSF reports are older and B184 is absent;
  *   - B179 version 56 has both numbers itself ("FW Serving Cell Index" beside the RRC one);
  *   - else a current B184 that lists the cell.
  * Without any of these it stays under the log's own number.
@@ -375,6 +450,30 @@ static void scell_csf(int carrier, int index) {
     long now = now_ms();
     rrc->carrier = (struct stamped){ now, carrier };
     if (fresh(rrc->cell.at, now, LIVE_MS)) scell_pair(index, carrier, rrc->cell.cell);
+}
+
+/* Single-record B126's carrier and PCI, matched to B179's fresh RRC SCell with that PCI. On MSM8998 two carriers
+ * active in the same subframe can race over the log buffer and mix one carrier's PCI with the other's tail, so a
+ * pairing requires the same (carrier, PCI) on two distinct subframes and an unambiguous SCell in B179. */
+static void scell_b126(int carrier, int pci, int sfn_sf) {
+    if (carrier < 1 || carrier >= SLOTS || pci > 503) return;
+    struct lte_carrier *c = &S->lte[carrier];
+    int confirmed = c->demap_seen && c->demap_pci == pci && c->demap_seen != sfn_sf + 1;
+    c->demap_pci = pci;
+    c->demap_seen = sfn_sf + 1;
+    if (!confirmed) return;
+    long now = now_ms();
+    int match = 0;
+    for (int idx = 1; idx < SLOTS; idx++) {
+        const struct seen *cell = &S->rrc[idx].cell;
+        if (!fresh(cell->at, now, LIVE_MS) || cell->cell.pci != pci) continue;
+        if (match) {
+            if (!same_cell(S->rrc[match].cell.cell, cell->cell)) return;
+            if (cell->at <= S->rrc[match].cell.at) continue;
+        }
+        match = idx;
+    }
+    if (match) scell_pair(match, carrier, S->rrc[match].cell.cell);
 }
 
 /* B179's cell under an RRC index. The same cell under the same index keeps its pairing; under another index it was
@@ -421,7 +520,7 @@ static int scell_of(int index, struct cell cell) {
 struct lte_meas {
     struct cell cell;
     unsigned have, have_rx[LTE_LEVELS];
-    double v[LTE_LEVELS], rx[LTE_LEVELS][RX_CHAINS];
+    double v[LTE_LEVELS], rx[LTE_LEVELS][LTE_RX_CHAINS];
     int timed;
     uint32_t timing[2];               /* frame timing on receivers 0 and 1 (see b193_timing()) */
 };
@@ -468,7 +567,7 @@ static unsigned b193_in_use(const int32_t *L, const uint8_t *r) {
  * SNR: in versions before the in-use flags an unused receiver still has fields, and an RSRQ code of 0 would read as
  * -30 dB. */
 static void b193_receivers(const int32_t *L, const uint8_t *r, unsigned in_use, struct lte_meas *m) {
-    for (int i = 0; i < RX_CHAINS; i++) {
+    for (int i = 0; i < LTE_RX_CHAINS; i++) {
         int32_t rsrp = L[B193_RSRP_RX + i], rsrq = L[B193_RSRQ_RX + i];
         if (!(in_use >> i & 1)) continue;
         if (!f_has(rsrp) || !rsrp_code_real(f_get(r, rsrp), rsrp) || !level_db(LTE_RSRP, f_get(r, rsrp), &m->rx[LTE_RSRP][i])) continue;
@@ -489,7 +588,7 @@ static int rsrp_votes[256];           /* above 0: from -140 */
  * either kind, or its combined value is well above every receiver). */
 static int b193_base_hint(const int32_t *L, const uint8_t *r, unsigned in_use) {
     uint32_t combined = f_get(r, L[B193_RSRP]), best = 0;
-    for (int i = 0; i < RX_CHAINS; i++) {
+    for (int i = 0; i < LTE_RX_CHAINS; i++) {
         int32_t f = L[B193_RSRP_RX + i];
         uint32_t code = (in_use >> i & 1) && f_has(f) ? f_get(r, f) : 0;
         if (rsrp_code_real(code, f) && code > best) best = code;
@@ -512,7 +611,7 @@ static int b193_rsrp_plus(const int32_t *L, const uint8_t *r, unsigned in_use) {
 static void b193_level(int kind, const uint8_t *r, int32_t combined, int plus, struct lte_meas *m) {
     uint32_t code = f_get(r, combined);
     int said = code != f_ones(combined) && level_db(kind, code + (uint32_t)plus, &m->v[kind]);
-    if (said || best_of(m->rx[kind], m->have_rx[kind], &m->v[kind])) m->have |= 1u << kind;
+    if (said || best_of(m->rx[kind], m->have_rx[kind], LTE_RX_CHAINS, &m->v[kind])) m->have |= 1u << kind;
 }
 
 /* Non-serving cells in B193: neighbours the modem is measuring, with the same fields as a serving cell, including
@@ -523,22 +622,24 @@ static void b193_neighbour(const int32_t *L, const uint8_t *r, uint32_t channel)
     struct lte_meas m = { .cell = { channel, (int)f_get(r, L[B193_PCI]) } };
     b193_receivers(L, r, b193_in_use(L, r), &m);
     if (!m.have_rx[LTE_RSRP]) return;
-    struct lte_nb nb = { .seen = { m.cell, now_ms() } }, *place = PLACE_FOR(S->lte_nb, m.cell);
-    best_of(m.rx[LTE_RSRP], m.have_rx[LTE_RSRP], &nb.rsrp);
-    nb.have_rsrq = best_of(m.rx[LTE_RSRQ], m.have_rx[LTE_RSRQ], &nb.rsrq);
-    nb.have_sinr = best_of(m.rx[LTE_SINR], m.have_rx[LTE_SINR], &nb.sinr);
+    struct lte_nb nb = { .seen = { m.cell, now_ms() }, .hold_ms = LTE_NB_HOLD_MS }, *place = PLACE_FOR(S->lte_nb, m.cell);
+    best_of(m.rx[LTE_RSRP], m.have_rx[LTE_RSRP], LTE_RX_CHAINS, &nb.rsrp);
+    nb.have_rsrq = best_of(m.rx[LTE_RSRQ], m.have_rx[LTE_RSRQ], LTE_RX_CHAINS, &nb.rsrq);
+    nb.have_sinr = best_of(m.rx[LTE_SINR], m.have_rx[LTE_SINR], LTE_RX_CHAINS, &nb.sinr);
     *place = nb;
 }
 
 /* A serving cell's frame timing on receivers 0 and 1, in Ts (1/30.72 MHz, 0-307199 within the frame). In record
- * layouts where the first receiver's RSRP is 138 bits after the PCI, the PCI word and a spare one are followed by the
- * current SFN (10 bits), a word, then a restricted flag and timing [0] (19 bits at +65), timing [1] (19 at +96) and
- * the SFN it was taken in (10 at +115). Seen on X52 v50; a record whose SFNs disagree is skipped. */
+ * layouts where the first receiver's RSRP is 138 bits after the PCI (139 in version 24), the PCI word is followed by
+ * Current SFN (10 bits at +32) and subframe (4 bits), then a restricted flag and Cell Timing [0] (19 bits at +65),
+ * Cell Timing [1] (19 at +96) and Cell Timing SFN [0] (10 at +115). At subframes 8–9 Cell Timing SFN rolls to
+ * Current SFN + 1 (seen across B193 versions 40–66); a record whose SFNs differ by more than one frame is skipped. */
 static void b193_timing(const int32_t *L, const uint8_t *r, struct lte_meas *m) {
     int base = f_bit(L[B193_PCI]);
-    if (!f_has(L[B193_RSRP_RX]) || f_bit(L[B193_RSRP_RX]) - base != 138) return;
+    int rsrp = f_has(L[B193_RSRP_RX]) ? f_bit(L[B193_RSRP_RX]) - base : 0;
+    if (rsrp != 138 && rsrp != 139) return;
     uint32_t sfn = bits(r, base + 32, 10), taken = bits(r, base + 115, 10);
-    if (((sfn - taken) & 1023) > 1) return;
+    if (((taken - sfn + 1) & 1023) > 2) return;
     uint32_t t0 = bits(r, base + 65, 19), t1 = bits(r, base + 96, 19);
     if (t0 >= 307200 || t1 >= 307200) return;
     m->timed = 1;
@@ -557,21 +658,25 @@ static void b193_serving(const int32_t *L, const uint8_t *r, uint32_t channel, s
     b193_level(LTE_RSRP, r, L[B193_RSRP], plus, &m);
     b193_level(LTE_RSRQ, r, L[B193_RSRQ], 0, &m);
     /* The cell's SNR is its best receiver's: the log has no combined one. */
-    if (best_of(m.rx[LTE_SINR], m.have_rx[LTE_SINR], &m.v[LTE_SINR])) m.have |= 1u << LTE_SINR;
+    if (best_of(m.rx[LTE_SINR], m.have_rx[LTE_SINR], LTE_RX_CHAINS, &m.v[LTE_SINR])) m.have |= 1u << LTE_SINR;
     b193_timing(L, r, &m);
     struct lte_meas *was = &found[scell_of((int)index, m.cell)];   /* the modem's carrier, not the RRC index */
     int stronger = (m.have >> LTE_RSRP & 1) && m.v[LTE_RSRP] >= was->v[LTE_RSRP];
     if (!(was->have >> LTE_RSRP & 1) || stronger) *was = m;
 }
 
-/* Size of a cell record. One version can come with two record sizes and the same fields (59: 164 bytes on one SM8550
- * firmware, 148 on another), so a list that divides evenly among its cells into records long enough for every field
- * gives the size; else the table's. */
+/* Size of a cell record. Older modems (v24, v35, v40, v48) send a fixed four-slot array (list = 4 * size) regardless
+ * of how many cells are filled, so dividing list by 2 or 3 lands between slots; a list that is already a multiple of
+ * the table's size and holds every listed cell keeps that size. Otherwise one version can come with two record sizes
+ * and the same fields (59, 60: 164 bytes on one SM8550 firmware, 148 on another), so a list that divides evenly among
+ * its cells into records long enough for every field gives the size; else the table's. */
 static int b193_cell_size(const int32_t *L, int list, unsigned cells) {
     int longest = 0;
     for (int column = B193_PCI; column < B193_COLUMNS; column++)
         if (f_end(L[column]) > longest) longest = f_end(L[column]);
-    if (!f_has(L[B193_CELLS]) || !cells || (unsigned)list % cells || (unsigned)list / cells * 8 < (unsigned)longest) return L[B193_SIZE];
+    if (!f_has(L[B193_CELLS]) || !cells) return L[B193_SIZE];
+    if ((unsigned)list / (unsigned)L[B193_SIZE] >= cells && (unsigned)list % (unsigned)L[B193_SIZE] == 0) return L[B193_SIZE];
+    if ((unsigned)list % cells || (unsigned)list / cells * 8 < (unsigned)longest) return L[B193_SIZE];
     return (int)((unsigned)list / cells);
 }
 
@@ -600,18 +705,41 @@ static int b193_next(struct rest *log, struct b193_subpacket *s) {
     return s->body != NULL;
 }
 
-/* B193 subpackets; 0x19 has the cells. A log whose subpackets run past its end is ignored entirely (no measurement,
- * no neighbour, no vote on the RSRP base), so they are walked once to check they are complete, then read. False for
- * an incomplete log. */
-static int b193_subpackets(struct rest log, int count, struct lte_meas *found) {
-    struct rest ahead = log;
+/* Whether the log holds all its subpackets: one whose subpackets run past its end is ignored entirely. */
+static int b193_whole(struct rest log, int count) {
     struct b193_subpacket s;
-    for (int left = count; left > 0; left--)
-        if (!b193_next(&ahead, &s)) return 0;
+    for (; count > 0; count--)
+        if (!b193_next(&log, &s)) return 0;
+    return 1;
+}
+
+/* Earliest B193 subpacket 0x19 (v1/v2): 16-bit EARFCN, 9-bit PCI, 11-bit RSRP (/16 - 140) and 9-bit RSRQ (/16 - 30). */
+static void b193_v12(const uint8_t *body, int size, struct lte_meas *found) {
+    if (size < 28) return;
+    uint32_t earfcn = le16(body);
+    int pci = (int)bits(body, 16, 9);
+    if (pci > 503) return;
+    double rsrp = bits(body, 128, 11) / 16.0 - 140.0;
+    double rsrq = bits(body, 160, 9) / 16.0 - 30.0;
+    if (!between(rsrp, -160, -20)) return;
+    struct lte_meas m = { .cell = { earfcn, pci } };
+    m.v[LTE_RSRP] = rsrp;
+    m.have |= 1u << LTE_RSRP;
+    if (between(rsrq, -40, 0)) { m.v[LTE_RSRQ] = rsrq; m.have |= 1u << LTE_RSRQ; }
+    if (!(found[0].have >> LTE_RSRP & 1) || rsrp >= found[0].v[LTE_RSRP]) found[0] = m;
+}
+
+/* B193 subpackets; 0x19 has the cells. An incomplete log gives nothing: no measurement, no neighbour, no vote on the
+ * RSRP base. False for it. */
+static int b193_subpackets(struct rest log, int count, struct lte_meas *found) {
+    struct b193_subpacket s;
+    if (!b193_whole(log, count)) return 0;
     for (; count > 0; count--) {
         b193_next(&log, &s);
-        const int32_t *L = s.head[0] == 0x19 ? LAYOUT(B193, s.head[1]) : NULL;
+        if (s.head[0] != 0x19) continue;
+        const int32_t *L = LAYOUT(B193, s.head[1]);
         if (L && s.size >= L[B193_FIRST] && f_within(L[B193_CELLS], s.size)) b193_cells(L, s.body, s.size, found);
+        else if (s.head[1] == 1 || s.head[1] == 2) b193_v12(s.body, s.size, found);
     }
     return 1;
 }
@@ -621,7 +749,7 @@ static int b193_subpackets(struct rest log, int count, struct lte_meas *found) {
 static void b193_keep(struct lte_carrier *c, const struct lte_meas *m) {
     for (int kind = 0; kind < LTE_LEVELS; kind++) {
         if (m->have >> kind & 1) mean_add(&c->win.level[kind], m->v[kind]);
-        for (int rx = 0; rx < RX_CHAINS; rx++)
+        for (int rx = 0; rx < LTE_RX_CHAINS; rx++)
             if (m->have_rx[kind] >> rx & 1) mean_add(&c->win.level_rx[kind][rx], m->rx[kind][rx]);
     }
     if (m->have) c->seen = (struct seen){ m->cell, now_ms() };
@@ -638,6 +766,62 @@ static void b193(const uint8_t *p, int n) {
     if (n < 4 || p[0] != 1 || !b193_subpackets((struct rest){ p + 4, n - 4 }, p[1], found)) return;
     for (int i = 0; i < SLOTS; i++) b193_keep(&S->lte[i], &found[i]);
 }
+
+/* ── B192, B195: neighbour measurements ────────────────────────────────────────────────────────────────────── */
+
+/* The cells the modem measured on one channel: a subpacket asking for them, then the one with the answers (0x1B in
+ * idle, B192; 0x1F connected, B195), one layout for both. B193 has a neighbour only in some states (an X85 stopped
+ * giving those it reported to the network), these have every measured one: in raw logs, without QMI, they are the
+ * list. Each level is the modem's combined value, the one QMI gives. The carriers' own cells are listed among the
+ * others; the reader of "lte_nb" leaves those out. */
+static void lte_measured(const int32_t *L, const struct b193_subpacket *s, int hold_ms) {
+    if (s->size < L[B192_FIRST]) return;
+    uint32_t channel = f_get(s->body, L[B192_EARFCN]);
+    int cells = whole(s->size - L[B192_FIRST], (int)f_get(s->body, L[B192_CELLS]), L[B192_SIZE]);
+    for (const uint8_t *r = s->body + L[B192_FIRST]; cells-- > 0; r += L[B192_SIZE]) {
+        struct lte_nb nb = { .seen = { { channel, (int)f_get(r, L[B192_PCI]) }, now_ms() }, .hold_ms = hold_ms };
+        uint32_t rsrp = f_get(r, L[B192_RSRP]), rsrq = f_get(r, L[B192_RSRQ]);
+        if (!rsrp_code_real(rsrp, L[B192_RSRP]) || !level_db(LTE_RSRP, rsrp, &nb.rsrp)) continue;
+        nb.have_rsrq = rsrq != 0 && level_db(LTE_RSRQ, rsrq, &nb.rsrq);
+        struct lte_nb *place = PLACE_FOR(S->lte_nb, nb.seen.cell);
+        *place = nb;
+    }
+}
+
+static void lte_nb_put(uint32_t channel, int pci, double rsrp, int have_rsrq, double rsrq, int hold_ms) {
+    if (pci < 0 || pci > 503 || !between(rsrp, -160, -20)) return;
+    struct lte_nb nb = { .seen = { { channel, pci }, now_ms() }, .hold_ms = hold_ms, .rsrp = rsrp };
+    if (have_rsrq && between(rsrq, -40, 0)) { nb.have_rsrq = 1; nb.rsrq = rsrq; }
+    struct lte_nb *place = PLACE_FOR(S->lte_nb, nb.seen.cell);
+    *place = nb;
+}
+
+static void b192_b195(const uint8_t *p, int n, int connected) {
+    struct rest log = { p + 4, n - 4 };
+    struct b193_subpacket s;
+    if (n < 4 || p[0] != 1 || !b193_whole(log, p[1])) return;
+    for (int count = p[1]; count > 0; count--) {
+        b193_next(&log, &s);
+        if (s.head[0] != (connected ? 0x1F : 0x1B)) continue;
+        int hold = connected ? LTE_NB_CONNECTED_MS : LTE_NB_HOLD_MS;
+        const int32_t *L = connected ? LAYOUT(B195, s.head[1]) : LAYOUT(B192, s.head[1]);
+        if (L) {
+            lte_measured(L, &s, hold);
+        } else if (!connected && s.head[1] == 1 && s.size >= 4) {
+            /* Idle v1 uses narrower fields and different level offsets. */
+            uint32_t earfcn = le16(s.body);
+            int cells = (int)bits(s.body, 16, 5);
+            if (s.size != 4 + cells * 40) continue;
+            for (const uint8_t *r = s.body + 4; cells-- > 0; r += 40) {
+                double rsrp = bits(r, 64, 11) / 16.0 - 140.0;
+                double rsrq = bits(r, 96, 9) / 16.0 - 30.0;
+                lte_nb_put(earfcn, (int)bits(r, 0, 9), rsrp, 1, rsrq, hold);
+            }
+        }
+    }
+}
+static void b192(const uint8_t *p, int n) { b192_b195(p, n, 0); }
+static void b195(const uint8_t *p, int n) { b192_b195(p, n, 1); }
 
 /* ── B168, B179 ────────────────────────────────────────────────────────────────────────────────────────────── */
 
@@ -686,6 +870,110 @@ static void b179(const uint8_t *p, int n) {
     if (between(rsrq, -40, 0)) mean_add(&w->filtered[LTE_RSRQ], rsrq);
     c->seen = (struct seen){ cell, now_ms() };
     if (slot > 0) S->scells_measured = 1;
+}
+
+/* Passive LTE ML1 Inter Frequency Log (0xB19E v1/v2): inter-frequency neighbor RSRP/RSRQ. */
+static void b19e(const uint8_t *p, int n) {
+    if (n < 26) return;
+    uint32_t earfcn = 0;
+    int nc = 0, first = 0;
+    if (p[0] == 1) {
+        earfcn = le16(p + 20);
+        nc = p[22];
+        first = 26;
+    } else if (p[0] == 2 && n >= 28) {
+        earfcn = le32(p + 20);
+        nc = p[24];
+        first = 28;
+    } else {
+        return;
+    }
+    int cells = whole(n - first, nc, 12);
+    for (const uint8_t *r = p + first; cells-- > 0; r += 12) {
+        int pci = (int)le16(r);
+        double rsrp = (double)le16(r + 4) / 16.0 - 180.0;
+        double rsrq = (double)le16(r + 8) / 16.0 - 30.0;
+        lte_nb_put(earfcn, pci, rsrp, 1, rsrq, LTE_NB_HOLD_MS);
+    }
+}
+
+/* Passive LTE ML1 LTE Neighbor Measurements (0xB180 v4/v5): neighbor RSRP/RSRQ (12-bit/10-bit). */
+static void b180(const uint8_t *p, int n) {
+    if (n < 8) return;
+    uint32_t earfcn = 0;
+    int nc = 0, first = 0;
+    if (p[0] == 4) {
+        earfcn = le16(p + 4);
+        nc = (int)bits(p, 54, 5);
+        first = 8;
+    } else if (p[0] == 5 && n >= 12) {
+        earfcn = le32(p + 4);
+        nc = (int)bits(p, 70, 5);
+        first = 12;
+    } else {
+        return;
+    }
+    int cells = whole(n - first, nc, 32);
+    for (const uint8_t *r = p + first; cells-- > 0; r += 32) {
+        int pci = (int)bits(r, 0, 9);
+        double rsrp = 0, rsrq = 0;
+        if (!level_db(LTE_RSRP, bits(r, 20, 12), &rsrp)) continue;
+        int hq = level_db(LTE_RSRQ, bits(r, 76, 10), &rsrq);
+        lte_nb_put(earfcn, pci, rsrp, hq, rsrq, LTE_NB_HOLD_MS);
+    }
+}
+
+/* Passive LTE ML1 Intra/Inter Frequency Cell Reselection (0xB181 v1, subpacket 0x0B): neighbor RSRP/RSRQ. */
+static void b181_sub0b(int ver, const uint8_t *b, int sz) {
+    int body_off = 0, n_layers = 1, lay_hdr = 0, nc_bit = 0, nc_w = 5, cell_sz = 12, earfcn16 = 0;
+    if (ver == 1) { body_off = 0; n_layers = 1; lay_hdr = 4; nc_bit = 27; nc_w = 4; earfcn16 = 1; }
+    else if (ver == 2) { body_off = 0; n_layers = 1; lay_hdr = 8; nc_bit = 43; nc_w = 4; }
+    else if (ver == 3 || ver == 4 || ver == 16 || ver == 24) {
+        if (sz < 4) return;
+        n_layers = (int)bits(b, 0, 4) + 1; body_off = 4; lay_hdr = 8; nc_bit = 43;
+    } else if (ver == 5 || ver == 25 || ver == 32 || ver == 40) {
+        if (sz < 8) return;
+        n_layers = (int)bits(b, 32, 4) + 1; body_off = 8; lay_hdr = 8; nc_bit = 43;
+    } else if (ver == 56 || ver == 57) {
+        if (sz < 8) return;
+        n_layers = (int)bits(b, 32, 4) + 1; body_off = 8; lay_hdr = 12; nc_bit = 40;
+    } else if (ver == 58 || ver == 59 || ver == 60) {
+        if (sz < 8) return;
+        n_layers = (int)bits(b, 32, 4) + 1; body_off = 8; lay_hdr = 12; nc_bit = 40; cell_sz = 16;
+    } else {
+        return;
+    }
+    int off = body_off;
+    for (int l = 0; l < n_layers && off + lay_hdr <= sz; l++) {
+        const uint8_t *lh = b + off;
+        uint32_t earfcn = earfcn16 ? le16(lh) : le32(lh);
+        int nc = (int)bits(lh, nc_bit, nc_w);
+        off += lay_hdr;
+        if (off + nc * cell_sz > sz) break;
+        for (int i = 0; i < nc; i++) {
+            const uint8_t *c = b + off + i * cell_sz;
+            int pci = (int)bits(c, 0, 9);
+            uint32_t rsrp_raw = bits(c, 43, 11);
+            if (!rsrp_raw) rsrp_raw = bits(c, 32, 11);
+            double rsrp = rsrp_raw / 16.0 - 140.0;
+            uint32_t rsrq_raw = bits(c, 64, 9);
+            if (!rsrq_raw) rsrq_raw = bits(c, 54, 9);
+            double rsrq = rsrq_raw / 16.0 - 30.0;
+            if (earfcn) lte_nb_put(earfcn, pci, rsrp, rsrq_raw != 0, rsrq, LTE_NB_HOLD_MS);
+        }
+        off += nc * cell_sz;
+    }
+}
+
+static void b181(const uint8_t *p, int n) {
+    if (n < 4 || p[0] != 1) return;
+    struct rest log = { p + 4, n - 4 };
+    struct b193_subpacket s;
+    if (!b193_whole(log, p[1])) return;
+    for (int count = p[1]; count > 0; count--) {
+        b193_next(&log, &s);
+        if (s.head[0] == 0x0B) b181_sub0b(s.head[1], s.body, s.size);
+    }
 }
 
 #endif

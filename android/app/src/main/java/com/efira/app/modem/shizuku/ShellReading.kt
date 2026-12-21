@@ -108,6 +108,43 @@ class ShellReading(
     /** True while MediaTek L1 data is being read. */
     val mtkOn: Boolean get() = mtk?.layout != null
 
+    /** Passive Samsung `*#0011#` reader via `ModemServiceMode:I`, while running. */
+    @Volatile
+    private var samsung: ShellSamsung? = null
+
+    /** One-line summary while Samsung service mode reports fresh data; null when idle. */
+    val samsungStatus: String? get() = samsung?.status
+
+    /** True while Samsung service mode reports fresh data. */
+    val samsungOn: Boolean get() = samsung?.active == true
+
+    /** What the Samsung service mode reader has now, for the background window. */
+    internal fun samsungReading(): ServiceModeReading = samsung?.reading() ?: ServiceModeReading.NONE
+
+    /** Passive OPPO / OnePlus / Realme telemetry follower (`RadioAtomTracker`, `OplusSignalSmooth`), while running. */
+    @Volatile
+    private var oplus: ShellOplus? = null
+
+    /** One-line summary while OPlus telemetry reports fresh data; null when idle. */
+    val oplusStatus: String? get() = oplus?.status
+
+    /** UNISOC AT reader through vendor radio tools (`OemAt`), while running. */
+    @Volatile
+    private var unisoc: ShellUnisoc? = null
+
+    /** One-line status of the rootless UNISOC AT read; null when not tried. */
+    val unisocStatus: String? get() = unisoc?.status
+
+    /** True while UNISOC AT reports fresh L1 carrier data. */
+    val unisocOn: Boolean get() = unisoc?.active == true
+
+    /** Latest Qualcomm RIL 5G properties (`ril.5ginfo_<slot>.*`) per SIM slot. */
+    @Volatile
+    private var rilNr: Map<Int, RilNrInfo> = emptyMap()
+
+    /** One-line summary while Qualcomm RIL 5G properties report NR cell parameters; null otherwise. */
+    val rilNrStatus: String? get() = if (active) ShellRilNr.describe(rilNr) else null
+
     /** Signalled when the log reports a change, so the registry is polled at once. */
     private val nudges = Channel<Unit>(Channel.CONFLATED)
     private val numbers = AtomicLong()
@@ -182,15 +219,45 @@ class ShellReading(
     }.getOrNull()
 
     private fun enriched(reading: Reading): Reading {
-        if (reading !is Reading.Cells || reading.snapshot.takenAt - answeredAt >= FRESH_MS) return reading
-        val sims = reading.snapshot.sims.map { sim -> sim.withCarriers(carriers[sim.slot]) }
-        val shown = reading.copy(snapshot = reading.snapshot.copy(source = SourceKind.SHIZUKU, sims = sims))
+        if (reading !is Reading.Cells) return reading
+        val now = reading.snapshot.takenAt
+        val freshRegistry = now - answeredAt < FRESH_MS
+        val sec = samsung
+        val freshSamsung = sec?.fresh(now) != null
+        val op = oplus
+        val freshOplus = op?.hasFresh(now) == true
+        val uni = unisoc
+        uni?.observe(reading)
+        val freshUnisoc = uni?.hasFresh(now) == true
+        if (!freshRegistry && !freshSamsung && !freshOplus && !freshUnisoc) return reading
+        val sims = if (freshRegistry) reading.snapshot.sims.map { sim -> sim.withCarriers(carriers[sim.slot]) } else reading.snapshot.sims
+        var shown = reading.copy(snapshot = reading.snapshot.copy(source = SourceKind.SHIZUKU, sims = sims))
         // MediaTek figures, when its L1 is read through the RIL.
-        val reader = mtk ?: return shown
-        val layout = reader.layout ?: return shown
-        val apply = withEm ?: return shown
-        val fresh = reader.fresh().takeIf { it.isNotEmpty() } ?: return shown
-        return runCatching { apply(shown, layout, fresh) }.getOrDefault(shown)
+        val reader = mtk
+        val layout = reader?.layout
+        val apply = withEm
+        if (reader != null && layout != null && apply != null) {
+            val fresh = reader.fresh().takeIf { it.isNotEmpty() }
+            if (fresh != null) shown = runCatching { apply(shown, layout, fresh) }.getOrDefault(shown)
+        }
+        // Samsung service mode figures, when `*#0011#` is open and logging.
+        if (sec != null && freshSamsung) {
+            shown = runCatching { sec.apply(shown) }.getOrDefault(shown)
+        }
+        // OPPO / OnePlus / Realme telemetry (BLER, Tx power, raw SINR) from logcat.
+        if (op != null && freshOplus) {
+            shown = runCatching { op.apply(shown) }.getOrDefault(shown)
+        }
+        // UNISOC engineering AT figures, when queried through its radio tools.
+        if (uni != null && freshUnisoc) {
+            shown = runCatching { uni.apply(shown) }.getOrDefault(shown)
+        }
+        // Qualcomm RIL 5G properties (NR-ARFCN, PCI, band, width, SCS) on active NR legs.
+        val nrProps = if (freshRegistry) rilNr else emptyMap()
+        if (nrProps.isNotEmpty()) {
+            shown = runCatching { ShellRilNr.mergeInto(shown, nrProps) }.getOrDefault(shown)
+        }
+        return shown
     }
 
     /** Keeps the log follower alive and polls the registry until cancelled. */
@@ -207,6 +274,7 @@ class ShellReading(
             answeredAt = 0
             carriers.clear()
             capacities.clear()
+            rilNr = emptyMap()
         }
         // A new watch may write to a new log, so everything is logged again.
         synchronized(published) {
@@ -216,7 +284,9 @@ class ShellReading(
         span = null
         spanWallMs = null
         var phonesKnown = emptySet<Int>()
+        var registryHadCarriers = false
         var mtkJob: kotlinx.coroutines.Job? = null
+        var unisocJob: kotlinx.coroutines.Job? = null
         // Modem activity comes from a telephony call, not a shell command, so only through Shizuku.
         launch {
             var before: ModemActivity.Counters? = null
@@ -244,6 +314,15 @@ class ShellReading(
                     forget()
                     tail?.stop()
                     tail = null
+                    samsung?.stop()
+                    samsung = null
+                    oplus?.stop()
+                    oplus = null
+                    unisocJob?.cancel()
+                    unisocJob = null
+                    unisoc?.stop()
+                    unisoc = null
+                    registryHadCarriers = false
                     delay(IDLE_MS)
                     continue
                 }
@@ -252,17 +331,40 @@ class ShellReading(
                     followedAt = started
                     tail = runCatching { follow(runner) }.getOrNull()
                 }
+                if (ShellSamsung.likely()) {
+                    (samsung ?: ShellSamsung().also { samsung = it }).ensure(runner)
+                }
+                if (ShellOplus.likely()) {
+                    (oplus ?: ShellOplus().also { oplus = it }).ensure(runner)
+                }
                 try {
                     // grep exits 1 when nothing matches: an empty answer, not a failure.
-                    val text = withTimeoutOrNull(POLL_TIMEOUT_MS) { runner.run("${RegistryDump.COMMAND}; true") } ?: throw IOException("telephony's registry did not answer")
+                    val combined = withTimeoutOrNull(POLL_TIMEOUT_MS) {
+                        runner.run("${RegistryDump.COMMAND}; echo $RIL_NR_MARK; ${ShellRilNr.COMMAND}; true")
+                    } ?: throw IOException("telephony's registry did not answer")
+                    val text = combined.substringBefore(RIL_NR_MARK)
+                    val rilText = combined.substringAfter(RIL_NR_MARK, "")
                     val phones = RegistryDump.parse(text)
                     if (phones.isEmpty()) throw IOException("telephony's registry is not in the dump: ${text.take(120)}")
                     val now = System.currentTimeMillis()
-                    // Android 11's registry has no carriers; there they come from the log only.
+                    if (phones.values.any { !it.carriers.isNullOrEmpty() }) registryHadCarriers = true
+                    // Android 11 and some OEM builds omit carriers from telephony.registry; fall back to dumpsys phone.
+                    val needPhoneFallback = phones.values.any { it.carriers == null } ||
+                        (!registryHadCarriers && phones.values.all { it.carriers.isNullOrEmpty() })
+                    val fallbackCarriers = if (needPhoneFallback) {
+                        runCatching {
+                            withTimeoutOrNull(POLL_TIMEOUT_MS) { runner.run("${PhoneDump.COMMAND}; true") }
+                                ?.let(PhoneDump::parseCarriers)
+                        }.getOrNull().orEmpty()
+                    } else {
+                        emptyMap()
+                    }
                     for ((phone, state) in phones) {
-                        state.carriers?.let { carriers[phone] = it }
+                        val list = state.carriers?.takeIf { it.isNotEmpty() } ?: fallbackCarriers[phone] ?: state.carriers
+                        list?.let { carriers[phone] = it }
                         capacities.registry(phone, state)
                     }
+                    rilNr = ShellRilNr.parse(rilText)
                     answeredAt = now
                     phonesKnown = phones.keys
                     say(if (runner === SuShellRunner) "Shell-user reading on (su, for testing): $WHAT" else "Shizuku reading on: $WHAT")
@@ -272,6 +374,11 @@ class ShellReading(
                     if (mtkJob == null && runner === ShizukuRunner && com.efira.app.modem.mtk.MediatekSource.likely() && ShellCalls.mtkAtAvailable) {
                         val reader = ShellMtk(runner).also { mtk = it }
                         mtkJob = launch { reader.run(phones.keys.sorted()) }
+                    }
+                    // UNISOC: start the AT reader once per watch (vendor Binder radio tools: Shizuku only).
+                    if (unisocJob == null && runner === ShizukuRunner && com.efira.app.modem.unisoc.UnisocSource.likely()) {
+                        val reader = ShellUnisoc().also { unisoc = it }
+                        unisocJob = launch { reader.run(phones.keys.sorted()) }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -288,6 +395,13 @@ class ShellReading(
             }
         } finally {
             tail?.stop()
+            samsung?.stop()
+            samsung = null
+            oplus?.stop()
+            oplus = null
+            unisocJob?.cancel()
+            unisoc?.stop()
+            unisoc = null
             forget()
             mtk = null
         }
@@ -376,6 +490,9 @@ class ShellReading(
 
         /** Name of the shell-user data in the checks and the journal. */
         const val WHAT = "carriers, data calls, events"
+
+        /** Delimiter separating `telephony.registry` and `ril.5ginfo_` in one shell poll. */
+        const val RIL_NR_MARK = "===EFIRA_RIL_NR==="
 
         /** How often modem activity counters are requested. */
         const val ACTIVITY_MS = 5_000L

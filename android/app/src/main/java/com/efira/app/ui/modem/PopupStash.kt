@@ -14,11 +14,13 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -53,6 +55,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
@@ -65,6 +68,7 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -77,6 +81,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import com.efira.app.ui.components.sideInsets
 import com.efira.app.ui.glass.GlassState
 import com.efira.app.ui.glass.LocalGlass
 import com.efira.app.ui.glass.glass
@@ -91,11 +96,14 @@ import kotlin.math.roundToInt
 import kotlin.math.sign
 
 /**
- * State of a pop-up bar that can be swiped off the screen edge. Past half it tucks over the edge and leaves a tab at
- * the release height; a tap on the tab or a pull on it brings the bar back to its own place.
+ * State of a pop-up bar that floats as a picture-in-picture window in a wide window ([free]): dragged anywhere, it
+ * stays where it is let go, carried on by the throw and drawn to the sides and the middle near them; near its own place
+ * it goes back into it. In a narrow window it only moves aside and otherwise goes back into its place. Past half over a
+ * side edge it tucks there and leaves a tab at the release height; a tap on the tab or a pull on it brings the bar
+ * back to where it stood.
  */
 @Stable
-internal class PopupStash(side: Int = 0, centre: Float = 0.8f) {
+internal class PopupStash(side: Int = 0, centre: Float = 0.8f, dock: Offset? = null) {
     /** Target side: 0 in place, 1 tucked over the right edge, -1 over the left. */
     var side by mutableIntStateOf(side)
         private set
@@ -104,17 +112,31 @@ internal class PopupStash(side: Int = 0, centre: Float = 0.8f) {
     var out by mutableFloatStateOf(side.toFloat())
         private set
 
+    /**
+     * Where it stands when it is neither in its place nor tucked: its centre as shares (0 to 1) of the room it may move
+     * in ([area]); null in its place. Kept while it is tucked or closed, so it comes back there, and while the window is
+     * narrow, so it is there again in a wide one.
+     */
+    private var kept by mutableStateOf(dock)
+
+    /** The window is wide enough ([FREE_WIDTH]) for it to stand anywhere; set by [fit]. */
+    var free by mutableStateOf(true)
+        private set
+
+    /** Where it stands ([kept]); null in its place, and always in a narrow window. */
+    val dock: Offset? get() = if (free) kept else null
+
     /** Share of its slot in the bar column that it keeps. */
-    var room by mutableFloatStateOf(if (side == 0) 1f else 0f)
+    var room by mutableFloatStateOf(if (side == 0 && dock == null) 1f else 0f)
         private set
 
     /**
-     * Vertical position in screen heights. When tucked ([loose]) it is the bar's centre on screen, so the tab ignores
-     * other bars; otherwise it is the offset from the bar's place, which may move.
+     * Vertical position in screen heights. Tucked or standing elsewhere ([loose]) it is the bar's centre on screen, so
+     * it ignores other bars; otherwise it is the offset from the bar's place, which may move.
      */
     var y by mutableFloatStateOf(if (side == 0) 0f else centre)
         private set
-    var loose by mutableStateOf(side != 0)
+    var loose by mutableStateOf(side != 0 || dock != null)
         private set
 
     /** Held or still settling, and since when ([SystemClock.uptimeMillis]). */
@@ -163,6 +185,11 @@ internal class PopupStash(side: Int = 0, centre: Float = 0.8f) {
     internal var tabHeight = 0f
     internal var dp = 1f
     internal var laid = false
+    // Its place's left and its own width; the room's sides, clear of the system's bars, px on screen.
+    internal var placeX = 0f
+    internal var width = 0f
+    internal var areaLeft = 0f
+    internal var areaRight = 0f
 
     private fun travel(out: Float) = if (out < 0f) travelLeft else travelRight
 
@@ -214,17 +241,68 @@ internal class PopupStash(side: Int = 0, centre: Float = 0.8f) {
         run(scope)
     }
 
-    /** Tucks to the side it was dragged or thrown to, or returns to its place. [others] keep tabs apart. */
+    /** Its centre now, px on screen. */
+    private fun centre(): Offset = Offset(placeX + x + width / 2, if (loose) y * screenHeight else placeTop + y * screenHeight + height / 2)
+
+    /** Its centre in its place, px on screen. */
+    private fun home(): Offset = Offset(placeX + width / 2, placeTop + height / 2)
+
+    /**
+     * Where its centre may go, px on screen: clear of the sides, the title bar, the placed bars, and the floating bar
+     * with the page dots that stand over it once the bars are gone.
+     */
+    private fun area(): Rect = centreRoom(areaLeft, pageTop, areaRight, pageBottom - DOTS_CLEAR * dp, width, height)
+
+    /** [out] and [y] that put its centre where [dock] is. */
+    private fun docked(dock: Offset): Pair<Float, Float> {
+        val room = area()
+        val left = room.left + dock.x * room.width - width / 2 - placeX
+        return left / travel(left) to (room.top + dock.y * room.height) / screenHeight
+    }
+
+    /**
+     * Tucks to the side it was dragged or thrown over; else stays where it lands ([landing]), or goes back into its
+     * place. [others] keep tabs apart.
+     */
     fun release(scope: CoroutineScope, velocity: Velocity, others: List<PopupStash>) {
         held = false
-        val speed = velocity.x / travel(out)
-        when (val to = sideAfter(out, speed, side)) {
-            0 -> back(scope, velocity)
+        if (!laid) return toPlace(scope, velocity)
+        val now = centre()
+        val wide = width.coerceAtLeast(1f)
+        val past = { edge: Float -> edge / wide }
+        // In a narrow window it has nowhere else to land: a throw tucks it on whichever side of its place it is.
+        val home = home().x
+        val nearRight = if (free) NEAR else past(areaRight - home - width / 2)
+        val nearLeft = if (free) NEAR else past(home - width / 2 - areaLeft)
+        when (val to = tuckSide(past(now.x + width / 2 - areaRight), past(areaLeft - now.x + width / 2), velocity.x / wide, side, nearRight, nearLeft)) {
+            0 -> {
+                if (free) {
+                    val room = area()
+                    // Where a side leaves it no room, its middle: so it stands there in a wider window.
+                    kept = landing(now, velocity, home(), room, dp)?.let { at ->
+                        Offset(if (room.width > dp) (at.x - room.left) / room.width else 0.5f, if (room.height > dp) (at.y - room.top) / room.height else 0.5f)
+                    }
+                }
+                back(scope, velocity)
+            }
             else -> tuck(scope, to, velocity, others)
         }
     }
 
+    /** From the edge, or let go: to where it stands ([dock]), or into its place. */
     fun back(scope: CoroutineScope, velocity: Velocity = Velocity.Zero) {
+        val dock = dock
+        if (dock == null || !laid) return toPlace(scope, velocity)
+        if (!loose) {
+            y = (placeTop + y * screenHeight + height / 2) / screenHeight
+            loose = true
+        }
+        side = 0
+        val (outTo, yTo) = docked(dock)
+        settle(scope, outTo, yTo, velocity)
+    }
+
+    private fun toPlace(scope: CoroutineScope, velocity: Velocity) {
         if (side == 0 && out == 0f && y == 0f) return
         if (loose) {
             y = (y * screenHeight - height / 2 - placeTop) / screenHeight
@@ -251,11 +329,40 @@ internal class PopupStash(side: Int = 0, centre: Float = 0.8f) {
         return tabMiddle(wanted * screenHeight, taken, pageTop + tabHeight / 2, pageBottom - tabHeight / 2) / screenHeight
     }
 
-    /** Repositions the tab when the placed bars change height. */
+    /** Repositions the tab, or the bar where it stands, when the placed bars change height. */
     fun reseat(scope: CoroutineScope, others: List<PopupStash>) {
-        if (!laid || held || side == 0) return
-        yTo = seat(others)
+        if (!laid || held) return
+        if (side == 0) {
+            val (outTo, yTo) = docked(dock ?: return)
+            this.outTo = outTo
+            this.yTo = yTo
+        } else {
+            yTo = seat(others)
+        }
         run(scope)
+    }
+
+    /**
+     * Takes the window's [free]: at rest in its place or where it stood, it moves to the other, [smooth]ly or at once
+     * (before its first layout); a tucked one keeps its tab and comes back by [back].
+     */
+    internal fun fit(free: Boolean, scope: CoroutineScope, smooth: Boolean) {
+        if (free == this.free) return
+        this.free = free
+        if (side != 0 || held || kept == null) return
+        if (smooth) back(scope) else reset()
+    }
+
+    /** At rest where it stands, it keeps there at once as the window changes; called in layout. */
+    internal fun keepDocked() {
+        val dock = dock
+        if (side != 0 || dock == null || held || running?.isActive == true || pageBottom <= pageTop) return
+        val (outTo, yTo) = docked(dock)
+        out = outTo
+        this.outTo = outTo
+        y = yTo
+        this.yTo = yTo
+        loose = true
     }
 
     private fun settle(scope: CoroutineScope, outTo: Float, yTo: Float, velocity: Velocity) {
@@ -269,7 +376,7 @@ internal class PopupStash(side: Int = 0, centre: Float = 0.8f) {
         run(scope)
     }
 
-    private val roomTo: Float get() = if (side == 0) 1f else 0f
+    private val roomTo: Float get() = if (side == 0 && dock == null) 1f else 0f
 
     private fun still(): Boolean {
         val px = THRESHOLD_PX
@@ -327,12 +434,12 @@ internal class PopupStash(side: Int = 0, centre: Float = 0.8f) {
         flying = false
     }
 
-    /** Back in place at once, for when the pop-up closes. */
+    /** Back in place at once, for when the pop-up closes; one standing elsewhere comes back there ([keepDocked]). */
     fun reset() {
         running?.cancel()
         held = false
         side = 0
-        loose = false
+        loose = dock != null
         outTo = 0f
         yTo = 0f
         tabTo = 0f
@@ -370,24 +477,65 @@ internal class PopupStash(side: Int = 0, centre: Float = 0.8f) {
         private const val TAB_AHEAD_S = 0.05f
         private const val TAB_STIFFNESS = 439f
 
-        val Saver: Saver<PopupStash, List<Float>> =
-            Saver(save = { listOf(it.side.toFloat(), it.wanted) }, restore = { PopupStash(it[0].toInt(), it[1]) })
+        val Saver: Saver<PopupStash, List<Float>> = Saver(
+            save = { listOf(it.side.toFloat(), it.wanted, it.kept?.x ?: Float.NaN, it.kept?.y ?: Float.NaN) },
+            restore = { PopupStash(it[0].toInt(), it[1], it.getOrNull(2)?.takeUnless(Float::isNaN)?.let { x -> Offset(x, it[3]) }) },
+        )
     }
 }
 
 /**
- * Side a released bar goes to: 0 its place, ±1 the right (left) edge. [out] and [speed] are in units of full travel;
- * [from] is the side before the drag. A short pull is enough to stay tucked; a throw never crosses to the other edge.
+ * Edge a released bar goes over: 1 the right, -1 the left, 0 none. [pastRight] and [pastLeft]: how far it is past that
+ * edge of its room, in its own widths (negative: inside); [speed] in widths per second, to the right positive; [from]
+ * the side before the drag. Past half, or thrown there from within [nearRight] ([nearLeft]) widths of that edge; a
+ * short pull is enough to stay tucked.
  */
-internal fun sideAfter(out: Float, speed: Float, from: Int): Int {
-    val thrown = out + speed * THROW_S
-    fun goes(side: Int) = thrown * side > (if (from == side) KEPT else TAKEN) && out * side > 0f
-    return if (goes(1)) 1 else if (goes(-1)) -1 else 0
+internal fun tuckSide(pastRight: Float, pastLeft: Float, speed: Float, from: Int, nearRight: Float = NEAR, nearLeft: Float = NEAR): Int {
+    fun goes(side: Int, past: Float, near: Float) = past > -near && past + speed * side * THROW_S > (if (from == side) KEPT else TAKEN)
+    return if (goes(1, pastRight, nearRight)) 1 else if (goes(-1, pastLeft, nearLeft)) -1 else 0
 }
 
 private const val THROW_S = 0.2f
 private const val TAKEN = 0.45f
 private const val KEPT = 0.85f
+
+/** A throw tucks it only from this near the edge, in its widths: from further it lands at the edge. */
+private const val NEAR = 0.5f
+
+/**
+ * Room for the centre of a bar [width] × [height] within [left]..[right] × [top]..[bottom], px; a side too short for
+ * the bar leaves it the middle.
+ */
+internal fun centreRoom(left: Float, top: Float, right: Float, bottom: Float, width: Float, height: Float): Rect {
+    val x = if (right - left >= width) left + width / 2 to right - width / 2 else ((left + right) / 2).let { it to it }
+    val y = if (bottom - top >= height) top + height / 2 to bottom - height / 2 else ((top + bottom) / 2).let { it to it }
+    return Rect(x.first, y.first, x.second, y.second)
+}
+
+/**
+ * Where a bar let go with its centre at [at] and [velocity] (px, px/s) comes to rest: carried on by the throw as a
+ * picture-in-picture window is, kept in [room], and drawn to its sides and middle near them. Null: back into its
+ * place at [home], which draws it from further. [dp] is px per dp.
+ */
+internal fun landing(at: Offset, velocity: Velocity, home: Offset, room: Rect, dp: Float): Offset? {
+    val carried = Offset(at.x + velocity.x * CARRY_S, at.y + velocity.y * CARRY_S)
+    if ((carried - home).getDistance() < HOME_PULL * dp) return null
+    fun drawn(at: Float, vararg lines: Float) = lines.filter { abs(it - at) < PULL * dp }.minByOrNull { abs(it - at) } ?: at
+    return Offset(
+        drawn(carried.x.coerceIn(room.left, room.right), room.left, room.center.x, room.right),
+        drawn(carried.y.coerceIn(room.top, room.bottom), room.top, room.bottom),
+    )
+}
+
+/** Room over the floating bar for the page dots, dp. */
+private const val DOTS_CLEAR = 28f
+
+/** How far a throw carries the bar on: its speed × this, s. */
+private const val CARRY_S = 0.25f
+
+/** Its place draws it from this far, its room's sides and middle from this, dp. */
+private const val HOME_PULL = 64f
+private const val PULL = 28f
 
 /** Tab centre nearest [wanted] within [top]..[bottom]; [taken] are other tabs' centres and the distance to keep. */
 internal fun tabMiddle(wanted: Float, taken: List<Pair<Float, Float>>, top: Float, bottom: Float): Float {
@@ -452,7 +600,7 @@ internal val LocalOwnDrags = staticCompositionLocalOf { OwnDrags() }
 
 /**
  * A pop-up bar that can be swiped aside ([PopupStash]); [content] has no glass of its own. In place it takes its height
- * plus [gap], tucked nothing. Children that drag sideways set [LocalOwnDrags]. It fades itself: a fade by the
+ * plus [gap], tucked nothing, and up to [most] of the width (Unspecified: all of it). Children that drag sideways set [LocalOwnDrags]. It fades itself: a fade by the
  * enclosing AnimatedVisibility would clip the tab on the first frame, as a tucked bar has zero height.
  */
 @Composable
@@ -467,6 +615,9 @@ internal fun AnimatedVisibilityScope.StashedPopup(
     /** Glass hue while over the edge, chosen by the caller for its content; transparent when idle. */
     tint: @Composable () -> Color = { Color.Transparent },
     gap: Dp = 8.dp,
+    most: Dp = POPUP_MOST,
+    /** A pull up the bar in its place is its own (the page opening), not a move. */
+    pulls: Boolean = false,
     /** True while the bar is drawn in its place without a tab, whatever its stash; read in layout and draw. */
     inPlace: () -> Boolean = { false },
     content: @Composable () -> Unit,
@@ -510,6 +661,12 @@ internal fun AnimatedVisibilityScope.StashedPopup(
     if (shown) several[0] = place.several
     val named = animateFloatAsState(if (several[0]) 1f else 0f, tween(HUE_MS / 2), label = "popup icon")
     val mark = painterResource(icon)
+    val sides = sideInsets
+    val window = LocalConfiguration.current
+    val free = window.screenWidthDp >= FREE_WIDTH
+    // Opened in a window of another size: it takes its place before the first frame; later changes move it in layout.
+    val laidHere = remember { BooleanArray(1) }
+    SideEffect { if (!laidHere[0]) stash.fit(free, scope, smooth = false) }
     LaunchedEffect(stash, scope) {
         snapshotFlow { at.top() to at.bottom() - (at.bars() - stash.slot).coerceAtLeast(0f) }.collect { (from, to) ->
             stash.pageTop = from
@@ -539,7 +696,7 @@ internal fun AnimatedVisibilityScope.StashedPopup(
                         val haze = haze(over)
                         renderEffect = if (haze > 0f && alpha > 0f) GlassState.effect(CONTENT_BLUR.toPx() * haze, 1f) else null
                     }
-                    .stashDrag(stash, scope, { at.stashes }, own, tab = false)
+                    .stashDrag(stash, scope, { at.stashes }, own, tab = false) { pulls && stash.side == 0 && stash.dock == null }
                     .then(barModifier),
             ) { CompositionLocalProvider(LocalOwnDrags provides own, content = content) }
             if (tabThere) {
@@ -584,7 +741,16 @@ internal fun AnimatedVisibilityScope.StashedPopup(
                 )
             }
         },
-        modifier = Modifier.fillMaxWidth(),
+        // Tucked beside the system's bar at that side, not under it: nothing of the bar shows beyond its edge.
+        modifier = Modifier.widthIn(max = most).fillMaxWidth().drawWithContent {
+            val left = sides.getLeft(this, layoutDirection)
+            val right = sides.getRight(this, layoutDirection)
+            if (inPlace() || left + right == 0) return@drawWithContent drawContent()
+            val screen = stash.screenHeight
+            clipRect(if (left > 0) size.width - stash.travelLeft else -size.width, -screen, if (right > 0) stash.travelRight else 2 * size.width, screen) {
+                this@drawWithContent.drawContent()
+            }
+        },
     ) { measurables, constraints ->
         val bar = measurables[1].measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
         val lap = TAB_WIDTH.roundToPx()
@@ -604,15 +770,22 @@ internal fun AnimatedVisibilityScope.StashedPopup(
             val place = here?.positionInRoot() ?: Offset.Zero
             val screen = here?.findRootCoordinates()?.size
             if (screen != null) {
-                stash.travelRight = (screen.width - place.x).coerceAtLeast(1f)
-                stash.travelLeft = (place.x + bar.width).coerceAtLeast(1f)
+                stash.travelRight = (screen.width - sides.getRight(this@Layout, layoutDirection) - place.x).coerceAtLeast(1f)
+                stash.travelLeft = (place.x + bar.width - sides.getLeft(this@Layout, layoutDirection)).coerceAtLeast(1f)
                 stash.screenHeight = screen.height.toFloat().coerceAtLeast(1f)
                 stash.placeTop = place.y + height - bar.height
                 stash.height = bar.height.toFloat()
                 stash.gap = TAB_GAP.toPx()
                 stash.tabHeight = TAB_HEIGHT.toPx()
                 stash.dp = density
+                stash.placeX = place.x
+                stash.width = bar.width.toFloat()
+                stash.areaLeft = sides.getLeft(this@Layout, layoutDirection) + ROOM_EDGE.toPx()
+                stash.areaRight = screen.width - sides.getRight(this@Layout, layoutDirection) - ROOM_EDGE.toPx()
+                stash.fit(free, scope, smooth = true)
+                laidHere[0] = true
                 stash.laid = true
+                stash.keepDocked()
             }
             val x = stash.x.roundToInt()
             val y = if (stash.loose) (stash.top.roundToInt() - place.y).roundToInt() else height - bar.height + stash.top.roundToInt()
@@ -624,6 +797,18 @@ internal fun AnimatedVisibilityScope.StashedPopup(
 }
 
 private val CONTENT_BLUR = 12.dp
+
+/** The bars' room ends this far from the window's sides, as their column does. */
+private val ROOM_EDGE = 12.dp
+
+/**
+ * Window width, dp, from which bars may stand anywhere: Android's tablet width (600 dp), so tablets, unfolded foldables
+ * and phones in landscape; a phone in portrait is narrower, and a bar there covers most of its width.
+ */
+private const val FREE_WIDTH = 600
+
+/** A bar's width in a wide window: about a phone's, as its few values and buttons drift apart in a wider one. */
+internal val POPUP_MOST = 440.dp
 
 /** Hue strength over the edge and its transition time. */
 private const val HUE_DARK = 0.26f
@@ -683,10 +868,11 @@ private class PopupShape(private val stash: PopupStash, private val there: State
 }
 
 /**
- * Drag handling: from its place only sideways; by the [tab] or while moving, any direction. Once dragging it follows
- * the finger on both axes; a tap on the tab brings it back.
+ * Drag handling: any direction in a wide window ([PopupStash.free]), only sideways in a narrow one; a pull up the bar
+ * gives to its own gesture while [pull] (its page opens). Once dragging it follows the finger on both axes; a tap on
+ * the tab brings it back.
  */
-private fun Modifier.stashDrag(stash: PopupStash, scope: CoroutineScope, others: () -> List<PopupStash>, own: OwnDrags, tab: Boolean): Modifier = pointerInput(stash, scope, own, tab) {
+private fun Modifier.stashDrag(stash: PopupStash, scope: CoroutineScope, others: () -> List<PopupStash>, own: OwnDrags, tab: Boolean, pull: () -> Boolean = { false }): Modifier = pointerInput(stash, scope, own, tab) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         // Children saw the touch first.
@@ -700,7 +886,7 @@ private fun Modifier.stashDrag(stash: PopupStash, scope: CoroutineScope, others:
                 over = by
             } != null
         } else {
-            awaitSideways(down.id)?.let { over = it } != null
+            awaitMove(down.id, pull) { !stash.free }?.let { over = it } != null
         }
         if (!began) {
             val up = currentEvent.changes.firstOrNull { it.id == down.id }
@@ -722,10 +908,11 @@ private fun Modifier.stashDrag(stash: PopupStash, scope: CoroutineScope, others:
 }
 
 /**
- * Distance past the touch slop if the finger moves mostly sideways, else null. Runs in the Initial pass, before the
- * bar's pull-up gesture, since a fast diagonal throw passes both slops at once.
+ * Distance past the touch slop, or null if the finger goes mostly up or down while [sideways], or up while [pull]
+ * gives that to the bar's pull-up. Runs in the Initial pass, before the pull-up gesture, since a fast diagonal throw
+ * passes both slops at once.
  */
-private suspend fun AwaitPointerEventScope.awaitSideways(id: androidx.compose.ui.input.pointer.PointerId): Offset? {
+private suspend fun AwaitPointerEventScope.awaitMove(id: androidx.compose.ui.input.pointer.PointerId, pull: () -> Boolean, sideways: () -> Boolean): Offset? {
     var way = Offset.Zero
     while (true) {
         val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == id } ?: return null
@@ -733,7 +920,7 @@ private suspend fun AwaitPointerEventScope.awaitSideways(id: androidx.compose.ui
         way += change.positionChange()
         val far = way.getDistance()
         if (far < viewConfiguration.touchSlop) continue
-        if (abs(way.x) <= abs(way.y)) return null
+        if (abs(way.x) <= abs(way.y) && (sideways() || way.y < 0f && pull())) return null
         change.consume()
         return way * (1f - viewConfiguration.touchSlop / far)
     }

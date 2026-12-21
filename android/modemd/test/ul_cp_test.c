@@ -18,11 +18,16 @@ struct ucred { int pid, uid, gid; };
 #include "../efira-diagd.c"
 #undef main
 
-/* As the Mi logged it at four connection setups; the prefix is bit 1 of byte 17 (normal). */
+/* As logged at connection setup: the prefix's presence bit is bit 4 of byte 18, the prefix bit 5
+ * (normal). Byte 17's bits 1 and 2 are SRS's presence and on bits. */
 static const char *B164 = "28000000433291871180849ce73404c00702d000";
-/* The same with the extended prefix, and as a version the helper does not read. */
-static const char *B164_EXTENDED = "28000000433291871180849ce73404c00706d000";
-static const char *B164_OTHER_VERSION = "27000000433291871180849ce73404c00706d000";
+/* The same with the extended prefix, the same with SRS on (the prefix still normal), and as a version the helper does
+ * not read. */
+static const char *B164_EXTENDED = "28000000433291871180849ce73404c00702f000";
+static const char *B164_SRS_ON = "28000000433291871180849ce73404c00706d000";
+static const char *B164_OTHER_VERSION = "27000000433291871180849ce73404c00702f000";
+/* An MSM8998's (version 2, SRS on): the prefix's bits are 137 and 138. */
+static const char *B164_V2 = "02000000932d91870980849c671404c0991a0000";
 /* Truncated before the prefix. */
 static const char *B164_SHORT = "28000000433291871180849ce73404c007";
 
@@ -72,6 +77,14 @@ int main(void) {
     feed(0xB193, B193_B3);
     stats();
     check("B164 of the Mi", "113", "false");
+    feed(0xB164, B164_SRS_ON);
+    feed(0xB193, B193_B3);
+    stats();
+    check("with SRS on", "113", "false");
+    feed(0xB164, B164_V2);
+    feed(0xB193, B193_B3);
+    stats();
+    check("version 2", "113", "false");
     feed(0xB193, B193_B3);
     stats();
     check("the same cell later", "113", "false");

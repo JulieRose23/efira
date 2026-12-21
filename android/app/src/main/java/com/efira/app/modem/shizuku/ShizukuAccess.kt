@@ -14,6 +14,7 @@ import rikka.shizuku.ShizukuProvider
 import rikka.sui.Sui
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -167,6 +168,22 @@ internal class Running(val output: InputStream, private val stillRuns: () -> Boo
     }
 }
 
+/** A long-running command with both stdin and stdout open; closing stdin or [stop] ends it. */
+internal class ShellSession(
+    val input: OutputStream,
+    val output: InputStream,
+    private val stillRuns: () -> Boolean,
+    private val end: () -> Unit,
+) {
+    val alive: Boolean get() = runCatching(stillRuns).getOrDefault(false)
+
+    fun stop() {
+        runCatching { input.close() }
+        runCatching(end)
+        runCatching { output.close() }
+    }
+}
+
 /** Runs commands through Shizuku, as its user. */
 internal object ShizukuShell {
     private val PATIENCE = 10.seconds
@@ -217,6 +234,19 @@ internal object ShizukuShell {
         val errors = process.errorStream
         // Ask Shizuku whether it still runs: another user's process can't be inspected from here.
         return Running(ParcelFileDescriptor.AutoCloseInputStream(process.inputStream), { process.alive() }) {
+            process.destroy()
+            errors.close()
+        }
+    }
+    /** Starts a command with stdin and stdout open for line-by-line control; stderr stays in its pipe. */
+    fun open(command: Array<String>): ShellSession {
+        val process = started(*command)
+        val errors = process.errorStream
+        return ShellSession(
+            ParcelFileDescriptor.AutoCloseOutputStream(process.outputStream),
+            ParcelFileDescriptor.AutoCloseInputStream(process.inputStream),
+            { process.alive() },
+        ) {
             process.destroy()
             errors.close()
         }

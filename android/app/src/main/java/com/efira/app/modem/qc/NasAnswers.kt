@@ -64,10 +64,12 @@ class NasSystem private constructor(
         val network: NasPlmn?,
         /** Not given for NR, whose longer cell identity has its own TLV ([nrCellId]). */
         val cellId: Long?,
-        /** Tracking area code, LTE only. */
+        /** Tracking area code (LTE) or NID (CDMA). */
         val tac: Int?,
         /** GSM only: the cell supports EDGE. */
         val egprs: Boolean?,
+        /** CDMA2000 System ID (SID). */
+        val sid: Int? = null,
     )
 
     fun camp(rat: Rat): Camp? = camps[rat]
@@ -86,7 +88,14 @@ class NasSystem private constructor(
         private const val LIMITED_REGIONAL = 3
 
         /** Technologies with the TLV types of their service status and their cell. */
-        private val TECHNOLOGIES = listOf(Triple(Rat.GSM, 0x12, 0x17), Triple(Rat.WCDMA, 0x13, 0x18), Triple(Rat.LTE, 0x14, 0x19), Triple(Rat.NR, 0x4A, 0x4B))
+        private val TECHNOLOGIES = listOf(
+            Triple(Rat.CDMA, 0x10, 0x15),
+            Triple(Rat.EVDO, 0x11, 0x16),
+            Triple(Rat.GSM, 0x12, 0x17),
+            Triple(Rat.WCDMA, 0x13, 0x18),
+            Triple(Rat.LTE, 0x14, 0x19),
+            Triple(Rat.NR, 0x4A, 0x4B),
+        )
 
         fun of(reply: QmiReply): NasSystem {
             val service = LinkedHashMap<Rat, Int>()
@@ -111,6 +120,20 @@ class NasSystem private constructor(
          */
         private fun QmiValue.readCamp(rat: Rat): Camp {
             fun <T> optional(read: QmiValue.() -> T): T? = (u8() == 1).let { held -> read().takeIf { held } }
+            if (rat == Rat.CDMA) {
+                val domain = optional { u8() }
+                skip(8) // srv_cap, roam, forbidden, prl_match
+                skip(6) // p_rev, bs_p_rev, ccs
+                val sysId = if (left >= 5) optional { u16() to u16() } else null
+                val baseId = if (left >= 11) optional { u16().also { skip(8) } } else null // base_id, lat, lon
+                if (left >= 3) skip(3) // packet_zone
+                val network = if (left >= 7) optional { textPlmn() } else null
+                return Camp(domain, network, baseId?.toLong(), sysId?.second, null, sid = sysId?.first)
+            }
+            if (rat == Rat.EVDO) {
+                val domain = optional { u8() }
+                return Camp(domain, null, null, null, null)
+            }
             val domain = optional { u8() }
             skip(6) // cell capability, roaming, "forbidden"
             skip(3) // location area: taken from the cell location info where needed
@@ -124,7 +147,7 @@ class NasSystem private constructor(
     }
 }
 
-/** Signal info (0x004F): the serving cell's levels, in whole dB except the SNRs. */
+/** Signal info (0x004F): the serving cell's levels, in whole dB except the SNRs and Ec/Io. */
 class NasSignal private constructor(
     val gsmRssi: Int?,
     val lteRssi: Int?,
@@ -134,23 +157,48 @@ class NasSignal private constructor(
     val nrRsrp: Int?,
     val nrRsrq: Int?,
     val nrSnr: Double?,
+    val cdmaRssi: Int? = null,
+    val cdmaEcio: Double? = null,
+    val evdoRssi: Int? = null,
+    val evdoEcio: Double? = null,
+    val evdoSinr: Double? = null,
+    val evdoIo: Int? = null,
 ) {
     companion object {
+        /** QMI HDR SINR levels 0..8 mapped to nominal dB. */
+        private val HDR_SINR_DB = doubleArrayOf(-9.0, -6.0, -4.5, -3.0, -2.0, 1.0, 3.0, 6.0, 9.0)
+
+        private fun ecioHalfDb(raw: Int): Double? =
+            raw.takeIf { it != Short.MIN_VALUE.toInt() && it in -64..64 }?.let { if (it > 0) -it / 2.0 else it / 2.0 }
+
         /** [signal] without LTE's or NR's levels ([keepLte], [keepNr] false), for a set that is not a measurement. */
         fun of(signal: NasSignal, keepLte: Boolean, keepNr: Boolean): NasSignal = NasSignal(
             signal.gsmRssi,
             signal.lteRssi.takeIf { keepLte }, signal.lteRsrq.takeIf { keepLte }, signal.lteRsrp.takeIf { keepLte }, signal.lteSnr.takeIf { keepLte },
             signal.nrRsrp.takeIf { keepNr }, signal.nrRsrq.takeIf { keepNr }, signal.nrSnr.takeIf { keepNr },
+            signal.cdmaRssi, signal.cdmaEcio,
+            signal.evdoRssi, signal.evdoEcio, signal.evdoSinr, signal.evdoIo,
         )
 
         fun of(reply: QmiReply): NasSignal {
             // LTE's four levels share one TLV, NR's RSRP and SNR another: each set is read whole or not at all.
             val lte = reply.read(0x14) { Triple(i8(), i8(), i16()) to tenths() }
             val nr = reply.read(0x17) { level() to tenths() }
+            val cdma = reply.read(0x10) { i8().takeIf { it in -125..-15 } to ecioHalfDb(i16()) }
+            val evdo = reply.read(0x11) {
+                val rssi = i8().takeIf { it in -125..-15 }
+                val ecio = ecioHalfDb(i16())
+                val sinr = u8().let { HDR_SINR_DB.getOrNull(it) }
+                val io = if (left >= 4) i32().takeIf { it in -125..-15 } else null
+                arrayOf<Any?>(rssi, ecio, sinr, io)
+            }
             return NasSignal(
                 gsmRssi = reply.read(0x12) { i8() },
                 lteRssi = lte?.first?.first, lteRsrq = lte?.first?.second, lteRsrp = lte?.first?.third, lteSnr = lte?.second,
                 nrRsrp = nr?.first, nrRsrq = reply.read(0x18) { level() }, nrSnr = nr?.second,
+                cdmaRssi = cdma?.first, cdmaEcio = cdma?.second,
+                evdoRssi = evdo?.get(0) as Int?, evdoEcio = evdo?.get(1) as Double?,
+                evdoSinr = evdo?.get(2) as Double?, evdoIo = evdo?.get(3) as Int?,
             )
         }
     }
@@ -170,6 +218,7 @@ class NasLocation private constructor(
     val nr: Nr?,
     val wcdma: Wcdma?,
     val gsm: Gsm?,
+    val cdma: Cdma? = null,
 ) {
     /** A measured LTE cell: levels in 0.1 dB steps. */
     class LteCell(val pci: Int, val rsrq: Double, val rsrp: Double, val rssi: Double)
@@ -204,6 +253,9 @@ class NasLocation private constructor(
     class GsmCell(val network: NasPlmn?, val lac: Int?, val cellId: Long?, val arfcn: Int, val bsic: Int?, val rssi: Double?)
 
     class Gsm(val cell: GsmCell, val neighbours: List<GsmCell>)
+
+    /** CDMA2000 serving sector from TLV 0x12: SID, NID, Base Station ID and reference PN offset. */
+    class Cdma(val sid: Int, val nid: Int, val baseId: Int, val refPn: Int)
 
     companion object {
         private const val NO_CELL = 0xFFFF_FFFFL
@@ -259,11 +311,19 @@ class NasLocation private constructor(
                 end()
                 Gsm(serving, neighbours)
             }
+            val cdma = reply.read(0x12) {
+                val sid = u16()
+                val nid = u16()
+                val baseId = u16()
+                val refPn = u16()
+                if (left >= 8) skip(8) // base_lat, base_long
+                Cdma(sid, nid, baseId, refPn)
+            }
             return NasLocation(
                 lte = lte, lteElsewhere = elsewhere.orEmpty(),
                 lteTimingAdvanceUs = reply.read(0x1E) { i32() }?.takeIf { it != -1 },
                 nrArfcn = reply.read(0x2E) { u32() },
-                nr = nr, wcdma = wcdma, gsm = gsm,
+                nr = nr, wcdma = wcdma, gsm = gsm, cdma = cdma,
             )
         }
 
@@ -298,6 +358,8 @@ class NasRadioBand(
     val widthKhz: Int?,
 ) {
     companion object {
+        const val CDMA = 1
+        const val EVDO = 2
         const val LTE = 8
 
         /** Bandwidths in the service's numbering, kHz: LTE's six, then NR's, GSM's 200 kHz, WCDMA's, a late NR one. */
@@ -392,3 +454,6 @@ private val NAS_LTE_BANDS = intArrayOf(
 
 /** The LTE band number for a service band code; null if the code is not an LTE band. */
 fun nasLteBand(code: Int): Int? = NAS_LTE_BANDS.getOrNull(code - 120)
+
+/** CDMA2000 Band Class (0..19) for a QMI NAS active band code; null if outside CDMA range. */
+fun nasCdmaBand(code: Int): Int? = code.takeIf { it in 0..19 }

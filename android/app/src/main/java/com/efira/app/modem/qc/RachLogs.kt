@@ -77,11 +77,11 @@ class RachTrigger(
     val config: RachConfig?,
 ) : RachLog()
 
-/** 0xB167: a preamble sent. */
+/** 0xB167 / 0xB240: a preamble sent (LTE, Cat-M1, or NB-IoT). */
 class RachMsg1(
     override val number: Long, override val at: Long, override val sim: Int,
     val preamble: Int?,
-    /** Zadoff–Chu root and cyclic shift of the preamble. */
+    /** Zadoff–Chu root and cyclic shift of the preamble (or NB-IoT subcarrier index / offset). */
     val root: Int?,
     val cyclicShift: Int?,
     /** Power asked for by the cell's settings and path loss, and power actually sent, dBm. */
@@ -92,6 +92,13 @@ class RachMsg1(
     val windowStart: RadioTick?,
     val windowEnd: RadioTick?,
     val raRnti: Int?,
+    /** Cat-M1 / NB-IoT coverage enhancement level (0–3 for Cat-M1, 0–2 for NB-IoT) and PRACH repetitions. */
+    val ceLevel: Int? = null,
+    val repetitions: Int? = null,
+    val catM1: Boolean = false,
+    val nbiot: Boolean = false,
+    /** NB-IoT v3 actual TX power in tenths of a dBm when fractional. */
+    val powerTenths: Int? = null,
 ) : RachLog()
 
 /** 0xB168: the random access response. */
@@ -103,7 +110,7 @@ class RachMsg2(
     val temporaryRnti: Int?,
 ) : RachLog()
 
-/** 0xB169: the phone's first scheduled transmission (Msg3). */
+/** 0xB169 / 0xB242: the phone's first scheduled transmission (Msg3). */
 class RachMsg3(
     override val number: Long, override val at: Long, override val sim: Int,
     val sent: RadioTick?,
@@ -111,6 +118,9 @@ class RachMsg3(
     val rbCount: Int?,
     val mcs: Int?,
     val harq: Int?,
+    /** Cat-M1 (0xB169 v2/v3) or NB-IoT (0xB242) Msg3 repetitions. */
+    val repetitions: Int? = null,
+    val nbiot: Boolean = false,
 ) : RachLog()
 
 /** 0xB16A: contention resolution. */
@@ -250,13 +260,21 @@ class NrRachTry(
     val pci: Int? = null,
 ) : RachLog()
 
+/** How long the access that just ended took, as the modem measured it (MediaTek): [ms], on NR ([nr]) or LTE. */
+class RachDelay(
+    override val number: Long, override val at: Long, override val sim: Int,
+    val nr: Boolean,
+    val ms: Int,
+) : RachLog()
+
 /**
  * Reads the random access logs the DIAG helper passes on (modemd/efira-diagd.c). The layouts come from a Snapdragon
- * 750G (X52), checked against the cell's SIB2 and across logs: preamble, temporary RNTI and timing advance each appear
- * in two logs; Msg3 goes six subframes after Msg2 and the ACK four after Msg4; the cyclic shift is the preamble number
- * times the cell's zone. Other log versions give the log without fields.
- * The X105's MAC subpackets (SM8975: settings 9, reason 5, try 7) were checked against both
- * cells' SIB2 (setup and handover with a dedicated preamble) and the phone's Msg2 and Msg3 logs.
+ * 750G (X52): preamble, temporary RNTI and timing advance each appear in two logs; Msg3 goes six subframes after Msg2
+ * and the ACK four after Msg4; the cyclic shift is the preamble number times the cell's zone. Other log versions give
+ * the log without fields.
+ * The X105's MAC subpackets (SM8975: settings 9, reason 5, try 7) agree with both cells' SIB2 (setup and handover with
+ * a dedicated preamble) and the phone's Msg2 and Msg3 logs; try 50 (X65 to X75) agrees with the same phones' Msg1–Msg3
+ * logs, Msg3 24 (MSM8937) with try 3 (MCS and HARQ process). The rest have no log seen: their fields by width.
  */
 object RachLogs {
     const val MAC_TRIGGER = 0xB061
@@ -265,6 +283,10 @@ object RachLogs {
     const val ML1_MSG2 = 0xB168
     const val ML1_MSG3 = 0xB169
     const val ML1_MSG4 = 0xB16A
+    const val NB_ML1_MSG1 = 0xB240
+    const val NB_ML1_MSG2 = 0xB241
+    const val NB_ML1_MSG3 = 0xB242
+    const val NB_ML1_MSG4 = 0xB243
     const val NR_MAC_TRIGGER = 0xB889
     const val NR_MAC_ATTEMPT = 0xB88A
 
@@ -275,6 +297,10 @@ object RachLogs {
         ML1_MSG2 -> msg2(number, at, sim, p)
         ML1_MSG3 -> msg3(number, at, sim, p)
         ML1_MSG4 -> msg4(number, at, sim, p)
+        NB_ML1_MSG1 -> nbMsg1(number, at, sim, p)
+        NB_ML1_MSG2 -> nbMsg2(number, at, sim, p)
+        NB_ML1_MSG3 -> nbMsg3(number, at, sim, p)
+        NB_ML1_MSG4 -> nbMsg4(number, at, sim, p)
         NR_MAC_TRIGGER -> nrTrigger(number, at, sim, p)
         NR_MAC_ATTEMPT -> nrAttempt(number, at, sim, p)
         else -> null
@@ -336,14 +362,19 @@ object RachLogs {
      * C-RNTI and timing advance at +6 and +8, or +10 and +12 when the grant comes first. Checked: 2.7 on a Snapdragon
      * 750G (X52) and 3.19 on an SM8850 (X85) against the cell's settings (RA-RNTI = 1 + first symbol + 14 ×
      * the preamble's subframe, TS 38.321; TS 38.211 gives the format from the configuration); 2.7, 3.8, 3.10, 3.14,
-     * 3.18 and 3.19 against the helper's timing advance offsets (efira-diagd.c, B88A_TA). Versions before 2.3 keep the
-     * head elsewhere and give the log without fields.
+     * 3.18 and 3.19 against the helper's timing advance offsets (efira-diagd.c, B88A_TA). 1.1 to 2.2 (not seen from a
+     * modem yet) have the 2.x head and no subcarrier spacings before Msg1's part; 0 and 1.0 give the log without fields.
      */
     private val NR_TRY: Map<Int, NrTryLayout> = buildMap {
         fun versions(major: Int, minors: IntRange, head: IntArray, msg1: Int, shape: Int, msg2: Int, grant: Boolean = false) {
             for (minor in minors) put(major shl 16 or minor, NrTryLayout(head[0], head[1], head[2], head[3], head[4], msg1, shape, msg2, grant))
         }
+        val zero = intArrayOf(8, -1, 17, 18, 19)
+        versions(0, 0..0, zero, 20, -1, 44)
+        val one = intArrayOf(16, 18, 21, 22, 23)
+        versions(1, 0..0, one, 24, 0, 52); versions(1, 1..2, one, 24, 0, 56)
         val two = intArrayOf(16, 18, 21, 22, 23)
+        versions(2, 0..2, two, 24, 0, 56)
         versions(2, 3..7, two, 28, 0, 56); versions(2, 8..9, two, 28, 1, 56); versions(2, 10..11, two, 28, 2, 64)
         val three = intArrayOf(8, 10, 13, 14, 15)
         versions(3, 0..0, three, 20, 0, 48); versions(3, 1..1, three, 20, 1, 48)
@@ -362,7 +393,22 @@ object RachLogs {
     }
 
     private fun nrAttempt(number: Long, at: Long, sim: Int, p: ByteArray): NrRachTry {
-        val l = NR_TRY[nrVersion(p)]?.takeIf { p.size >= it.size } ?: return NrRachTry(
+        val ver = nrVersion(p)
+        if (ver == 0 && p.size >= 80) {
+            val mask = u8(p, 19)
+            val answered = mask and 2 != 0
+            fun v0Tick(off: Int): RadioTick? = tick((u16(p, off) shr 6) and 0x3FF, u16(p, off) and 0x3F)
+            return NrRachTry(
+                number, at, sim,
+                counter = u16(p, 8), ssb = null, result = u8(p, 17), contentionFree = u8(p, 18) == 0,
+                answered = answered, resolved = mask and 8 != 0,
+                prachConfig = u8(p, 24), preamble = u8(p, 28), root = u8(p, 26), raRnti = u16(p, 32),
+                sentAt = v0Tick(20), answeredAt = if (answered) v0Tick(44) else null,
+                temporaryRnti = if (answered) u16(p, 48) else null,
+                timingAdvance = if (answered) u16(p, 50).takeIf { it <= 3846 } else null,
+            )
+        }
+        val l = NR_TRY[ver]?.takeIf { p.size >= it.size } ?: return NrRachTry(
             number, at, sim, null, null, null, null, answered = false, resolved = false, prachConfig = null, preamble = null,
             root = null, raRnti = null, sentAt = null, answeredAt = null, temporaryRnti = null, timingAdvance = null,
         )
@@ -409,6 +455,18 @@ object RachLogs {
     private const val SUB_REASON = 5
     private const val SUB_ATTEMPT = 6
 
+    /**
+     * Where the settings subpacket's fields start, by version: 1, 2 and 5 at its first byte, 3 after a sub and a cell
+     * id, 4, 8 and 9 one byte later. 9 has no power limit: the fields after it come 2 bytes earlier. 6 and 7 hold NB-IoT
+     * settings: not read.
+     */
+    private val CONFIG_AT = mapOf(1 to 0, 2 to 0, 5 to 0, 3 to 2, 4 to 3, 8 to 3, 9 to 3)
+
+    /** The reason subpacket by version: where the reason is (the contention flag is 7 bytes on) and the path loss. */
+    private val REASON_AT = mapOf(
+        1 to intArrayOf(0, 12), 3 to intArrayOf(0, 12), 4 to intArrayOf(0, 12), 2 to intArrayOf(2, 14), 5 to intArrayOf(2, 13),
+    )
+
     private fun trigger(number: Long, at: Long, sim: Int, p: ByteArray): RachTrigger {
         var config: RachConfig? = null
         var reason: Int? = null
@@ -416,49 +474,63 @@ object RachLogs {
         var pathLoss: Int? = null
         for (sub in subpackets(p)) {
             val s = sub.start
-            if (sub.id == SUB_CONFIG && sub.version == 8 && sub.size >= 26) {
-                config = RachConfig(
-                    targetPower = s16(p, s + 3), rampingStep = u8(p, s + 5), groupASize = u8(p, s + 6), preambles = u8(p, s + 7),
-                    maxPreambles = u8(p, s + 8), contentionTimerMs = u16(p, s + 9), groupAMessageBytes = u16(p, s + 11),
-                    maxPower = s16(p, s + 14), msg3Offset = s16(p, s + 16), prachConfigIndex = u8(p, s + 18), zeroCorrelationZone = u8(p, s + 19),
-                    rootSequence = u16(p, s + 20), frequencyOffset = u8(p, s + 22), highSpeed = u8(p, s + 23) != 0,
-                    maxMsg3Transmissions = u8(p, s + 24), responseWindow = u8(p, s + 25),
-                )
+            val base = CONFIG_AT[sub.version]
+            // Some firmware writes an all-zero config (preambles == 0).
+            if (sub.id == SUB_CONFIG && base != null) {
+                val power = sub.version != 9
+                val b = s + base
+                val tail = b + if (power) 13 else 11
+                if (sub.size >= base + if (power) 23 else 21) {
+                    if (u8(p, b + 4) > 0) config = RachConfig(
+                        targetPower = s16(p, b), rampingStep = u8(p, b + 2), groupASize = u8(p, b + 3), preambles = u8(p, b + 4),
+                        maxPreambles = u8(p, b + 5), contentionTimerMs = u16(p, b + 6), groupAMessageBytes = u16(p, b + 8),
+                        maxPower = if (power) s16(p, b + 11) else null, msg3Offset = s16(p, tail), prachConfigIndex = u8(p, tail + 2),
+                        zeroCorrelationZone = u8(p, tail + 3), rootSequence = u16(p, tail + 4), frequencyOffset = u8(p, tail + 6),
+                        highSpeed = u8(p, tail + 7) != 0, maxMsg3Transmissions = u8(p, tail + 8), responseWindow = u8(p, tail + 9),
+                    )
+                }
             }
-            // Version 9: version 8 without the power limit; the fields after it are 2 bytes earlier.
-            if (sub.id == SUB_CONFIG && sub.version == 9 && sub.size >= 24) {
-                config = RachConfig(
-                    targetPower = s16(p, s + 3), rampingStep = u8(p, s + 5), groupASize = u8(p, s + 6), preambles = u8(p, s + 7),
-                    maxPreambles = u8(p, s + 8), contentionTimerMs = u16(p, s + 9), groupAMessageBytes = u16(p, s + 11),
-                    maxPower = null, msg3Offset = s16(p, s + 14), prachConfigIndex = u8(p, s + 16), zeroCorrelationZone = u8(p, s + 17),
-                    rootSequence = u16(p, s + 18), frequencyOffset = u8(p, s + 20), highSpeed = u8(p, s + 21) != 0,
-                    maxMsg3Transmissions = u8(p, s + 22), responseWindow = u8(p, s + 23),
-                )
-            }
-            // Bytes 3–8 are the contention identity (from the S-TMSI): not read. Version 5 lacks the group byte before
-            // the path loss.
-            if (sub.id == SUB_REASON && (sub.version == 2 && sub.size >= 17 || sub.version == 5 && sub.size >= 14)) {
-                reason = u8(p, s + 2)
-                contention = u8(p, s + 9) != 0
-                pathLoss = u8(p, s + if (sub.version == 5) 13 else 14)
+            // The six bytes after the reason are the contention identity (from the S-TMSI): not read.
+            val r = REASON_AT[sub.version]
+            if (sub.id == SUB_REASON && r != null && sub.size > r[1]) {
+                reason = u8(p, s + r[0])
+                contention = u8(p, s + r[0] + 7) != 0
+                pathLoss = u8(p, s + r[1])
             }
         }
         return RachTrigger(number, at, sim, reason, contention, pathLoss, config)
     }
 
+    /**
+     * Where a version of the try subpacket keeps its parts: the try number (the result and the contention kind follow
+     * it), the bits of messages reached, Msg1's part and its length (preamble, mask, target power, then in 6, 7 and 50
+     * the power limit and the group); Msg2's part (7 bytes: backoff, a RAR-matched flag, temporary C-RNTI, TA) and Msg3's
+     * (17: grant, Msg3 size, HARQ, 10 bytes with the contention identity) follow it. [bigEndian]: Msg3's grant is the 20
+     * bits as sent over the air in its bytes 1–3, else the low 20 bits of its first 32. [earfcn]: the uplink EARFCN.
+     */
+    private class TryLayout(val counter: Int, val mask: Int, val msg1: Int, val msg1Size: Int, val bigEndian: Boolean, val earfcn: Int?) {
+        /** A log this long has every part in place, reached or not (and the EARFCN); a shorter one only those reached. */
+        val full: Int get() = earfcn?.plus(4) ?: (msg1 + msg1Size + 7 + 17)
+    }
+
+    private val TRY: Map<Int, TryLayout> = mapOf(
+        1 to TryLayout(0, 3, 4, 4, false, null), 2 to TryLayout(0, 3, 4, 4, false, null),
+        3 to TryLayout(2, 5, 6, 4, false, null),
+        4 to TryLayout(0, 3, 4, 5, false, null), 5 to TryLayout(0, 3, 4, 6, false, null),
+        6 to TryLayout(2, 18, 19, 7, true, 50), 7 to TryLayout(2, 19, 20, 7, true, 51),
+        48 to TryLayout(2, 5, 6, 4, false, 34), 49 to TryLayout(2, 5, 6, 4, false, 34), 50 to TryLayout(2, 5, 6, 7, true, 37),
+    )
+
     private fun attempt(number: Long, at: Long, sim: Int, p: ByteArray): RachAttemptEnd {
-        val subs = subpackets(p)
-        subs.firstOrNull { it.id == SUB_ATTEMPT && it.version == 7 && it.size >= 57 }?.let { return attemptSeven(number, at, sim, p, it.start) }
-        val sub = subs.firstOrNull { it.id == SUB_ATTEMPT && it.version == 0x31 && it.size >= 6 }
+        val sub = subpackets(p).firstOrNull { it.id == SUB_ATTEMPT && TRY[it.version]?.let { l -> it.size > l.mask } == true }
             ?: return RachAttemptEnd(number, at, sim, null, null, null, null, null, null, null, null, null, null, null)
+        val l = TRY.getValue(sub.version)
         val s = sub.start
         val end = s + sub.size
         // One bit per message reached; they come in order, so the count says how far the try got.
-        val reached = Integer.bitCount(u8(p, s + 5) and 0x07)
-        // The three message parts follow one another; one not reached is absent in a short log and empty in a
-        // full-length one (the X52 writes full length).
-        val full = sub.size == 48
-        var cursor = s + 6
+        val reached = Integer.bitCount(u8(p, s + l.mask) and 0x07)
+        val full = sub.size >= l.full
+        var cursor = s + l.msg1
         fun part(order: Int, size: Int): Int? {
             val present = reached >= order
             if (!present && !full) return null
@@ -466,41 +538,25 @@ object RachLogs {
             cursor += size
             return if (present && cursor <= end) start else null
         }
-        val first = part(1, 4)
+        val first = part(1, l.msg1Size)
         val second = part(2, 7)
         val third = part(3, 7)
-        // Msg3's own 10 bytes (with the contention identity) are skipped.
-        val earfcn = if (full) u32(p, s + 34) else null
+        // When unmatched (failure at Msg2) the RNTI and TA hold uninitialized/0xFFFF sentinels.
+        val answered = second?.takeIf { u8(p, it + 2) != 0 }
+        val earfcn = if (full && l.earfcn != null) u32(p, s + l.earfcn) else null
         return RachAttemptEnd(
             number, at, sim,
-            counter = u8(p, s + 2), result = u8(p, s + 3), contention = u8(p, s + 4) != 0,
-            preamble = first?.let { u8(p, it) }, targetPower = first?.let { s16(p, it + 2) },
-            backoffMs = second?.let { u16(p, it) }, temporaryRnti = second?.let { u16(p, it + 3) }, timingAdvance = second?.let { u16(p, it + 5) },
-            grant = third?.let { grant(u32(p, it) and 0xFFFFF) }, grantBytes = third?.let { u16(p, it + 4) },
+            counter = u8(p, s + l.counter), result = u8(p, s + l.counter + 1), contention = u8(p, s + l.counter + 2) != 0,
+            preamble = first?.let { u8(p, it) }?.takeIf { it < 64 }, targetPower = first?.let { s16(p, it + 2) },
+            backoffMs = second?.let { u16(p, it) }, temporaryRnti = answered?.let { u16(p, it + 3) },
+            timingAdvance = answered?.let { u16(p, it + 5) }?.takeIf { it <= 1282 },
+            grant = third?.let { grant(grantBits(p, it, l.bigEndian)) }, grantBytes = third?.let { u16(p, it + 4) },
             uplinkEarfcn = earfcn?.takeIf { it in 1..0x3FFFF },
         )
     }
 
-    /**
-     * Version 7 of the try subpacket, from [s] (seen on the X105): one fixed length, 68 bytes, every part in place
-     * whether reached or not. After counter, result and kind, 14 unread bytes; then the bits of messages reached (19),
-     * Msg1's part (20: preamble, 22: target power), Msg2's (27: backoff, 30: temporary C-RNTI, 32: timing advance),
-     * Msg3's (12 bits from 34, then the RAR grant as sent over the air, 20 bits big-endian in bytes 35–37; 38: Msg3
-     * size), the uplink EARFCN at 51. The grant bits match the RIV, MCS and power command in the phone's 0xB169 logs.
-     */
-    private fun attemptSeven(number: Long, at: Long, sim: Int, p: ByteArray, s: Int): RachAttemptEnd {
-        val reached = Integer.bitCount(u8(p, s + 19) and 0x07)
-        fun <T> part(order: Int, read: () -> T): T? = if (reached >= order) read() else null
-        return RachAttemptEnd(
-            number, at, sim,
-            counter = u8(p, s + 2), result = u8(p, s + 3), contention = u8(p, s + 4) != 0,
-            preamble = part(1) { u8(p, s + 20) }, targetPower = part(1) { s16(p, s + 22) },
-            backoffMs = part(2) { u16(p, s + 27) }, temporaryRnti = part(2) { u16(p, s + 30) }, timingAdvance = part(2) { u16(p, s + 32) },
-            grant = part(3) { grant(((u8(p, s + 35) shl 16) or (u8(p, s + 36) shl 8) or u8(p, s + 37)) and 0xFFFFF) },
-            grantBytes = part(3) { u16(p, s + 38) },
-            uplinkEarfcn = u32(p, s + 51).takeIf { it in 1..0x3FFFF },
-        )
-    }
+    private fun grantBits(p: ByteArray, at: Int, bigEndian: Boolean): Int =
+        if (bigEndian) ((u8(p, at + 1) shl 16) or (u8(p, at + 2) shl 8) or u8(p, at + 3)) and 0xFFFFF else u32(p, at) and 0xFFFFF
 
     private val TPC_DB = intArrayOf(-6, -4, -2, 0, 2, 4, 6, 8)
 
@@ -512,32 +568,153 @@ object RachLogs {
 
     // ── Layer 1 logs: packed bit fields after a version byte ──────────────
 
+    /**
+     * 0xB167 by version: the shortest log, the preamble's bit (the root follows 6 bits on, the cyclic shift 16 on, of
+     * [shiftBits]), the byte of the three ticks (sent, window start and end, 16 bits each; the RA-RNTI follows), and
+     * the actual power's bit (8 bits, signed; null: none). The power asked for is byte 8 in all. 6 and 7 start with a
+     * CAT-M1 bit, 24 on with the carrier (3 bits).
+     */
+    private class Msg1Layout(val size: Int, val preamble: Int, val shiftBits: Int, val ticks: Int, val actual: Int?)
+
+    private val MSG1: Map<Int, Msg1Layout> = mapOf(
+        2 to Msg1Layout(22, 32, 9, 12, null), 3 to Msg1Layout(22, 32, 10, 12, null), 4 to Msg1Layout(24, 32, 10, 14, null),
+        5 to Msg1Layout(28, 32, 10, 14, 192), 6 to Msg1Layout(28, 33, 10, 14, 192), 7 to Msg1Layout(28, 33, 10, 14, 178),
+        24 to Msg1Layout(28, 35, 10, 14, 192), 25 to Msg1Layout(32, 35, 10, 14, 192), 32 to Msg1Layout(36, 35, 10, 14, 192),
+        40 to Msg1Layout(32, 35, 10, 14, 192),
+    )
+
     private fun msg1(number: Long, at: Long, sim: Int, p: ByteArray): RachMsg1 {
-        if (p.size < 32 || u8(p, 0) != 40) return RachMsg1(number, at, sim, null, null, null, null, null, null, null, null, null)
+        val version = if (p.isNotEmpty()) u8(p, 0) else -1
+        val l = MSG1[version]?.takeIf { p.size >= it.size }
+            ?: return RachMsg1(number, at, sim, null, null, null, null, null, null, null, null, null)
+        val catM1 = (version == 6 || version == 7) && bits(p, 32, 1) == 1
+        val ceLevel = if (catM1) bits(p, 176, 2) else null
+        val reps = if (catM1) (if (version == 6) bits(p, 178, 7) else bits(p, 192, 8)).takeIf { it > 0 } else null
         return RachMsg1(
             number, at, sim,
-            preamble = bits(p, 35, 6), root = bits(p, 41, 10), cyclicShift = bits(p, 51, 10),
-            txPower = p[8].toInt(), actualTxPower = p[24].toInt(),
-            sent = wideTick(u16(p, 14)), windowStart = wideTick(u16(p, 16)), windowEnd = wideTick(u16(p, 18)), raRnti = u16(p, 20),
+            preamble = bits(p, l.preamble, 6), root = bits(p, l.preamble + 6, 10), cyclicShift = bits(p, l.preamble + 16, l.shiftBits),
+            txPower = p[8].toInt(), actualTxPower = l.actual?.let { bits(p, it, 8).toByte().toInt() },
+            sent = wideTick(u16(p, l.ticks)), windowStart = wideTick(u16(p, l.ticks + 2)), windowEnd = wideTick(u16(p, l.ticks + 4)),
+            raRnti = u16(p, l.ticks + 6),
+            ceLevel = ceLevel, repetitions = reps, catM1 = catM1,
         )
     }
 
-    private fun msg2(number: Long, at: Long, sim: Int, p: ByteArray): RachMsg2 {
-        if (p.size < 12 || u8(p, 0) != 24) return RachMsg2(number, at, sim, null, null, null)
-        return RachMsg2(number, at, sim, received = wideTick(u16(p, 8)), timingAdvance = bits(p, 80, 11), temporaryRnti = bits(p, 42, 16))
+    /** 0xB168: version 1 keeps the frame at byte 4, TA at bit 48 (when bit 64 is set) and RNTI at 72; 24 at byte 8, bits 80 (when 58 set) and 42. */
+    private fun msg2(number: Long, at: Long, sim: Int, p: ByteArray): RachMsg2 = when {
+        p.size >= 11 && u8(p, 0) == 1 ->
+            RachMsg2(
+                number, at, sim,
+                received = wideTick(u16(p, 4)),
+                timingAdvance = if (bits(p, 64, 1) == 1) bits(p, 48, 11) else null,
+                temporaryRnti = bits(p, 72, 16),
+            )
+        p.size >= 12 && u8(p, 0) == 24 ->
+            RachMsg2(
+                number, at, sim,
+                received = wideTick(u16(p, 8)),
+                timingAdvance = if (bits(p, 58, 1) == 1) bits(p, 80, 11) else null,
+                temporaryRnti = bits(p, 42, 16),
+            )
+        else -> RachMsg2(number, at, sim, null, null, null)
     }
 
+    /**
+     * 0xB169 by version: the shortest log and the bits of the MCS, the frame (10 bits; the subframe is bit 64 in all),
+     * the first RB (7; the count follows) and the HARQ process. 1–3 have no carrier field (2–3 add Cat-M1 repetitions at
+     * bit 96), 24 on start with it.
+     */
+    private class Msg3Layout(val size: Int, val mcs: Int, val frame: Int, val rb: Int, val harq: Int, val harqBits: Int)
+
+    private val MSG3: Map<Int, Msg3Layout> = mapOf(
+        1 to Msg3Layout(12, 35, 52, 68, 91, 3), 2 to Msg3Layout(16, 35, 52, 68, 91, 3), 3 to Msg3Layout(16, 35, 52, 68, 91, 3),
+        24 to Msg3Layout(12, 38, 54, 69, 92, 3), 32 to Msg3Layout(16, 38, 54, 69, 92, 4), 40 to Msg3Layout(12, 38, 54, 69, 91, 3),
+    )
+
     private fun msg3(number: Long, at: Long, sim: Int, p: ByteArray): RachMsg3 {
-        if (p.size < 12 || u8(p, 0) != 40) return RachMsg3(number, at, sim, null, null, null, null, null)
+        val version = if (p.isNotEmpty()) u8(p, 0) else -1
+        val l = MSG3[version]?.takeIf { p.size >= it.size }
+            ?: return RachMsg3(number, at, sim, null, null, null, null, null)
+        val reps = if (version == 2 || version == 3) bits(p, 96, 12).takeIf { it > 0 } else null
         return RachMsg3(
             number, at, sim,
-            sent = tick(bits(p, 54, 10), bits(p, 64, 4)), rbStart = bits(p, 69, 7), rbCount = bits(p, 76, 7), mcs = bits(p, 38, 4), harq = bits(p, 91, 3),
+            sent = tick(bits(p, l.frame, 10), bits(p, 64, 4)), rbStart = bits(p, l.rb, 7), rbCount = bits(p, l.rb + 7, 7),
+            mcs = bits(p, l.mcs, 4), harq = bits(p, l.harq, l.harqBits),
+            repetitions = reps,
         )
     }
 
     private fun msg4(number: Long, at: Long, sim: Int, p: ByteArray): RachMsg4 {
         if (p.size < 8 || u8(p, 0) != 1) return RachMsg4(number, at, sim, null, null)
         return RachMsg4(number, at, sim, received = tick(bits(p, 32, 10), bits(p, 42, 4)), passed = bits(p, 46, 1) == 1)
+    }
+
+    // ── NB-IoT Layer 1 RACH logs (0xB240..0xB243) ───────────────────────
+
+    /** 0xB240 (v1..v3, 24 bytes): NB-IoT NPRACH preamble (MSG1). */
+    private fun nbMsg1(number: Long, at: Long, sim: Int, p: ByteArray): RachMsg1 {
+        val version = if (p.isNotEmpty()) u8(p, 0) else -1
+        if (version !in 1..3 || p.size < 24) return RachMsg1(number, at, sim, null, null, null, null, null, null, null, null, null, nbiot = true)
+        val scIndex = bits(p, 64, 6)
+        val scOffset = bits(p, 70, 6)
+        val ecl = bits(p, 56, 3)
+        val reps = bits(p, 84, 7) + 1
+        val tx: Int
+        val actual: Int
+        val tenths: Int?
+        if (version <= 2) {
+            tx = bits(p, 76, 8).toByte().toInt()
+            actual = p[20].toInt()
+            tenths = null
+        } else {
+            val reqTenths = s16(p, 20)
+            val actTenths = s16(p, 22)
+            tx = Math.floorDiv(reqTenths + 5, 10)
+            actual = Math.floorDiv(actTenths + 5, 10)
+            tenths = actTenths
+        }
+        return RachMsg1(
+            number, at, sim,
+            preamble = scIndex, root = scIndex, cyclicShift = scOffset,
+            txPower = tx, actualTxPower = actual,
+            sent = wideTick(u16(p, 14)), windowStart = wideTick(u16(p, 16)), windowEnd = wideTick(u16(p, 18)),
+            raRnti = u16(p, 12),
+            ceLevel = ecl, repetitions = reps, nbiot = true, powerTenths = tenths,
+        )
+    }
+
+    /** 0xB241 (v1, 12 bytes): NB-IoT Random Access Response (MSG2). */
+    private fun nbMsg2(number: Long, at: Long, sim: Int, p: ByteArray): RachMsg2 {
+        if (p.size < 12 || u8(p, 0) != 1) return RachMsg2(number, at, sim, null, null, null)
+        val ta = if (bits(p, 54, 1) == 1) u16(p, 8).takeIf { it <= 1282 } else null
+        return RachMsg2(number, at, sim, received = wideTick(u16(p, 10)), timingAdvance = ta, temporaryRnti = bits(p, 38, 16))
+    }
+
+    /** 0xB242 (v1..v2, 10 bytes): NB-IoT UE Identification Message (MSG3). */
+    private fun nbMsg3(number: Long, at: Long, sim: Int, p: ByteArray): RachMsg3 {
+        val version = if (p.isNotEmpty()) u8(p, 0) else -1
+        if (version !in 1..2 || p.size < 10) return RachMsg3(number, at, sim, null, null, null, null, null, nbiot = true)
+        val repIdx = bits(p, 51, 3)
+        val reps = 1 shl repIdx
+        return RachMsg3(
+            number, at, sim,
+            sent = tick(bits(p, 64, 10), bits(p, 74, 4)),
+            rbStart = bits(p, 43, 6), rbCount = bits(p, 39, 4),
+            mcs = bits(p, 54, 3), harq = null,
+            repetitions = reps, nbiot = true,
+        )
+    }
+
+    /** 0xB243 (v1: 8 bytes, v2..v3: 12 bytes): NB-IoT Contention Resolution (MSG4). */
+    private fun nbMsg4(number: Long, at: Long, sim: Int, p: ByteArray): RachMsg4 {
+        val version = if (p.isNotEmpty()) u8(p, 0) else -1
+        if (version == 1 && p.size >= 8) {
+            return RachMsg4(number, at, sim, received = tick(bits(p, 32, 10), bits(p, 42, 4)), passed = bits(p, 46, 1) == 1)
+        }
+        if ((version == 2 || version == 3) && p.size >= 12) {
+            return RachMsg4(number, at, sim, received = tick(bits(p, 42, 10), bits(p, 52, 4)), passed = bits(p, 56, 1) == 1)
+        }
+        return RachMsg4(number, at, sim, null, null)
     }
 
     /** Frame in the low 10 bits of 16, subframe in the top 4. */

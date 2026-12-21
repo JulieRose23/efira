@@ -80,7 +80,7 @@ class CellWidget : AppWidgetProvider() {
             views.setTextViewText(R.id.cell_network, listOfNotNull(shown.network, sim).joinToString(" · "))
             views.setViewVisibility(R.id.cell_time, if (old) View.VISIBLE else View.GONE)
             if (old) views.setTextViewText(R.id.cell_time, WidgetKit.time(context, shown.at))
-            val site = shown.site?.let { name -> listOfNotNull(name, shown.siteM?.let(WidgetKit::distance)).joinToString(" · ") }
+            val site = shown.site?.let { name -> listOfNotNull(name, shown.siteM?.let { WidgetKit.distance(it, shown.siteAbout) }).joinToString(" · ") }
             views.setViewVisibility(R.id.cell_site, if (site != null && size != MEDIUM) View.VISIBLE else View.GONE)
             views.setViewVisibility(R.id.cell_row2, if (size == MEDIUM) View.GONE else View.VISIBLE)
             views.setTextViewText(R.id.cell_site, site.orEmpty())

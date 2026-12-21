@@ -44,7 +44,7 @@ internal fun CaLayoutPreview(layout: CaLayout, modifier: Modifier = Modifier) {
                 CaLayout.TABLES -> tables(sketch)
                 CaLayout.CARDS -> cards(sketch)
             }
-            if (layout != CaLayout.ONE_BLOCK) fade(sketch)
+            fade(sketch)
         }
     }
 }
@@ -92,27 +92,27 @@ private fun DrawScope.card(x: Float, y: Float, width: Float, height: Float, sket
     drawRoundRect(sketch.card, Offset(x, y), Size(width, height), CornerRadius(6.dp.toPx()))
 
 /**
- * Matrix lines over [groups] (columns of one or two carriers), names at the left: flush to the columns, or from the
- * left edge with many columns. Returns the bottom y.
+ * Matrix lines over [groups] (columns of one or two carriers) in [columns], names at the left, flush to the columns.
+ * Returns the bottom y.
  */
 private fun DrawScope.matrix(
-    top: Float, groups: List<List<Int>>, kinds: List<Kind>, namesAtLeft: Boolean, sketch: Sketch,
+    top: Float, groups: List<List<Int>>, kinds: List<Kind>, sketch: Sketch, columns: Int = groups.size,
 ): Float {
     val side = 16.dp.toPx()
     val gap = 4.dp.toPx()
     val item = 7.dp.toPx()
     val pairGap = 2.dp.toPx()
-    val rowHeight = item * 2 + pairGap
-    val rowGap = if (groups.size > 2) 4.5.dp.toPx() else 3.5.dp.toPx()
-    val names = size.width * (if (namesAtLeft) 0.17f else 0.27f)
-    val column = (size.width - 2 * side - names - gap * groups.size) / groups.size
+    val rowHeight = if (groups.any { it.size > 1 }) item * 2 + pairGap else item
+    val rowGap = if (columns > 2) 5.dp.toPx() else 3.5.dp.toPx()
+    val names = size.width * (if (columns > 2) 0.2f else 0.27f)
+    val column = (size.width - 2 * side - names - gap * columns) / columns
     fun left(index: Int) = side + names + gap + index * (column + gap)
     var y = top
     for (index in groups.indices) word(left(index) + column * 0.25f, y, column * 0.5f, sketch.label)
     y += 9.dp.toPx()
     for (kind in kinds) {
         val name = names * 0.72f
-        word(if (namesAtLeft) side else side + names - name, y + (rowHeight - TEXT_H.dp.toPx()) / 2, name, sketch.label)
+        word(side + names - name, y + (rowHeight - TEXT_H.dp.toPx()) / 2, name, sketch.label)
         groups.forEachIndexed { index, group ->
             if (group.size == 1) {
                 value(left(index), y + (rowHeight - item) / 2, column, item, kind, group[0], sketch)
@@ -125,14 +125,16 @@ private fun DrawScope.matrix(
     return y - rowGap
 }
 
-/** The default layout: one block, four columns at seven carriers, names at the left. */
+/** The default layout: a column per carrier, five in a line, the other two in a block below that runs off the bottom. */
 private fun DrawScope.oneBlock(sketch: Sketch) {
     val outer = 6.dp.toPx()
-    card(outer, outer, size.width - 2 * outer, size.height - 2 * outer, sketch)
-    matrix(
-        12.dp.toPx(), listOf(listOf(0), listOf(1, 2), listOf(3, 4), listOf(5, 6)),
-        listOf(Kind.TEXT, Kind.TEXT, Kind.RSRP, Kind.SINR, Kind.BLER, Kind.AMOUNT, Kind.CQI), namesAtLeft = true, sketch,
-    )
+    val kinds = listOf(Kind.TEXT, Kind.TEXT, Kind.RSRP, Kind.SINR, Kind.BLER, Kind.AMOUNT, Kind.CQI)
+    var top = outer
+    for (line in listOf(0..4, 5..6)) {
+        val bottom = matrix(top + 6.dp.toPx(), line.map { listOf(it) }, kinds, sketch, columns = 5) + 6.dp.toPx()
+        card(outer, top, size.width - 2 * outer, bottom - top, sketch)
+        top = bottom + 6.dp.toPx()
+    }
 }
 
 /** Two columns per block, blocks stacked. */
@@ -143,7 +145,7 @@ private fun DrawScope.twoColumns(sketch: Sketch) {
     for (block in listOf(listOf(listOf(0), listOf(1, 2)), listOf(listOf(3, 4), listOf(5, 6)))) {
         val height = 9.dp.toPx() + kinds.size * 19.5.dp.toPx() + 8.dp.toPx()
         card(outer, top, size.width - 2 * outer, height, sketch)
-        matrix(top + 6.dp.toPx(), block, kinds, namesAtLeft = false, sketch)
+        matrix(top + 6.dp.toPx(), block, kinds, sketch)
         top += height + 6.dp.toPx()
     }
 }

@@ -1,0 +1,745 @@
+# How the operators of each country are drawn on the map: country (ISO 3166), name, colour, shape (core/SiteLook.kt).
+# The last column, where there is one, has the names plmn.tsv gives the operator's codes, if not the same; a name here
+# also stands for any that starts with it («Claro» for «Claro CO»).
+# A country's operators differ in both colour and shape, the first six of them at least. A brand looks the same in every
+# country where no other has taken its colour or shape. Which networks have radio of their own is from the English
+# Wikipedia lists of mobile network codes (CC BY-SA 4.0).
+ad	Mobiland	blue	diamond
+ae	e&	red	diamond	e& UAE
+ae	du	sky	square
+af	Roshan	blue	diamond
+af	AWCC	orange	square
+af	Etisalat	green	triangle
+af	Atoma	gold	wedge
+af	Salaam	red	hexagon
+ag	inet	green	triangle
+ag	Digicel	red	square
+ag	FLOW	blue	diamond
+ai	Digicel	red	square
+ai	FLOW	blue	diamond
+al	Vodafone	red	square
+al	One	sky	wedge	One Telecommunications|ONE
+am	Team	blue	diamond
+am	Viva	red	square
+am	Ucom	orange	triangle
+ao	Unitel	orange	diamond
+ao	Africell	violet	star
+ao	Movicel	blue	square	MOVICEL
+ar	Personal	sky	diamond	Telecom Personal S.A.|Personal
+ar	Claro	red	square	Claro AR|Claro
+ar	Movistar	blue	hexagon
+ar	Tuenti	green	triangle
+ar	IMOWI	orange	wedge
+as	Bluesky	blue	diamond
+at	A1	green	square
+at	Magenta	magenta	diamond	Magenta Telekom
+at	Drei	gold	triangle
+au	Telstra	blue	diamond
+au	Optus	teal	triangle
+au	Vodafone	red	square
+aw	SETAR	blue	diamond
+aw	Digicel	red	square
+az	Azercell	violet	diamond
+az	Bakcell	red	square
+az	Nar	magenta	triangle
+ba	BH Telecom	blue	diamond	BH Mobile
+ba	m:tel	red	square
+ba	HT Eronet	magenta	triangle	Eronet
+bb	FLOW	blue	diamond
+bb	Digicel	red	square
+bd	Grameenphone	sky	diamond
+bd	Robi	red	square
+bd	Banglalink	orange	triangle
+bd	Teletalk	green	wedge
+bd	Airtel	magenta	hexagon	Airtel BD
+be	Proximus	violet	diamond
+be	Orange	orange	triangle
+be	BASE	teal	wedge
+be	DIGI	indigo	hexagon	DIGI Belgium
+bf	Moov Africa	blue	wedge
+bf	Orange	orange	triangle
+bf	Telecel	red	diamond
+bg	A1	green	square
+bg	VIVACOM	blue	diamond
+bg	Yettel	lime	triangle
+bh	Batelco	red	diamond
+bh	stc	violet	square	stc BH
+bh	Zain	teal	hexagon	Zain Bahrain|Zain
+bi	Onatel	blue	diamond
+bi	Lumitel/Viettel	green	square
+bi	Leo	orange	triangle
+bj	MTN	gold	diamond
+bj	Moov Africa	blue	wedge
+bj	Celtiis	green	triangle
+bj	Benin Telecoms	orange	square
+bm	One	blue	diamond
+bm	Paradise Mobile	green	square
+bn	DST	violet	diamond	DST Com
+bn	Progresif	orange	square
+bn	UNN	blue	triangle
+bo	Entel	orange	triangle	ENTEL S.A.
+bo	Tigo	indigo	diamond
+bo	Viva	green	square
+br	Vivo	violet	diamond
+br	Claro	red	square	Claro BR|Claro
+br	TIM	blue	triangle
+br	Algar	green	wedge	Algar Telecom
+br	Sercomtel	orange	hexagon
+br	Brisanet	gold	star
+br	Ligue	teal	diamond
+br	Unifique	sky	square
+bs	BTC	blue	diamond
+bs	Aliv	violet	square	ALIV BS
+bt	B-Mobile	blue	diamond
+bt	TashiCell	orange	square
+bw	Mascom	gold	diamond	Mascom Wireless (Pty) Ltd.
+bw	Orange	orange	triangle	Orange Botswana (Pty) Ltd.
+bw	BTC	blue	square	BTC Mobile
+by	A1	green	square
+by	MTS	red	diamond
+by	life:)	gold	triangle
+by	beCloud	sky	wedge
+bz	DigiCell	blue	diamond
+bz	Smart	green	square
+ca	Bell	blue	diamond	Bell Mobility|Bell
+ca	Rogers	red	square
+ca	TELUS	violet	triangle	Telus
+ca	Freedom	orange	wedge	Freedom Mobile
+ca	Vidéotron	gold	hexagon	Videotron
+ca	SaskTel	green	star	Sask Tel Mobility
+ca	Eastlink	sky	hexagon	EastLink
+ca	Xplore	teal	diamond
+ca	TBayTel	indigo	square	TBaytel
+ca	SSi Mobile	brown	triangle
+ca	ICE Wireless	lime	wedge
+ca	MTS Mobility	magenta	star
+cd	Vodacom	red	square
+cd	Airtel	magenta	wedge
+cd	Orange	orange	triangle
+cd	Africell	violet	star
+cd	Supercell	blue	diamond
+cf	Moov Africa	blue	wedge
+cf	Telecel Centrafrique	green	diamond
+cf	Orange	orange	triangle
+cf	Azur	violet	square
+cg	Airtel	red	square
+cg	MTN	gold	diamond	Libertis Telecom
+ch	Swisscom	blue	diamond
+ch	Sunrise	red	square
+ch	Salt	lime	triangle
+ci	Orange	orange	triangle
+ci	MTN	gold	diamond
+ci	Moov Africa	blue	wedge
+ck	Vodafone	red	square
+cl	Entel	orange	diamond
+cl	Movistar	blue	hexagon
+cl	Claro	red	square	Claro CL|Claro
+cl	WOM	violet	triangle
+cl	Will	green	wedge
+cm	MTN	gold	diamond	Mobile Telephone Networks Cameroon|MTN
+cm	Orange	orange	triangle
+cm	Camtel	blue	square
+cm	Nexttel	red	wedge
+cn	China Mobile	sky	diamond
+cn	China Unicom	red	square
+cn	China Telecom	indigo	triangle
+cn	China Broadnet	orange	wedge
+co	Claro	red	square	Claro CO|Claro
+co	Movistar	blue	hexagon
+co	Tigo	indigo	diamond
+co	WOM	violet	triangle
+co	ETB	green	star	ETB 4G
+cr	Kölbi	green	diamond	KOLBI ICE
+cr	Claro	red	square	Claro CR|Claro
+cr	Liberty	blue	triangle
+cu	Cubacel	blue	diamond
+cv	CVMóvel	red	diamond
+cv	Unitel T+	orange	triangle	T+Telecomunicaçôes
+cw	FLOW	blue	diamond
+cw	Digicel	red	square
+cw	TELCELL	green	triangle
+cw	ECC	orange	wedge
+cw	Kla Mobile	violet	hexagon
+cy	Cyta	blue	diamond	CYTA
+cy	epic	magenta	wedge
+cy	PrimeTel	gold	square
+cz	T-Mobile	magenta	diamond
+cz	O2	blue	wedge
+cz	Vodafone	red	square
+de	Telekom	magenta	diamond
+de	Vodafone	red	square
+de	O2	blue	wedge
+de	1&1	indigo	hexagon
+de	450connect	green	triangle
+dj	Evatis	blue	diamond
+dk	TDC	blue	square	TDC Mobil
+dk	Telenor	sky	wedge
+dk	Telia	violet	diamond
+dk	3	gold	triangle
+dk	TT-Netværket	green	hexagon
+dk	Net 1	teal	star
+dm	Digicel	red	square
+dm	FLOW	blue	diamond
+do	Claro	red	square	Claro RD|Claro
+do	Altice	sky	diamond	Altice|Altice Dominicana
+do	Viva	green	triangle
+do	Wind	orange	wedge	Wind Telecom
+dz	Mobilis	green	diamond
+dz	Djezzy	red	square
+dz	Ooredoo	orange	triangle
+ec	Claro	red	square	Claro EC|Claro
+ec	Movistar	blue	hexagon
+ec	CNT	teal	diamond
+ee	Telia	violet	diamond
+ee	Elisa	blue	hexagon
+ee	Tele2	indigo	square
+eg	Vodafone	red	square
+eg	Orange	orange	triangle	Orange Egypt|Orange
+eg	e&	green	diamond
+eg	WE	violet	wedge
+er	Eritel	blue	diamond
+es	Movistar	blue	hexagon
+es	Vodafone	red	square
+es	Orange	orange	triangle
+es	Yoigo	violet	wedge
+es	Digi	indigo	diamond	Digi|DIGI
+et	Ethio telecom	blue	square	ETH MTN
+et	Safaricom	green	diamond	Safaricom Telecommunications Ethiopia|Safaricom
+fi	Elisa	blue	hexagon
+fi	DNA	magenta	triangle
+fi	Telia	violet	diamond
+fi	Ålcom	green	square
+fj	Vodafone	red	square
+fj	Digicel	magenta	diamond
+fj	Telecom Fiji	blue	triangle
+fk	Sure	blue	diamond
+fm	FSM Telecom	blue	diamond
+fo	Føroya Tele	blue	diamond
+fo	Nema	orange	square
+fr	Orange	orange	triangle
+fr	SFR	red	square
+fr	Bouygues Telecom	blue	wedge
+fr	Free	brown	hexagon
+ga	Libertis	green	diamond
+ga	Moov Africa	blue	wedge
+ga	Airtel	red	square
+gb	EE	teal	diamond
+gb	Vodafone	red	square
+gb	O2	blue	wedge
+gb	Three	gold	triangle	Three Mobile
+gb	BT	indigo	hexagon
+gb	JT	orange	star
+gb	Sure	violet	square
+gb	Manx Telecom	sky	triangle
+gb	Airtel-Vodafone	green	star
+gb	Bluewave	magenta	diamond
+gd	Spice Mobile	green	triangle
+gd	Digicel	red	square
+gd	FLOW	blue	diamond
+ge	Magti	red	diamond	Magti GSM Ltd.|MagtiFix
+ge	Silknet	violet	square	Silknet|Geocell Ltd.
+ge	Cellfie	gold	triangle
+ge	Aquafon	blue	wedge
+ge	A-Mobile	green	hexagon
+gh	MTN	gold	diamond
+gh	Telecel	red	square	Vodafone
+gh	AT	blue	triangle
+gh	Glo	green	wedge	Globacom
+gh	Expresso	orange	hexagon
+gi	Gibtelecom	blue	diamond
+gl	Tusass	blue	diamond
+gl	Nanoq Media	green	square
+gl	Tuullik	orange	triangle
+gm	Africell	violet	star
+gm	QCell	orange	triangle
+gm	Gamcel	blue	diamond
+gm	Comium	green	square	Comium Services Ltd
+gm	Netpage	teal	wedge
+gn	Orange	orange	triangle
+gn	MTN	gold	diamond
+gn	Cellcom	violet	square
+gp	Orange	orange	triangle	Orange Caraïbe Mobiles
+gp	SFR	red	square	SFR Caraïbe
+gp	Free	brown	hexagon
+gp	Digicel	magenta	diamond
+gp	Dauphin	violet	star
+gp	FLOW	blue	wedge
+gq	Orange	orange	triangle
+gq	Muni	blue	square
+gr	Cosmote	green	diamond	COSMOTE|Cosmote
+gr	Vodafone	red	square
+gr	NOVA	violet	triangle
+gt	Tigo	indigo	diamond
+gt	Claro	red	square	Claro GT|Claro
+gt	RED	blue	triangle
+gw	MTN	gold	diamond
+gw	Orange	orange	triangle
+gw	Guinetel	blue	square	Guinetel|Guinétel S.A.
+gy	GTT	blue	diamond	GT&T Cellink Plus
+gy	Digicel	red	square
+gy	E-Networks	green	triangle
+gy	Quark	orange	wedge
+hk	csl	red	diamond	1O1O / csl / Club Sim|csl
+hk	3	gold	triangle
+hk	SmarTone	green	square	SmarTone HK|SmarTone
+hk	China Mobile	sky	wedge	China Mobile HK
+hk	PCCW	blue	hexagon
+hn	Tigo	indigo	diamond
+hn	Claro	red	square	Claro HN|Claro
+hn	Hondutel	blue	triangle
+hr	Hrvatski Telekom	magenta	diamond
+hr	A1	green	square	A1/Tomato|A1
+hr	Telemach	violet	wedge
+ht	Digicel	red	square
+ht	Natcom	orange	triangle
+hu	Telekom	magenta	diamond	Magyar Telekom
+hu	Yettel	lime	triangle
+hu	One	red	square	One|Vodafone
+id	Telkomsel	red	diamond
+id	XL	blue	square	XL/AXIS|XL
+id	Indosat	gold	triangle
+id	3	teal	hexagon
+id	Smartfren	magenta	wedge
+ie	Vodafone	red	square
+ie	3	gold	triangle
+ie	eir	violet	diamond	Eir|Eircom
+il	Pelephone	blue	diamond
+il	Cellcom	violet	square
+il	Partner	orange	triangle
+il	HOT Mobile	red	wedge	Hot Mobile
+il	We4G	teal	hexagon
+il	Jawwal	green	star
+il	Ooredoo	magenta	diamond
+in	Jio	blue	diamond	Reliance Jio
+in	Airtel	red	square
+in	Vi	magenta	triangle
+in	BSNL	orange	wedge	Bharat Sanchar Nigam Ltd.|BSNL
+in	MTNL	teal	hexagon
+iq	Zain	teal	hexagon	Zain Iraq|Zain
+iq	Asiacell	red	diamond	Asiacell|Asia Cell
+iq	Korek	orange	square
+ir	MCI	sky	diamond	IR-MCI
+ir	Irancell	gold	square
+ir	RighTel	violet	triangle	Rightel
+ir	Shatel Mobile	blue	wedge
+is	Síminn	blue	diamond
+is	Sýn	red	square
+is	Nova	magenta	triangle
+it	TIM	blue	diamond
+it	Vodafone	red	square
+it	WINDTRE	orange	triangle
+it	Iliad	brown	hexagon
+it	Fastweb	gold	wedge
+it	Linkem	green	star
+it	GO Internet	violet	diamond
+jm	Digicel	red	square
+jm	FLOW	blue	diamond
+jo	Zain	teal	hexagon
+jo	Orange	orange	triangle	Orange Jordan|Orange
+jo	Umniah	lime	square
+jp	docomo	red	diamond	DOCOMO MVNO|DOCOMO|NTT DOCOMO
+jp	au	orange	square	au|KDDI
+jp	SoftBank	sky	triangle	SoftBank|Wireless City Planning
+jp	Rakuten	magenta	wedge	Rakuten Mobile(MNO)|Rakuten Mobile
+ke	Safaricom	green	diamond
+ke	Airtel	red	square
+ke	Telkom	sky	triangle
+ke	Faiba	orange	wedge
+kg	Beeline	gold	triangle
+kg	Mega	green	square	MegaCom
+kg	O!	magenta	diamond
+kg	Saima Telecom	blue	wedge
+kh	Cellcard	orange	diamond
+kh	Smart	green	square
+kh	Metfone	red	triangle
+kh	Seatel	blue	wedge	SEATEL
+ki	ATHKL	blue	diamond	Kiribati - TSKL
+km	Comores Telecom	blue	diamond	HURI - SNPT
+km	Telco	green	square
+kn	Digicel	red	square
+kn	FLOW	blue	diamond
+kp	Koryolink	red	diamond
+kp	Kangsong NET	blue	square
+kr	SK Telecom	orange	diamond
+kr	KT	red	square
+kr	LG U+	magenta	triangle
+kw	Zain	teal	hexagon
+kw	Ooredoo	red	diamond
+kw	stc	violet	square	STC
+ky	FLOW	blue	diamond
+kz	Beeline	gold	triangle
+kz	Kcell	violet	diamond	Kcell/activ|Kcell
+kz	Tele2	indigo	square	Tele2/Altel
+kz	Kazakhtelecom	blue	wedge
+la	Lao Telecom	red	diamond	Lao Telecommunications
+la	Unitel	orange	square
+la	ETL	blue	triangle	ETL Mobile
+la	TPLUS	green	wedge
+la	Best Telecom	violet	hexagon
+lb	Alfa	red	diamond
+lb	touch	sky	square	MTC Touch
+lc	FLOW	blue	diamond
+li	Swisscom	blue	diamond
+li	FL1	orange	square
+li	7acht	green	triangle
+lk	Dialog	red	diamond	Dialog|Dialog Sri Lanka
+lk	SLT-Mobitel	blue	square	SLTMobitel
+lk	Hutch	orange	triangle	Hutchison Telecommunications Lanka
+lr	Lonestar MTN	gold	diamond	Lonestar
+lr	Orange	orange	triangle
+lr	Novafone	green	square
+lr	LIBTELCO	blue	wedge
+ls	Vodacom	red	square
+ls	Econet	blue	diamond	Econet Ezin-cel
+lt	Telia	violet	diamond
+lt	BITĖ	gold	triangle
+lt	Tele2	indigo	square
+lu	POST	gold	diamond
+lu	Orange	orange	triangle
+lu	Tango	magenta	square
+lv	LMT	green	diamond
+lv	Tele2	indigo	square	Tele2/ZZ|Tele2
+lv	Bite	gold	triangle
+lv	Triatel	blue	wedge
+ly	Libyana	violet	diamond
+ly	Al Madar	green	square	Madar
+ly	Hatef	blue	triangle
+ma	Maroc Telecom	blue	diamond
+ma	Orange	orange	triangle
+ma	inwi	violet	square
+mc	Monaco Telecom	red	diamond	MONACO TELECOM
+md	Orange	orange	triangle
+md	Moldcell	violet	diamond
+md	Moldtelecom	blue	square
+md	IDC	green	wedge
+me	Crnogorski Telekom	magenta	diamond
+me	One	sky	wedge	ONE
+me	MTEL	red	square
+mg	Telma	green	diamond
+mg	Orange	orange	triangle
+mg	Airtel	red	square
+mh	MINTA	blue	diamond
+mk	Telekom	magenta	diamond
+mk	A1	green	square
+ml	Malitel	blue	diamond
+ml	Orange	orange	triangle
+ml	Telecel	red	square
+mm	MPT	blue	diamond
+mm	ATOM	sky	square
+mm	Ooredoo	red	triangle	Ooredoo Myanmar
+mm	Mytel	orange	wedge
+mm	MEC	green	hexagon
+mm	ACS	violet	star
+mn	Mobicom	blue	diamond
+mn	Unitel	green	square
+mn	Skytel	red	triangle
+mn	G-Mobile	orange	wedge	G.Mobile
+mn	ONDO	violet	hexagon
+mo	CTM	green	diamond
+mo	3	gold	triangle	3 Macau
+mo	China Telecom	blue	square
+mr	Mauritel	blue	diamond	Mauritel Mobiles
+mr	Mattel	orange	square	Mattel S.A.
+mr	Chinguitel	green	triangle	Chinguitel S.A.
+ms	FLOW	blue	diamond
+mt	Epic	magenta	wedge
+mt	GO	green	diamond	go mobile
+mt	Melita	blue	square
+mu	my.t	blue	diamond
+mu	Emtel	red	square
+mu	Chili	orange	triangle
+mv	Dhiraagu	blue	square
+mv	Ooredoo	red	diamond
+mw	TNM	green	diamond
+mw	Airtel	red	square	Airtel Malawi|Airtel
+mw	MTL	blue	triangle
+mw	ZERO2	orange	wedge
+mx	Telcel	blue	diamond
+mx	AT&T	sky	hexagon	AT&T MX
+mx	Altán	teal	square	Altán Redes
+mx	Ultranet	green	triangle
+my	Maxis	green	diamond	Maxis|Maxis/Hotlink
+my	Celcom	blue	square
+my	Digi	gold	triangle
+my	U Mobile	orange	wedge
+my	unifi	indigo	hexagon	unifi mobile
+my	Yes	magenta	star	Yes 5G
+mz	Vodacom	red	square
+mz	Movitel	orange	triangle
+mz	tmcel	gold	diamond	tmCel
+na	MTC	blue	square
+na	TN Mobile	orange	triangle
+na	MTN	gold	diamond
+na	Paratus	green	wedge
+na	switch	violet	hexagon
+nc	OPT Mobilis	blue	diamond
+ne	Airtel	red	square
+ne	Moov Africa	blue	diamond
+ne	Orange	orange	triangle
+ne	Sahel.Com	green	wedge
+ng	MTN	gold	diamond	MTN Nigeria Communications|MTN
+ng	Airtel	red	square
+ng	Glo	green	triangle
+ng	9mobile	lime	wedge
+ng	Spectranet	blue	hexagon
+ng	Mafab	orange	star
+ng	ntel	violet	diamond
+ni	Claro	red	square	Claro NI|Claro
+ni	Tigo	indigo	diamond
+nl	KPN	green	diamond	KPN|KPN Mobiel
+nl	Vodafone	red	square
+nl	Odido	violet	wedge
+nl	Ziggo	orange	triangle
+no	Telenor	sky	wedge
+no	Telia	violet	diamond
+no	ice	red	square	ice|Ice Norway
+no	Tampnet	blue	triangle
+np	Nepal Telecom	blue	diamond
+np	Ncell	violet	square
+np	Smart	red	triangle	Smart Telecom
+np	UTL	green	wedge
+nr	Digicel	red	square
+nu	Telecom Niue	blue	diamond
+nz	Spark	violet	diamond
+nz	One NZ	green	square
+nz	2degrees	sky	triangle
+nz	Tū Ātea	blue	wedge
+om	Omantel	blue	diamond
+om	Ooredoo	orange	hexagon
+om	Vodafone	red	square	Vodafone Oman
+pa	+Móvil	blue	triangle
+pa	Tigo	indigo	diamond
+pa	Claro	red	square	Claro PA|Claro
+pe	Claro	red	square	Claro PE|Claro
+pe	Movistar	blue	hexagon
+pe	Entel	orange	diamond
+pe	Bitel	gold	triangle
+pf	Viti	blue	diamond
+pf	Vodafone	red	square
+pf	Vini	green	triangle
+pg	Digicel	red	square
+pg	bmobile	blue	diamond
+pg	citifon	green	triangle
+ph	Globe	blue	diamond	Globe|Globe Telecom
+ph	Smart	green	square	Smart Communications
+ph	DITO	red	triangle	DITO Telecommunity Corporation
+pk	Jazz	red	square
+pk	Zong	green	diamond
+pk	Telenor	sky	wedge
+pk	Ufone	orange	triangle	PAK Telecom Mobile Ltd.|Ufone
+pk	SCO	violet	hexagon	SCO Mobile
+pk	PTCL	blue	star
+pl	Orange	orange	triangle
+pl	T-Mobile	magenta	diamond
+pl	PLAY	violet	wedge
+pl	Plus	green	hexagon
+pl	NetWorkS!	blue	square
+pm	SPM Telecom	blue	diamond
+pm	Globaltel	green	square
+pr	Claro	red	square	Claro PR|Claro
+pt	MEO	sky	diamond
+pt	Vodafone	red	square
+pt	NOS	orange	triangle
+pt	Digi	indigo	hexagon	Digi Portugal
+pw	PNCC	blue	diamond	Palau National Communications Corp. (a.k.a. PNCC)
+pw	PT Waves	green	square
+pw	PMCI	orange	triangle
+py	Tigo	indigo	diamond
+py	Personal	sky	triangle
+py	Claro	red	square	Claro PY|Claro
+py	Copaco	green	wedge	Copaco|VOX
+qa	Ooredoo	orange	diamond
+qa	Vodafone	red	square
+re	Orange	orange	triangle	Orange La Réunion
+re	SFR	red	square	SFR Réunion
+re	Free	brown	hexagon	Free RE
+re	Zeop	green	wedge	Zeop_RE
+re	Only	blue	diamond
+ro	Orange	orange	triangle
+ro	Vodafone	red	square
+ro	Telekom	magenta	diamond	Telekom Romania
+ro	Digi	indigo	hexagon	Digi.Mobil
+rs	mts	red	diamond
+rs	Yettel	lime	triangle
+rs	A1	green	square
+ru	MTS	red	diamond
+ru	MegaFon	green	square
+ru	Beeline	gold	triangle
+ru	t2	indigo	wedge
+ru	Motiv	orange	hexagon
+ru	Letai	teal	star
+ru	Skylink	sky	diamond
+ru	Vainakh Telecom	blue	square
+ru	Krymtelekom	violet	triangle
+ru	Volna	magenta	wedge
+rw	MTN	gold	diamond
+rw	Airtel	red	square
+sa	stc	violet	diamond	STC
+sa	Mobily	sky	square
+sa	Zain	teal	hexagon	Zain Saudi Arabia|Zain
+sb	BREEZE	blue	diamond
+sb	bmobile	green	square
+sc	Cable & Wireless	blue	diamond	Cable & Wireless (Seychelles) Ltd.
+sc	Airtel	red	square	Airtel Seychelles|Airtel
+sd	Zain	teal	hexagon	SD Mobitel
+sd	MTN	gold	diamond
+sd	Sudani	blue	triangle
+se	Telia	violet	diamond	Telia Sverige AB|Telia
+se	Tele2	indigo	square	Tele2|Net4Mobility
+se	Telenor	sky	wedge
+se	3	gold	triangle	3 (Hi3G Access AB)|3
+se	Net 1	green	hexagon
+sg	Singtel	red	diamond
+sg	StarHub	green	square
+sg	M1	orange	triangle
+sg	SIMBA	violet	wedge
+sh	Sure	blue	diamond
+si	Telekom Slovenije	blue	diamond
+si	A1	green	square	SI Mobil|A1
+si	Telemach	violet	wedge
+si	T-2	orange	triangle
+sk	Orange	orange	triangle
+sk	Telekom	magenta	diamond	Slovak Telekom|Telekom
+sk	O2	blue	wedge
+sk	4ka	green	hexagon	4ka SK
+sl	Orange	orange	triangle
+sl	Africell	violet	star
+sl	SierraTel	blue	diamond
+sl	Smart Mobile	green	square
+sn	Orange	orange	triangle
+sn	Free	brown	hexagon
+sn	Expresso	violet	square
+so	Hormuud	green	square
+so	Somtel	magenta	triangle
+so	Telesom	blue	diamond
+so	Golis	orange	wedge	Golis Telecommunications Company
+so	Nationlink	violet	hexagon
+so	SOMNET	teal	star
+so	Somafone	sky	square
+so	Unitel	gold	diamond
+so	Horntel Group	indigo	triangle
+so	Telcom	red	wedge
+sr	Telesur	blue	diamond
+sr	Digicel	red	square
+ss	MTN	gold	diamond
+ss	Digitel	blue	square
+ss	Zain	teal	hexagon
+st	CST	blue	diamond	Companhia Santomese de Telecomunicaçôes
+st	Unitel	orange	triangle	Unitel STP
+sv	Tigo	indigo	diamond
+sv	Claro	red	square	Claro SV|Claro
+sv	Movistar	blue	hexagon
+sv	Digicel	magenta	triangle
+sv	RED	orange	wedge
+sy	Syriatel	red	square
+sy	MTN	gold	diamond
+sz	MTN	gold	diamond	Swazi MTN
+sz	Eswatini Mobile	blue	square
+tc	FLOW	blue	diamond
+td	Airtel	red	square
+td	Moov Africa	blue	wedge	Tigo/Milicom/Tchad Mobile
+td	Salam	green	triangle
+td	Tawali	orange	diamond
+tg	Togo Telecom	green	diamond
+tg	Moov Togo	blue	wedge
+th	AIS	green	diamond	AIS|AIS GSM
+th	True	red	square	True Move|TrueMove H|True
+th	dtac	sky	triangle
+th	NT	gold	wedge
+tj	Tcell	violet	diamond
+tj	MegaFon	green	square
+tj	Babilon	orange	triangle	Babilon-Mobile|Babilon-T
+tj	ZET-Mobile	sky	wedge
+tk	Teletok	blue	diamond
+tl	Telkomcel	red	diamond
+tl	Timor Telecom	blue	square
+tl	Telemor	orange	triangle
+tm	TMCell	blue	diamond	TM-Cell
+tm	AŞTU	green	square	AGTS
+tn	Tunisie Telecom	blue	diamond
+tn	Ooredoo	red	square	Ooredoo Tunisia
+tn	Orange	orange	triangle	Orange Tunisie
+to	U-Call	blue	diamond
+to	Digicel	red	square
+tr	Turkcell	gold	diamond	Paycell|Turkcell|Turkcell
+tr	Vodafone	red	square
+tr	Türk Telekom	sky	triangle
+tt	bmobile	blue	diamond
+tt	Digicel	red	square	Digicel Trinidad and Tobago Ltd.|Digicel
+tv	Tuvalu Telecom	blue	diamond
+tw	Chunghwa Telecom	blue	diamond
+tw	Taiwan Mobile	orange	square
+tw	Far EasTone	red	triangle
+tz	Vodacom	red	square
+tz	Airtel	orange	wedge
+tz	Tigo	indigo	diamond	TIGO|Tigo
+tz	Halotel	gold	hexagon
+tz	TTCL	sky	triangle
+tz	Zantel	green	star
+ua	Kyivstar	blue	diamond
+ua	Vodafone	red	square
+ua	lifecell	gold	triangle
+ua	3Mob	green	wedge
+ug	MTN	gold	diamond
+ug	Airtel	red	square
+ug	UTel	blue	triangle	Uganda Telecom Ltd.
+ug	Tangerine	green	wedge
+us	Verizon	red	square	Verizon|Verizon Wireless
+us	AT&T	blue	hexagon
+us	T-Mobile	magenta	diamond
+us	UScellular	sky	wedge	UScellular|U.S. Cellular
+us	Boost	orange	triangle
+us	C Spire	teal	star
+us	FirstNet	indigo	hexagon
+us	Cricket	lime	wedge	Cricket Wireless
+us	GCI	gold	diamond
+us	Viaero	green	star
+us	Cellcom	violet	square	cellcom
+us	Appalachian Wireless	brown	triangle
+us	Union	pink	star	Union Telephone Company
+us	IT&E	blue	diamond
+uy	Antel	sky	diamond
+uy	Movistar	blue	hexagon
+uy	Claro	red	square	Claro UY|Claro
+uz	Beeline	gold	triangle
+uz	Ucell	violet	diamond
+uz	Uzmobile	blue	square	UzMobile
+uz	Mobiuz	red	wedge
+uz	Perfectum	orange	hexagon	Perfectum Mobile
+uz	EVO	green	star
+vc	Digicel	red	square
+vc	FLOW	blue	diamond
+ve	Movistar	blue	hexagon
+ve	Digitel	red	square	Corporación Digitel
+ve	Movilnet	orange	triangle	Telecomunicaciones Movilnet, C.A.
+vg	FLOW	blue	diamond
+vg	CCT	green	triangle	Caribbean Cellular Telephone, Boatphone Ltd.
+vg	Digicel	red	square
+vn	Viettel	red	diamond	Viettel Telecom
+vn	Vinaphone	blue	square
+vn	MobiFone	sky	triangle	Mobifone
+vn	Vietnamobile	orange	wedge
+vu	AIL	blue	diamond
+vu	SMILE	green	triangle
+vu	Digicel	red	square
+vu	WanTok	orange	wedge
+wf	Manuia	blue	diamond
+ws	Digicel	magenta	diamond
+ws	Vodafone	red	square
+xk	Vala	blue	diamond
+xk	IPKO	orange	triangle
+ye	Yemen Mobile	red	diamond	YemenMobile
+ye	Sabafon	blue	square	SabaFon
+ye	YOU	gold	triangle
+ye	HiTS-UNITEL	green	wedge
+za	Vodacom	red	square
+za	MTN	gold	diamond
+za	Cell C	indigo	wedge
+za	Telkom	blue	triangle
+za	rain	sky	hexagon
+zm	MTN	gold	diamond
+zm	Airtel	red	square
+zm	Zamtel	green	triangle
+zw	Econet	blue	diamond
+zw	NetOne	orange	square	Net One
+zw	Telecel	red	triangle

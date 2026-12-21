@@ -237,7 +237,10 @@ object SettingsFile {
         fun customization(key: String) = key.substringBefore('@') in custom
         return when (part) {
             Part.CUSTOMIZATION -> listOf("settings" to ::customization)
-            Part.SETTINGS -> listOf("settings" to { key: String -> !customization(key) && key !in APP_STATE }, "tdd_frames" to { _: String -> true })
+            Part.SETTINGS -> listOf(
+                "settings" to { key: String -> !customization(key) && key !in APP_STATE }, "tdd_frames" to { _: String -> true },
+                "cell_files" to { key: String -> key == CellFiles.LOOKS },
+            )
             Part.FORCING -> listOf("modem_forcing_presets" to { key: String -> key == "presets" })
             Part.SPEEDTEST -> listOf(SPEEDTEST to { key: String -> key != "history" })
             Part.SCRIPTS -> listOf(SCRIPTS to { key: String -> key != "runs" })
@@ -280,7 +283,7 @@ object SettingsFile {
     private const val SCRIPTS = "scripts"
 
     /** Customisation keys besides the per-SIM ones ([Settings.simScoped]). */
-    private val CUSTOMIZATION_KEYS = setOf("modemPageOrder", "modemSignallingHidden", "modemSignallingTemplates", "modemChartSpan", "modemScale", "modemMessageZoom")
+    private val CUSTOMIZATION_KEYS = setOf("modemPageOrder", "modemSignallingHidden", "modemSignallingTemplates", "modemChartSpan", "modemScale", "modemMessageZoom", "modemMessageBytes")
 
     /** App state stored among the settings: never exported or imported. */
     private val APP_STATE = setOf("modemBatteryAsked", "modemAccessShown", "modemBarHidden", "modemBarHintShown", "cameraLat", "cameraLon", "cameraZoom")

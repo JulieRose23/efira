@@ -54,6 +54,8 @@ internal class ServingView(
     val site: String?,
     val siteM: Double?,
     val carriers: List<CarrierView>,
+    /** That site's place is approximate. */
+    val siteAbout: Boolean = false,
 ) {
     /** Everything the widget draws, without the time: an equal value needs no redraw. */
     fun drawn(): String = toJson().apply { remove("at") }.toString()
@@ -77,6 +79,7 @@ internal class ServingView(
         putOpt("rsrq", rsrq?.takeIf { it.isFinite() })
         putOpt("site", site)
         putOpt("siteM", siteM?.takeIf { it.isFinite() })
+        if (siteAbout) put("siteAbout", true)
         put("carriers", JSONArray(carriers.map { carrier ->
             JSONObject().apply {
                 put("rat", carrier.rat.name)
@@ -125,6 +128,7 @@ internal class ServingView(
                 rsrq = cell?.rsrq,
                 site = primary?.file?.site?.name?.ifBlank { null },
                 siteM = primary?.file?.distanceM,
+                siteAbout = primary?.file?.site?.approximate == true,
                 carriers = sim?.secondary.orEmpty().map { resolved ->
                     val carrier = resolved.cell
                     CarrierView(carrier.rat, carrier.bandName, carrier.bandwidthKhz?.let { it / 1000 }, carrier.pci, levelOf(carrier), sinrOf(carrier))
@@ -157,6 +161,7 @@ internal class ServingView(
                 rsrq = json.number("rsrq"),
                 site = json.text("site"),
                 siteM = json.number("siteM"),
+                siteAbout = json.optBoolean("siteAbout"),
                 carriers = (0 until (carriers?.length() ?: 0)).mapNotNull { index ->
                     val item = carriers?.optJSONObject(index) ?: return@mapNotNull null
                     CarrierView(rat(item.text("rat")) ?: return@mapNotNull null, item.text("band"), item.int("mhz"), item.int("pci"), item.number("level"), item.number("sinr"))
@@ -164,16 +169,16 @@ internal class ServingView(
             )
         }
 
-        /** The level metric of a cell's technology: RSRP (NR: SS, else CSI), RSCP, RxLev. */
+        /** The level metric of a cell's technology: RSRP (NR: SS, else CSI), RSCP, RSSI, RxLev. */
         fun levelOf(cell: RadioCell): Double? = when (cell.rat) {
             Rat.LTE, Rat.WCDMA -> cell.rsrp
             Rat.NR -> cell.rsrp ?: cell.csiRsrp
-            Rat.GSM -> cell.rssi ?: cell.rsrp
+            Rat.GSM, Rat.CDMA, Rat.EVDO -> cell.rssi ?: cell.rsrp
         }
 
-        /** SINR where the technology has one (NR: SS, else CSI). */
+        /** SINR where the technology has one (NR: SS, else CSI; 1xEV pilot SINR). */
         fun sinrOf(cell: RadioCell): Double? = when (cell.rat) {
-            Rat.LTE -> cell.sinr
+            Rat.LTE, Rat.EVDO -> cell.sinr
             Rat.NR -> cell.sinr ?: cell.csiSinr
             else -> null
         }

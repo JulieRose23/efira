@@ -31,6 +31,9 @@ class PartitionBackup(val name: String, val size: Long, val modified: Long, val 
     val ofThisModel: Boolean get() = name.startsWith(PREFIX)
 }
 
+/** Whose partitions a backup copies. */
+enum class BackupKind { QUALCOMM, SHANNON, MEDIATEK }
+
 /** Every backup made here is named this plus its time. */
 private val PREFIX = "modem_partitions_${Build.MODEL.replace(Regex("[^A-Za-z0-9]+"), "-")}_"
 
@@ -40,7 +43,9 @@ private val PREFIX = "modem_partitions_${Build.MODEL.replace(Regex("[^A-Za-z0-9]
  * modem_logs). Qualcomm: modemst1 and modemst2 (the two live EFS copies), fsg (the golden copy) and fsc, everything
  * the modem keeps including IMEI and calibration; 25 MB raw, ~7.5 MB zipped on an X52 (encrypted, only empty
  * space compresses). Shannon (Pixel): efs (NV files, IMEI, calibration), efs_backup, modem_userdata and persist, f2fs
- * file systems the phone keeps mounted; 320 MB raw, ~2.5 MB zipped on an Exynos 5400.
+ * file systems the phone keeps mounted; 320 MB raw, ~2.5 MB zipped on an Exynos 5400. MediaTek: nvdata (the modem's
+ * NVRAM files), nvcfg, protect1 and protect2 (IMEI and other protected records), mounted ext4 file systems, and nvram
+ * (the raw copy calibration is restored from).
  */
 class PartitionBackups(private val context: Context, private val scope: CoroutineScope, private val folder: () -> Uri?) {
     private val resolver get() = context.contentResolver
@@ -66,12 +71,27 @@ class PartitionBackups(private val context: Context, private val scope: Coroutin
     }
 
     /** Makes a backup in [scope], so it outlives the UI that asked; does nothing while one is being made. */
-    fun make(shannon: Boolean = false) {
+    fun make(kind: BackupKind = BackupKind.QUALCOMM) {
         if (current.getAndUpdate { if (it.making) it else it.copy(part = "", error = null) }.making) return
         scope.launch(Dispatchers.IO) {
-            val failure = runCatching { take(shannon) { part -> current.update { it.copy(part = part) } } }.exceptionOrNull()
+            val failure = runCatching { take(kind) { part -> current.update { it.copy(part = part) } } }.exceptionOrNull()
             reread { state -> state.copy(part = null, error = failure?.let { it.message ?: it.javaClass.simpleName }) }
         }
+    }
+
+    /**
+     * Writes zip [name] into the same folder through [fill] (off the main thread): another kind of backup, listed with
+     * these once written. One cut short or cancelled is removed.
+     */
+    suspend fun writeZip(name: String, fill: suspend (ZipOutputStream) -> Unit) {
+        val (out, backup) = open(name)
+        try {
+            ZipOutputStream(out.buffered()).use { fill(it) }
+        } catch (failure: Throwable) {
+            remove(backup)
+            throw failure
+        }
+        reread()
     }
 
     fun delete(backup: PartitionBackup) {
@@ -89,7 +109,11 @@ class PartitionBackups(private val context: Context, private val scope: Coroutin
     }
 
     /** Partitions to back up; missing ones are skipped (not every phone has fsc). */
-    private fun partitions(shannon: Boolean) = if (shannon) listOf("efs", "efs_backup", "modem_userdata", "persist") else listOf("modemst1", "modemst2", "fsg", "fsc")
+    private fun partitions(kind: BackupKind) = when (kind) {
+        BackupKind.SHANNON -> listOf("efs", "efs_backup", "modem_userdata", "persist")
+        BackupKind.MEDIATEK -> listOf("nvdata", "nvcfg", "protect1", "protect2", "nvram")
+        BackupKind.QUALCOMM -> listOf("modemst1", "modemst2", "fsg", "fsc")
+    }
 
     private fun list(): List<PartitionBackup> {
         val tree = folder()
@@ -104,17 +128,17 @@ class PartitionBackups(private val context: Context, private val scope: Coroutin
     }
 
     /**
-     * Reads the partitions (root) of a Qualcomm or, if [shannon], a Shannon modem and writes the zip. [progress] gets
-     * the partition being read. Blocks for a few seconds.
+     * Reads the partitions (root) of a [kind] modem and writes the zip. [progress] gets the partition being read. Blocks
+     * for a few seconds.
      */
-    private fun take(shannon: Boolean, progress: (String) -> Unit) {
+    private fun take(kind: BackupKind, progress: (String) -> Unit) {
         val work = File(context.cacheDir, "partition_backup").apply { deleteRecursively(); mkdirs() }
         val uid = Process.myUid()
         val read = ArrayList<JSONObject>()
         try {
-            // Shannon partitions are mounted file systems: flush pending writes first.
-            if (shannon) RootShell.run("sync", 30_000)
-            for (name in partitions(shannon)) {
+            // Shannon's and MediaTek's partitions are mounted file systems: flush pending writes first.
+            if (kind != BackupKind.QUALCOMM) RootShell.run("sync", 30_000)
+            for (name in partitions(kind)) {
                 progress(name)
                 // Copy the raw image to the app's cache; report the partition size and the copy's hash (a mounted
                 // partition may change between two reads).
@@ -135,7 +159,7 @@ class PartitionBackups(private val context: Context, private val scope: Coroutin
                 .put("maker", Build.MANUFACTURER).put("model", Build.MODEL).put("device", Build.DEVICE)
                 .put("fingerprint", Build.FINGERPRINT)
                 .put("baseband", RootShell.run("getprop gsm.version.baseband")?.out?.trim().orEmpty())
-                .put("modem", if (shannon) "shannon" else "qualcomm")
+                .put("modem", kind.name.lowercase(Locale.US))
                 .put("partitions", JSONArray(read))
             val (out, backup) = open(name)
             try {
@@ -144,7 +168,7 @@ class PartitionBackups(private val context: Context, private val scope: Coroutin
                     zip.write(manifest.toString(2).toByteArray())
                     zip.closeEntry()
                     zip.putNextEntry(ZipEntry("README.txt"))
-                    zip.write(readme(read.map { it.getString("name") }, shannon).toByteArray())
+                    zip.write(readme(read.map { it.getString("name") }, kind).toByteArray())
                     zip.closeEntry()
                     for (part in read) {
                         val image = File(work, part.getString("name") + ".img")
@@ -190,11 +214,11 @@ class PartitionBackups(private val context: Context, private val scope: Coroutin
         return file.outputStream() to PartitionBackup(name, 0, 0, null, file)
     }
 
-    private fun readme(names: List<String>, shannon: Boolean): String = buildString {
+    private fun readme(names: List<String>, kind: BackupKind): String = buildString {
         appendLine("Efira: a backup of the modem's partitions (${names.joinToString(", ")}) of this phone: ${Build.MANUFACTURER} ${Build.MODEL}.")
         appendLine("They hold all the modem keeps of itself: its file system (NV settings), the IMEI and the radio calibration.")
-        if (shannon) {
-            appendLine("They are f2fs file systems the phone keeps mounted (the copy was taken while they were): never write them back")
+        if (kind != BackupKind.QUALCOMM) {
+            appendLine("They are file systems the phone keeps mounted (the copy was taken while they were): never write them back")
             appendLine("while Android runs. Put back ONLY on this same phone, from the bootloader (fastboot), then reboot:")
             for (name in names) appendLine("  fastboot flash $name $name.img")
         } else {

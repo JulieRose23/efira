@@ -2,6 +2,13 @@ package com.efira.app.ui.modem
 
 import com.efira.app.ui.settings.Segmented
 import com.efira.app.ui.settings.Segment
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -132,7 +139,7 @@ internal fun ColumnScope.ShannonNvPart(modem: ModemMonitor, visible: Boolean) {
         view == NvView.SWITCHES -> NvSwitches(modem, visible, written, onReport)
         view == NvView.SEARCH -> NvSearch(modem, visible) { opened = it }
         view == NvView.BACKUP -> Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
-            PartitionBackupsSection(modem, shannon = true)
+            PartitionBackupsSection(modem, com.efira.app.modem.qc.BackupKind.SHANNON)
             Spacer(Modifier.height(16.dp))
         }
         else -> NvChanged(modem, changes, { changes = modem.nvChanges() }, written, onReport) { opened = it }
@@ -232,6 +239,20 @@ private fun ColumnScope.NvSwitches(modem: ModemMonitor, visible: Boolean, onWrit
     val read = values
     LazyColumn(Modifier.weight(1f, fill = false), contentPadding = PaddingValues(bottom = LocalCapsBottom.current)) {
         item { NvNote(stringResource(R.string.nv_switches_note)) }
+        item {
+            AnimatedVisibility(
+                visible = read != null,
+                enter = fadeIn(tween(220)) + expandVertically(tween(220)),
+                exit = fadeOut(tween(150)) + shrinkVertically(tween(180)),
+            ) {
+                Text(
+                    stringResource(R.string.nv_switches_warn),
+                    style = AppType.xs,
+                    color = colors.amber,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+        }
         error?.let { item { Problem(it) } }
         if (read == null) {
             item { NvNote(stringResource(R.string.nv_reading_switches)) }
@@ -250,8 +271,9 @@ private fun ColumnScope.NvSwitches(modem: ModemMonitor, visible: Boolean, onWrit
                         Modifier.fillMaxWidth().pressable({ flip(tweak, !on) }, shape = RectangleShape, pressedScale = 1f).padding(horizontal = 16.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(stringResource(tweakTitle(tweak.key)), style = AppType.sm, color = colors.foreground)
+                        Column(Modifier.weight(1f).animateContentSize(tween(200))) {
+                            val title = stringResource(tweakTitle(tweak.key))
+                            Text(if (tweak.tested) title else "$title · ${stringResource(R.string.nv_not_tested)}", style = AppType.sm, color = colors.foreground)
                             Text(stringResource(tweakNote(tweak.key)), style = AppType.xs, color = colors.mutedForeground)
                             // SIM carrier configs set their own values: on for only one SIM reads as off.
                             val (first, second) = tweak.simStates(read)
@@ -530,6 +552,13 @@ private fun tweakTitle(key: String): Int = when (key) {
     "tm9_refsig" -> R.string.nv_tw_tm9_refsig
     "tx_antenna_selection" -> R.string.nv_tw_tx_antenna_selection
     "volte_bitrate" -> R.string.nv_tw_volte_bitrate
+    "lte_laa" -> R.string.nv_tw_lte_laa
+    "tbs_r12" -> R.string.nv_tw_tbs_r12
+    "lte_ul_64qam" -> R.string.nv_tw_lte_ul_64qam
+    "lte_dl_256qam" -> R.string.nv_tw_lte_dl_256qam
+    "lte_4layer_tm3_tm4" -> R.string.nv_tw_lte_4layer_tm3_tm4
+    "lte_hpue" -> R.string.nv_tw_lte_hpue
+    "overheating_ind" -> R.string.nv_tw_overheating_ind
     "evs_swb" -> R.string.nv_tw_evs_swb
     "all_lte_bands" -> R.string.nv_tw_all_lte_bands
     "nr_modes" -> R.string.nv_tw_nr_modes
@@ -537,6 +566,10 @@ private fun tweakTitle(key: String): Int = when (key) {
     "nr_roaming" -> R.string.nv_tw_nr_roaming
     "nr_dc" -> R.string.nv_tw_nr_dc
     "nr_scg_block" -> R.string.nv_tw_nr_scg_block
+    "sim_band_filter" -> R.string.nv_tw_sim_band_filter
+    "omc_plmn_filter" -> R.string.nv_tw_omc_plmn_filter
+    "vonr" -> R.string.nv_tw_vonr
+    "nr_hpue_pc2" -> R.string.nv_tw_nr_hpue_pc2
     "hpue_pc1_5" -> R.string.nv_tw_hpue_pc1_5
     "rrc_inactive" -> R.string.nv_tw_rrc_inactive
     "ul_segmentation" -> R.string.nv_tw_ul_segmentation
@@ -544,6 +577,10 @@ private fun tweakTitle(key: String): Int = when (key) {
     "bwp_numerology" -> R.string.nv_tw_bwp_numerology
     "nr_trs_50" -> R.string.nv_tw_nr_trs_50
     "nr_rel17" -> R.string.nv_tw_nr_rel17
+    "nr_quick_rb" -> R.string.nv_tw_nr_quick_rb
+    "nr_bcs5" -> R.string.nv_tw_nr_bcs5
+    "nr_ext_n77" -> R.string.nv_tw_nr_ext_n77
+    "opti_combo_off" -> R.string.nv_tw_opti_combo_off
     else -> R.string.nv_tw_logged_meas
 }
 
@@ -559,6 +596,13 @@ private fun tweakNote(key: String): Int = when (key) {
     "tm9_refsig" -> R.string.nv_tw_tm9_refsig_note
     "tx_antenna_selection" -> R.string.nv_tw_tx_antenna_selection_note
     "volte_bitrate" -> R.string.nv_tw_volte_bitrate_note
+    "lte_laa" -> R.string.nv_tw_lte_laa_note
+    "tbs_r12" -> R.string.nv_tw_tbs_r12_note
+    "lte_ul_64qam" -> R.string.nv_tw_lte_ul_64qam_note
+    "lte_dl_256qam" -> R.string.nv_tw_lte_dl_256qam_note
+    "lte_4layer_tm3_tm4" -> R.string.nv_tw_lte_4layer_tm3_tm4_note
+    "lte_hpue" -> R.string.nv_tw_lte_hpue_note
+    "overheating_ind" -> R.string.nv_tw_overheating_ind_note
     "evs_swb" -> R.string.nv_tw_evs_swb_note
     "all_lte_bands" -> R.string.nv_tw_all_lte_bands_note
     "nr_modes" -> R.string.nv_tw_nr_modes_note
@@ -566,6 +610,10 @@ private fun tweakNote(key: String): Int = when (key) {
     "nr_roaming" -> R.string.nv_tw_nr_roaming_note
     "nr_dc" -> R.string.nv_tw_nr_dc_note
     "nr_scg_block" -> R.string.nv_tw_nr_scg_block_note
+    "sim_band_filter" -> R.string.nv_tw_sim_band_filter_note
+    "omc_plmn_filter" -> R.string.nv_tw_omc_plmn_filter_note
+    "vonr" -> R.string.nv_tw_vonr_note
+    "nr_hpue_pc2" -> R.string.nv_tw_nr_hpue_pc2_note
     "hpue_pc1_5" -> R.string.nv_tw_hpue_pc1_5_note
     "rrc_inactive" -> R.string.nv_tw_rrc_inactive_note
     "ul_segmentation" -> R.string.nv_tw_ul_segmentation_note
@@ -573,5 +621,9 @@ private fun tweakNote(key: String): Int = when (key) {
     "bwp_numerology" -> R.string.nv_tw_bwp_numerology_note
     "nr_trs_50" -> R.string.nv_tw_nr_trs_50_note
     "nr_rel17" -> R.string.nv_tw_nr_rel17_note
+    "nr_quick_rb" -> R.string.nv_tw_nr_quick_rb_note
+    "nr_bcs5" -> R.string.nv_tw_nr_bcs5_note
+    "nr_ext_n77" -> R.string.nv_tw_nr_ext_n77_note
+    "opti_combo_off" -> R.string.nv_tw_opti_combo_off_note
     else -> R.string.nv_tw_logged_meas_note
 }

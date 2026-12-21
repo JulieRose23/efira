@@ -3,6 +3,7 @@ package com.efira.app.modem
 import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.qc.DiagEvent
 import com.efira.app.modem.qc.DiagEvents
+import com.efira.app.modem.qc.ImsCallState
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.ModemLog
@@ -12,6 +13,7 @@ import com.efira.app.modem.qc.NrRachRecord
 import com.efira.app.modem.qc.NrRachTrigger
 import com.efira.app.modem.qc.NrRachTry
 import com.efira.app.modem.qc.RachAttemptEnd
+import com.efira.app.modem.qc.RachDelay
 import com.efira.app.modem.qc.RachLog
 import com.efira.app.modem.qc.RachMsg1
 import com.efira.app.modem.qc.RachMsg2
@@ -71,8 +73,10 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
     /**
      * A call's progress from its signalling: direction, technology, and how far it got. An IMS call's technology follows
      * the access the phone names in its SIP, which changes at a handover between Wi-Fi and the mobile network.
+     * [modem]: an IMS call the modem's own states told of before any SIP of it (MediaTek); its INVITE, if one comes,
+     * gives it [sipId].
      */
-    private class Call(val outgoing: Boolean, var tech: String, val sipId: String?, val at: Long) {
+    private class Call(val outgoing: Boolean, var tech: String, var sipId: String?, val at: Long, val modem: Boolean = false) {
         /** SIP: the INVITE got any response (stopping Timer B). */
         var answered = false
         var setup = false
@@ -82,8 +86,17 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         /** CSFB: the phone has left LTE for the call. */
         var left = false
 
+        /** The modem said the IMS call is over; its end waits [MODEM_END_MS] for a SIP end, which names more. */
+        var ended: Ended? = null
+
+        /** A 2G/3G call (CSFB's too). */
+        val cs: Boolean get() = sipId == null && !modem
+
         val prefix: String get() = if (outgoing) "Outgoing_Call_" else "Incoming_Call_"
     }
+
+    /** An IMS call's end as the modem told it: when, "Drop" / "Failure" / "Complete", who ended it and why, in words. */
+    private class Ended(val at: Long, val outcome: String, val side: String?, val why: String?)
 
     /** A REGISTER awaiting its response; [off]: a deregistration (expires 0). */
     private class Registration(val callId: String?, val off: Boolean) {
@@ -136,6 +149,12 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         var reports = false
         var lastReport: String? = null
 
+        /** The last LTE cell report, listed or not: a legacy report and its _EXT_EARFCN twin are one event. */
+        var lastCell: CellReport? = null
+
+        /** Cells the modem's reports named as the new serving cell, newest last: readings leave those changes to them. */
+        val named = ArrayDeque<Named>()
+
         /** LTE RLF cause from the modem's RLF event, and when; when the last reestablishment request was sent. */
         var rlfCause: String? = null
         var rlfAt = Long.MIN_VALUE / 2
@@ -152,6 +171,9 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
 
     private val sims = HashMap<Int, Sim>()
 
+    /** Legacy LTE cell reports of the batch being read whose _EXT_EARFCN twin is the SIM's next cell report ([ahead]). */
+    private val legacyAhead: MutableSet<DiagEvent> = java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
+
     /** Timestamp of the log being processed. */
     private var now = 0L
 
@@ -162,6 +184,41 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
     /** Whether event reports arrived for the SIM; if so, they name its LTE cell selections and RAT changes. */
     @Synchronized
     fun reported(slot: Int): Boolean = sims[slot]?.reports == true
+
+    /**
+     * Whether the modem's reports named [cell] as the SIM's new serving cell (selection, reselection, redirection)
+     * within [NAMED_MS] of [at]: the change seen in readings is then that event's.
+     */
+    @Synchronized
+    fun named(slot: Int, cell: RadioCell, at: Long): Boolean {
+        val channel = cell.arfcn ?: return false
+        return sims[slot]?.named?.any {
+            it.rat == cell.rat && it.channel and 0xFFFF == channel and 0xFFFF && (it.code == null || cell.pci == null || it.code == cell.pci) &&
+                kotlin.math.abs(at - it.at) <= NAMED_MS
+        } == true
+    }
+
+    /**
+     * Looks over a batch of logs before they are read one by one: the modem sends a legacy LTE cell report (16-bit
+     * EARFCN) and its _EXT_EARFCN twin together, mostly legacy first; the twin's 32-bit EARFCN is the right one above
+     * 65535 (bands 66, 71…), so a legacy report that pairs with nothing before it is not listed when its twin is the
+     * SIM's next cell report in the batch. Pairs as [listed] does, from each SIM's last report.
+     */
+    @Synchronized
+    fun ahead(batch: List<ModemLog>) {
+        legacyAhead.clear()
+        val reports = batch.mapNotNull { log -> (log as? DiagEvent)?.let { event -> cellReport(event)?.let { event to it } } }
+        val last = HashMap<Int, Pair<CellReport, Boolean>>()
+        for ((i, item) in reports.withIndex()) {
+            val (event, report) = item
+            val (before, paired) = last[report.sim] ?: sims[report.sim - 1]?.lastCell?.let { it to it.paired } ?: (null to false)
+            val pairs = before != null && !paired && before.twin(report)
+            last[report.sim] = report to pairs
+            if (pairs || report.ext) continue
+            val next = reports.subList(i + 1, reports.size).firstOrNull { it.second.sim == report.sim }?.second
+            if (next != null && next.ext && report.twin(next)) legacyAhead.add(event)
+        }
+    }
 
     @Synchronized
     fun on(log: ModemLog): List<ModemEvent> {
@@ -175,6 +232,7 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
             is DiagEvent -> eventReport(sim(log.sim), log, add)
             // Without root: the event from the radio interface's log.
             is ShellEvent -> add(log.title, log.detail)
+            is ImsCallState -> imsState(sim(log.sim), log, add)
             is com.efira.app.modem.qc.ImsVoiceLog -> sim(log.sim).ims = log.voice
             is ShellLinks, is com.efira.app.modem.qc.ShellStatsLog, is com.efira.app.modem.qc.AndroidNetLog, is com.efira.app.modem.qc.AndroidRatesLog, is com.efira.app.modem.qc.DataSimLog -> Unit
         }
@@ -187,6 +245,14 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
     private fun expire(out: MutableList<ModemEvent>) {
         for ((slot, sim) in sims) {
             val call = sim.call ?: continue
+            val end = call.ended
+            if (end != null) {
+                if (now - end.at >= MODEM_END_MS) {
+                    out.add(ModemEvent(end.at, slot, call.prefix + end.outcome, join(call.tech, end.side, end.why)))
+                    sim.call = null
+                }
+                continue
+            }
             val (limit, why) = when {
                 call.sipId != null && call.outgoing && !call.answered -> SIP_TIMER_B_MS to "SIP Timer B expired"
                 call.tech == CSFB && !call.left && !call.connected -> CSFB_TIMER_MS to "T3417ext expired"
@@ -228,7 +294,7 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
                     7 -> add("NR_RACH_Aborted", null)
                 }
             }
-            is NrRachRecord, is NrPrachSent, is NrConnectionRnti -> Unit
+            is NrRachRecord, is NrPrachSent, is NrConnectionRnti, is RachDelay -> Unit
         }
     }
 
@@ -421,6 +487,9 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
     private fun nrRrc(sim: Sim, message: L3Message, add: (String, String?) -> Unit) {
         val cell = message.arfcn?.let { arfcn -> "ARFCN:$arfcn, PCI: ${message.pci}" }
         if (message.channel == "DL-DCCH" || message.channel == "UL-DCCH") sim.onNr = true
+        // The network's dedicated messages mean a connection, as in LTE; the phone's alone do not (a log may hold its
+        // reports without the network's side), and RRC Release ends it.
+        if (message.channel == "DL-DCCH") sim.connected = true
         when (message.name) {
             "RRC Setup Request" -> add("NRRC_Connection_Attempt", cell)
             "RRC Setup Complete" -> {
@@ -430,6 +499,7 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
             }
             "RRC Reject" -> add("NRRC_Connection_Setup_Failure", cell)
             "RRC Release" -> {
+                sim.connected = false
                 sim.nr.clear()
                 sim.nrHandover = false
                 add("NRRC_Connection_Complete", cell)
@@ -509,9 +579,13 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
     private fun nas(sim: Sim, message: L3Message, add: (String, String?) -> Unit) {
         when (message.name) {
             // Service type (TS 24.301 §9.9.3.27): a CSFB call, outgoing or incoming.
-            "Extended Service Request" -> if (message.layer == L3Layer.LTE_EMM) when (message.pdu.getOrNull(2)?.toInt()?.and(0x0F)) {
-                0, 2 -> csfb(sim, outgoing = true, add)
-                1 -> csfb(sim, outgoing = false, add)
+            "Extended Service Request" -> if (message.layer == L3Layer.LTE_EMM) {
+                val sec = (message.pdu.getOrNull(0)?.toInt()?.and(0xFF) ?: 0) shr 4
+                val at = if (sec == 1 || sec == 3) 8 else 2
+                when (message.pdu.getOrNull(at)?.toInt()?.and(0x0F)) {
+                    0, 2 -> csfb(sim, outgoing = true, add)
+                    1 -> csfb(sim, outgoing = false, add)
+                }
             }
             "Service Reject" -> if (message.layer == L3Layer.LTE_EMM) sim.call?.takeIf { it.tech == CSFB && !it.left }?.let { call ->
                 add(call.prefix + "Failure", "CSFB, Service Reject")
@@ -544,6 +618,7 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
 
     private fun csfb(sim: Sim, outgoing: Boolean, add: (String, String?) -> Unit) {
         if (sim.call?.tech == CSFB) return
+        settle(sim, add)
         val call = Call(outgoing, CSFB, null, now)
         sim.call = call
         add(call.prefix + "Attempt", CSFB)
@@ -557,7 +632,7 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         val up = message.uplink == true
         when (message.name) {
             "CM Service Request" -> if (up && body.getOrNull(2)?.toInt()?.and(0x0F) in CS_CALL_SERVICES) csCallOf(sim, outgoing = true, add)
-            "CM Service Reject" -> sim.call?.takeIf { it.sipId == null && !it.connected }?.let { call ->
+            "CM Service Reject" -> sim.call?.takeIf { it.cs && !it.connected }?.let { call ->
                 add(call.prefix + "Failure", join(call.tech, "CM Service Reject", body.getOrNull(2)?.let { "cause ${it.toInt() and 0xFF}" }))
                 sim.call = null
             }
@@ -569,15 +644,15 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
                 }
             }
             // From the other side: to the phone for an outgoing call, from it for an incoming one.
-            "Alerting" -> sim.call?.takeIf { it.sipId == null && it.outgoing != up && !it.alerting }?.let {
+            "Alerting" -> sim.call?.takeIf { it.cs && it.outgoing != up && !it.alerting }?.let {
                 it.alerting = true
                 add(it.prefix + "Alerting", it.tech)
             }
-            "Connect" -> sim.call?.takeIf { it.sipId == null && it.outgoing != up && !it.connected }?.let {
+            "Connect" -> sim.call?.takeIf { it.cs && it.outgoing != up && !it.connected }?.let {
                 it.connected = true
                 add(it.prefix + "Connected", it.tech)
             }
-            "Disconnect", "Release", "Release Complete" -> sim.call?.takeIf { it.sipId == null }?.let { call ->
+            "Disconnect", "Release", "Release Complete" -> sim.call?.takeIf { it.cs }?.let { call ->
                 val cause = clearingCause(message.name, body)
                 val outcome = if (!call.connected) "Failure" else if (cause != null && cause !in NORMAL_CLEARING) "Drop" else "Complete"
                 add(call.prefix + outcome, join(call.tech, if (up) "by the phone" else "by the network", cause?.let { "cause $it" }))
@@ -588,7 +663,8 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
 
     /** The 2G/3G call under way, or a new one. */
     private fun csCallOf(sim: Sim, outgoing: Boolean, add: (String, String?) -> Unit): Call {
-        sim.call?.takeIf { it.sipId == null }?.let { return it }
+        sim.call?.takeIf { it.cs }?.let { return it }
+        settle(sim, add)
         return Call(outgoing, CS, null, now).also {
             sim.call = it
             add(it.prefix + "Attempt", CS)
@@ -614,6 +690,13 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
                     if (access != null) same.tech = technology(sim, access)
                     return
                 }
+                // The modem told of the call before its SIP showed: this is its INVITE.
+                sim.call?.takeIf { it.modem && it.sipId == null && it.outgoing == up && it.ended == null }?.let { told ->
+                    told.sipId = text.callId
+                    if (access != null) told.tech = technology(sim, access)
+                    return
+                }
+                settle(sim, add)
                 val call = Call(up, technology(sim, access), text.callId, now)
                 sim.call = call
                 add(call.prefix + "Attempt", call.tech)
@@ -645,8 +728,10 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
             text.method == "BYE" -> {
                 val call = sim.call?.takeIf { it.sipId != null && it.sipId == text.callId } ?: return
                 val reason = text.header("Reason")
-                val outcome = if (!call.connected) "Failure" else if (dropped(reason)) "Drop" else "Complete"
-                add(call.prefix + outcome, join(call.tech, if (up) "by the phone" else "by the network", reason?.let(::reasonText)))
+                // A fault the modem already told of, which the BYE need not name (one sent for a call with no RTP).
+                val fault = call.ended?.takeIf { it.outcome != "Complete" }
+                val outcome = if (!call.connected) "Failure" else if (dropped(reason) || fault != null) "Drop" else "Complete"
+                add(call.prefix + outcome, join(call.tech, if (up) "by the phone" else "by the network", reason?.let(::reasonText), fault?.why))
                 sim.call = null
             }
             text.method == "CANCEL" -> {
@@ -655,6 +740,57 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
                 sim.call = null
             }
         }
+    }
+
+    /**
+     * The modem's own word on an IMS call (MediaTek): where SIP shows none of the call, its states make it; its end
+     * ends a call SIP leaves open, such as one dropped without a BYE when coverage is lost. A SIP end within
+     * [MODEM_END_MS] still takes it, with the modem's fault added.
+     */
+    private fun imsState(sim: Sim, state: ImsCallState, add: (String, String?) -> Unit) {
+        when (state.status) {
+            ImsCallState.ATTEMPTING, ImsCallState.RINGING, ImsCallState.ACTIVE -> {
+                // A new call: one the modem ended before it ends now.
+                if (state.status != ImsCallState.ACTIVE && sim.call?.ended != null) settle(sim, add)
+                // A call already up when the reading began is not made from its middle.
+                if (sim.call == null && state.status != ImsCallState.ACTIVE) {
+                    val call = Call(state.outgoing ?: return, technology(sim, state.access), null, now, modem = true)
+                    sim.call = call
+                    add(call.prefix + "Attempt", call.tech)
+                }
+                val call = sim.call?.takeIf { it.modem && it.ended == null } ?: return
+                if (state.status != ImsCallState.ATTEMPTING) call.answered = true
+                if (state.status == ImsCallState.RINGING && !call.alerting) {
+                    call.alerting = true
+                    add(call.prefix + "Alerting", call.tech)
+                }
+                if (state.status == ImsCallState.ACTIVE && !call.connected) {
+                    call.connected = true
+                    add(call.prefix + "Connected", call.tech)
+                }
+            }
+            ImsCallState.INACTIVE -> {
+                val call = sim.call?.takeIf { !it.cs && it.ended == null } ?: return
+                val fault = state.cause == ImsCallState.DROPPED || state.cause == ImsCallState.FAILED
+                val outcome = if (!call.connected) "Failure" else if (fault) "Drop" else "Complete"
+                val why = join("retried".takeIf { state.cause == ImsCallState.RETRIED }, *state.why.toTypedArray())
+                if (call.sipId == null) {
+                    // No SIP of it: nothing else will end it.
+                    add(call.prefix + outcome, join(call.tech, state.side, why))
+                    sim.call = null
+                } else {
+                    call.ended = Ended(now, outcome, state.side, why)
+                }
+            }
+        }
+    }
+
+    /** An IMS call the modem ended and SIP has not: ended now, as a new call begins. */
+    private fun settle(sim: Sim, add: (String, String?) -> Unit) {
+        val call = sim.call ?: return
+        val end = call.ended ?: return
+        add(call.prefix + end.outcome, join(call.tech, end.side, end.why))
+        sim.call = null
     }
 
     /** An IMS call's technology name ([callTechnology]) from the [access] the phone's SIP named, if it did. */
@@ -710,13 +846,21 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
                     3 -> "LTE_Cell_Redirection"
                     else -> return
                 }
+                val report = cellReport(event)
+                if (!listed(sim, event, report)) return
+                // Listed even when readings named a change to this cell just before: a report of the same cell may be a
+                // new event (another selection after a detach or a handover), and its kind is more exact than theirs.
+                report?.let { sim.name(Named(Rat.LTE, it.earfcn, it.pci, event.at)) }
                 add(title, lteCell(1, event.id == DiagEvents.LTE_NEW_CELL_EXT)?.first)
             }
-            DiagEvents.LTE_RESELECTION_STARTED, DiagEvents.LTE_RESELECTION_STARTED_EXT ->
+            DiagEvents.LTE_RESELECTION_STARTED, DiagEvents.LTE_RESELECTION_STARTED_EXT -> {
+                if (!listed(sim, event, cellReport(event))) return
                 add("LTE_Cell_Reselection_Attempt", lteCell(0, event.id == DiagEvents.LTE_RESELECTION_STARTED_EXT)?.first)
+            }
             DiagEvents.LTE_RESELECTION_FAILURE, DiagEvents.LTE_RESELECTION_FAILURE_EXT -> {
+                if (!listed(sim, event, cellReport(event))) return
                 val (cell, after) = lteCell(0, event.id == DiagEvents.LTE_RESELECTION_FAILURE_EXT) ?: (null to -1)
-                add("LTE_Reselection_Failure", join(cell, event.u8(after)?.let { DiagEvents.RESELECTION_FAILURES.getOrNull(it) ?: "cause $it" }))
+                add("LTE_Reselection_Failure", join(cell, event.u8(after)?.let { DiagEvents.RESELECTION_FAILURES.getOrNull(it) }))
             }
             DiagEvents.RAT_CHANGE -> {
                 val both = event.u8(0)
@@ -724,16 +868,19 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
                 val before = both?.let { DiagEvents.RATS.getOrNull(it shr 4) }
                 add("RAT_Change", if (now != null && before != null) "$before → $now" else null)
             }
-            DiagEvents.WCDMA_CELL_SELECTED -> add("WCDMA_Cell_Reselection", event.u16(0)?.let { uarfcn -> event.u16(2)?.let { "UARFCN:$uarfcn, PSC: $it" } ?: "UARFCN:$uarfcn" })
+            DiagEvents.WCDMA_CELL_SELECTED -> {
+                event.u16(0)?.let { sim.name(Named(Rat.WCDMA, it, event.u16(2), event.at)) }
+                add("WCDMA_Cell_Reselection", event.u16(0)?.let { uarfcn -> event.u16(2)?.let { "UARFCN:$uarfcn, PSC: $it" } ?: "UARFCN:$uarfcn" })
+            }
             DiagEvents.HS_SERVING_CELL_CHANGE -> {
                 val psc = event.u16(4)?.let { before -> event.u16(6)?.let { "PSC: $before → $it" } }
                 add("HS_ServCell_Handoff", join(psc, event.u16(2)?.let { "UARFCN:$it" }))
             }
             DiagEvents.EVS_PARAMS -> {
-                fun bandwidth(at: Int) = event.u8(at)?.let { DiagEvents.EVS_BANDWIDTHS.getOrNull(it) ?: "$it" }
-                add("EVS_Codec_Detected", join(bandwidth(4)?.let { "Encoder $it" }, bandwidth(5)?.let { "Decoder $it" }, event.u8(7)?.let { "Encoder Rate $it" }))
+                fun bandwidth(at: Int) = event.u8(at)?.let { DiagEvents.EVS_BANDWIDTHS.getOrNull(it) }
+                add("EVS_Codec_Detected", join(bandwidth(4)?.let { "Encoder $it" }, bandwidth(5)?.let { "Decoder $it" }))
             }
-            DiagEvents.LTE_ESM_TIMER_EXPIRY -> add("LTE_ESM_Timer_Expiry", event.u8(0)?.let { DiagEvents.ESM_TIMERS[it] ?: "timer $it" })
+            DiagEvents.LTE_ESM_TIMER_EXPIRY -> add("LTE_ESM_Timer_Expiry", event.u8(0)?.let { DiagEvents.ESM_TIMERS[it] })
             // No event of its own: the cause goes into the reestablishment request's LTE_Radio_Link_Failure. One right
             // after a request belongs to that request and arrived too late for it.
             DiagEvents.LTE_RLF_STAT, DiagEvents.LTE_RLF_STAT_V2 -> {
@@ -742,6 +889,57 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
                 sim.rlfAt = event.at
             }
         }
+    }
+
+    /** An LTE cell report's kind, cell and time: [earfcn] modulo 2^16, as the legacy reports carry it. */
+    private class CellReport(val sim: Int, val kind: Int, val earfcn: Int, val pci: Int?, val at: Long, val ext: Boolean) {
+        /** Paired with its twin already; [held]: not listed itself, its twin is. */
+        var paired = false
+        var held = false
+
+        /** The other of a legacy and _EXT_EARFCN pair; two reports of one form are two events (a selection redone). */
+        fun twin(other: CellReport): Boolean = ext != other.ext && sim == other.sim && kind == other.kind && earfcn == other.earfcn &&
+            pci == other.pci && kotlin.math.abs(at - other.at) <= TWIN_REPORT_MS
+    }
+
+    private fun cellReport(event: DiagEvent): CellReport? {
+        val (kind, at, ext) = when (event.id) {
+            DiagEvents.LTE_NEW_CELL -> Triple(event.u8(0) ?: return null, 1, false)
+            DiagEvents.LTE_NEW_CELL_EXT -> Triple(event.u8(0) ?: return null, 1, true)
+            DiagEvents.LTE_RESELECTION_STARTED -> Triple(RESELECTION_STARTED, 0, false)
+            DiagEvents.LTE_RESELECTION_STARTED_EXT -> Triple(RESELECTION_STARTED, 0, true)
+            DiagEvents.LTE_RESELECTION_FAILURE -> Triple(RESELECTION_FAILED, 0, false)
+            DiagEvents.LTE_RESELECTION_FAILURE_EXT -> Triple(RESELECTION_FAILED, 0, true)
+            else -> return null
+        }
+        val earfcn = event.u16(at) ?: return null
+        return CellReport(event.sim, kind, earfcn, event.u16(at + if (ext) 4 else 2), event.at, ext)
+    }
+
+    /**
+     * Whether [report] of [event] is listed: not a legacy report whose _EXT_EARFCN twin follows in the batch, nor the
+     * second of a pair. A pair is the SIM's next cell report of the other form; each report pairs once.
+     */
+    private fun listed(sim: Sim, event: DiagEvent, report: CellReport?): Boolean {
+        if (report == null) return true
+        val last = sim.lastCell
+        sim.lastCell = report
+        if (event in legacyAhead) {
+            report.held = true
+            return false
+        }
+        if (last == null || last.paired || !last.twin(report)) return true
+        last.paired = true
+        report.paired = true
+        return last.held
+    }
+
+    /** A serving cell a report named: technology, channel number, PCI or PSC, time. */
+    private class Named(val rat: Rat, val channel: Int, val code: Int?, val at: Long)
+
+    private fun Sim.name(cell: Named) {
+        if (named.size >= NAMED_KEPT) named.removeFirst()
+        named.addLast(cell)
     }
 
     private companion object {
@@ -756,6 +954,23 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         /** Reestablishment cause for a lost link (TS 36.331 ReestablishmentCause otherFailure). */
         const val OTHER_FAILURE = "other failure"
 
+        /** [CellReport.kind]s of the reselection reports; cell reports use their cause (0 to 3). */
+        const val RESELECTION_STARTED = 10
+        const val RESELECTION_FAILED = 11
+
+        /**
+         * A legacy cell report and its _EXT_EARFCN twin carry one modem time stamp, but a 0x1FFB log may end between
+         * them: the ring times both halves by their 0x1FFB logs, which come up to about a second apart.
+         */
+        const val TWIN_REPORT_MS = 1_500L
+
+        /**
+         * A reported cell change and the reading that shows it: readings come once a second and lag the modem's
+         * report by up to a second.
+         */
+        const val NAMED_MS = 2_000L
+        const val NAMED_KEPT = 4
+
         /** An RLF event's cause applies to the next reestablishment request within T311's maximum (30 s). */
         const val RLF_CAUSE_MS = 30_000L
         /**
@@ -766,6 +981,9 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
 
         /** SIP Timer B (64 × T1 of 500 ms): an INVITE with no response at all fails. */
         const val SIP_TIMER_B_MS = 32_000L
+
+        /** How long an IMS call the modem said is over waits for a SIP end, which names more. */
+        const val MODEM_END_MS = 3_000L
 
         /** T3417ext (TS 24.301): a CSFB Extended Service Request that doesn't leave LTE fails. */
         const val CSFB_TIMER_MS = 10_000L
@@ -874,9 +1092,13 @@ object ModemEvents {
     /**
      * Events for changes from [before] to [now]. [connected]: RRC state per signalling (null without it); a cell change
      * while connected is left to the signalling. [signalled]: LTE signalling names EN-DC leg and SCell changes itself.
-     * [reported]: event reports name LTE cell selections, reselections and RAT changes.
+     * [reported]: event reports name LTE cell selections, reselections and RAT changes. [named]: an event report named
+     * this cell as the new serving cell ([EventTracker.named]); the change is that event's.
      */
-    fun between(before: SimRadio?, now: SimRadio, at: Long, connected: Boolean? = null, signalled: Boolean = false, reported: Boolean = false): List<ModemEvent> {
+    fun between(
+        before: SimRadio?, now: SimRadio, at: Long, connected: Boolean? = null, signalled: Boolean = false, reported: Boolean = false,
+        named: (RadioCell) -> Boolean = { false },
+    ): List<ModemEvent> {
         if (before == null) return emptyList()
         val out = ArrayList<ModemEvent>()
         fun add(title: String, detail: String?) = out.add(ModemEvent(at, now.slot, title, detail))
@@ -885,13 +1107,14 @@ object ModemEvents {
         val lteReported = reported && isNow?.rat == Rat.LTE
         when {
             was != null && isNow == null -> add("No_Service_Mode", describe(was))
-            was == null && isNow != null -> if (!lteReported) add("${family(isNow.rat)}_Cell_Selection", describe(isNow))
+            was == null && isNow != null -> if (!lteReported && !named(isNow)) add("${family(isNow.rat)}_Cell_Selection", describe(isNow))
             was != null && isNow != null && was.rat != isNow.rat -> if (!reported) add("RAT_Change", "${was.rat.label} → ${isNow.rat.label}, ${describe(isNow)}")
-            was != null && isNow != null && (was.pci != isNow.pci || was.arfcn != isNow.arfcn || was.cellId != isNow.cellId) -> when (connected) {
-                true -> Unit
-                false -> if (!lteReported) add("${family(isNow.rat)}_Cell_Reselection", "${describe(was)} → ${describe(isNow)}")
+            // An identity that comes later, or is lost, is the same cell's.
+            was != null && isNow != null && (was.pci != isNow.pci || was.arfcn != isNow.arfcn || was.cellId != null && isNow.cellId != null && was.cellId != isNow.cellId) -> when {
+                connected == true || named(isNow) -> Unit
+                connected == false -> if (!lteReported) add("${family(isNow.rat)}_Cell_Reselection", "${describe(was)} → ${describe(isNow)}")
                 // Idle or connected is unknown: neither reselection nor handover can be claimed.
-                null -> add("${family(isNow.rat)}_Cell_Change", "${describe(was)} → ${describe(isNow)}")
+                else -> add("${family(isNow.rat)}_Cell_Change", "${describe(was)} → ${describe(isNow)}")
             }
         }
         if (was != null && isNow != null && was.rat == isNow.rat && before.mode != now.mode) {
@@ -931,6 +1154,8 @@ object ModemEvents {
         Rat.WCDMA -> "WCDMA"
         Rat.LTE -> "LTE"
         Rat.NR -> "NR"
+        Rat.CDMA -> "CDMA"
+        Rat.EVDO -> "1xEV"
     }
 
     /** Cell description for an event: "EARFCN:1600, PCI: 72". */
@@ -938,11 +1163,13 @@ object ModemEvents {
         val channel = when (cell.rat) {
             Rat.LTE -> "EARFCN"
             Rat.WCDMA -> "UARFCN"
+            Rat.CDMA, Rat.EVDO -> "CH"
             else -> "ARFCN"
         }
         val code = when (cell.rat) {
             Rat.GSM -> "BSIC"
             Rat.WCDMA -> "PSC"
+            Rat.CDMA, Rat.EVDO -> "PN"
             else -> "PCI"
         }
         // BSIC written as NCC and BCC, one digit each ("37", not 31).

@@ -17,6 +17,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** MediaTek debug data from a Dimensity 8400's own records (the IMS messages are synthetic). */
@@ -72,6 +73,22 @@ class MtkDebugTest {
         two[14] = 0x10
         two[5] = (two[5].toInt() or 0x20).toByte()
         assertEquals(2, ModemDebug.parse(MtkDebug.nr(listOf(MtkNr.Record(MtkIcdLayouts.NR_ANTENNA, 10, two)), null)!!).carriers.single().antennas!!.size)
+    }
+
+    @Test
+    fun aPciOfTwoCarriersNamesNone() {
+        // Real "NL1 PDSCH DMRS Measurement" v1 (T-Mobile n41 VoNR, PCI 464): it names the cell, not the carrier, and
+        // there the PCell and an SCell both had PCI 464.
+        val v1 = hexToBytes("01d00500e00d000024251f2791740000")
+        fun carriers(vararg cc: Int) = JSONArray(cc.map { JSONObject().put("pci", 464).put("cc", it) })
+        val both = MtkDebug.nr(listOf(MtkNr.Record(MtkIcdLayouts.NR_DMRS, 100, v1)), carriers(0, 1))
+        assertTrue(both == null || ModemDebug.parse(both).carriers.all { it.snr == null })
+        val one = ModemDebug.parse(MtkDebug.nr(listOf(MtkNr.Record(MtkIcdLayouts.NR_DMRS, 100, v1)), carriers(0))!!).carriers.single()
+        assertEquals("0 [36.0, 37.0, 31.0, 39.0]", "${one.cc} ${one.snr}")
+        // Version 2 names its carrier (here 1): that one gets it, whatever the PCIs.
+        val v2 = v1.copyOf().also { it[0] = 2; it[6] = (1 shl 2).toByte() }
+        val named = ModemDebug.parse(MtkDebug.nr(listOf(MtkNr.Record(MtkIcdLayouts.NR_DMRS, 100, v2)), carriers(0, 1))!!).carriers.single()
+        assertEquals("1 [36.0, 37.0, 31.0, 39.0]", "${named.cc} ${named.snr}")
     }
 
     @Test

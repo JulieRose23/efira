@@ -366,14 +366,22 @@ class Shutter internal constructor(private val context: Context, private val sco
             val scroll = node.pageScroll(shot.scrollId) ?: error(context.getString(R.string.shot_long_gone))
             val margin = footMargin().takeIf { settings.screenshotTrim.value }
             val covered = with(Density(context)) { COVERED_TOP.roundToPx() }
-            val grab: suspend () -> Bitmap = {
+            val record: suspend () -> Bitmap = {
                 val layer = withTimeoutOrNull(RECORD_WAIT_MS) { node.record() } ?: error("no frame of the pages")
                 withTimeoutOrNull(RECORD_WAIT_MS) { frames.read(layer) } ?: error("no frame of the pages read")
             }
+            val grab: suspend () -> ShotFrame = {
+                val layer = withTimeoutOrNull(RECORD_WAIT_MS) { node.record() } ?: error("no frame of the pages")
+                // Sampled right after the frame records, before async readback, so bounds and scroll match the bitmap.
+                val view = scroll.viewport().translate(-node.origin.x, -node.origin.y)
+                val at = scroll.at()
+                val bitmap = withTimeoutOrNull(RECORD_WAIT_MS) { frames.read(layer) } ?: error("no frame of the pages read")
+                ShotFrame(bitmap, view, at)
+            }
             // The page ends with the pop-ups the shot keeps, and, if the settings leave some out, a second time with
             // all of them (Shot.popups): the last frame again, drawn as in a shot.
-            val kept = if (popups.none { !settings.hidesInShot(it) }) null else suspend { popupFrame(node, grab, all = false) }
-            val all = if (shot.popupScreen == null || popups.none { settings.hidesInShot(it) }) null else suspend { popupFrame(node, grab, all = true) }
+            val kept = if (popups.none { !settings.hidesInShot(it) }) null else suspend { popupFrame(node, record, all = false) }
+            val all = if (shot.popupScreen == null || popups.none { settings.hidesInShot(it) }) null else suspend { popupFrame(node, record, all = true) }
             val page = wholePage(scroll, node.origin, shot.top, shot.bottom, node.height, MOST_PX, margin, covered, kept, all, grab)
             // Without pop-ups on the pages now, both versions are the same page.
             if (shot.popupScreen != null) shot.popupLong = page.popups ?: page.plain

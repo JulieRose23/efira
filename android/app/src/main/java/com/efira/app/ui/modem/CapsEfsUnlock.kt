@@ -93,7 +93,16 @@ internal fun LockedNote(editor: EfsEditor, modifier: Modifier = Modifier) {
  * stays possible, but not while one is being made: a write then would leave the copy half old, half new.
  */
 @Composable
-internal fun EfsUnlockDialog(backups: PartitionBackups, onUnlock: () -> Unit, onDismiss: () -> Unit) {
+internal fun EfsUnlockDialog(
+    backups: PartitionBackups,
+    onUnlock: () -> Unit,
+    kind: com.efira.app.modem.qc.BackupKind = com.efira.app.modem.qc.BackupKind.QUALCOMM,
+    @StringRes title: Int = R.string.efs_unlock_title,
+    @StringRes note: Int = R.string.efs_unlock_note,
+    risks: List<Int> = listOf(R.string.efs_unlock_risk_signal, R.string.efs_unlock_risk_reset, R.string.efs_unlock_risk_undo),
+    @StringRes backupNote: Int = R.string.efs_backup_first_note,
+    onDismiss: () -> Unit,
+) {
     val state by backups.state.collectAsStateWithLifecycle()
     val saved = state.newest != null
     val panel = remember { BringIntoViewRequester() }
@@ -105,24 +114,22 @@ internal fun EfsUnlockDialog(backups: PartitionBackups, onUnlock: () -> Unit, on
         }
     }
     SetDialog(
-        stringResource(R.string.efs_unlock_title),
-        description = stringResource(R.string.efs_unlock_note),
+        stringResource(title),
+        description = stringResource(note),
         onDismiss = onDismiss,
         footer = {
             FadingButton(stringResource(if (saved) R.string.efs_unlock else R.string.backup_take), BtnKind.PRIMARY, !state.making) {
-                if (saved) onUnlock() else backups.make()
+                if (saved) onUnlock() else backups.make(kind)
             }
             FadingButton(stringResource(if (saved) R.string.efs_backup_again else R.string.efs_unlock_anyway), BtnKind.OUTLINE, !state.making) {
-                if (saved) backups.make() else onUnlock()
+                if (saved) backups.make(kind) else onUnlock()
             }
         },
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Risk(R.string.efs_unlock_risk_signal)
-            Risk(R.string.efs_unlock_risk_reset)
-            Risk(R.string.efs_unlock_risk_undo)
+            for (risk in risks) Risk(risk)
         }
-        BackupPanel(state, backups, Modifier.bringIntoViewRequester(panel))
+        BackupPanel(state, backups, backupNote, Modifier.bringIntoViewRequester(panel))
     }
 }
 
@@ -140,7 +147,7 @@ private enum class BackupStep { NONE, MAKING, MADE }
 private val PartitionBackups.State.step: BackupStep get() = if (making) BackupStep.MAKING else if (newest != null) BackupStep.MADE else BackupStep.NONE
 
 @Composable
-private fun BackupPanel(state: PartitionBackups.State, backups: PartitionBackups, modifier: Modifier) {
+private fun BackupPanel(state: PartitionBackups.State, backups: PartitionBackups, @StringRes firstNote: Int, modifier: Modifier) {
     val colors = appColors
     val context = LocalContext.current
     val tint by animateColorAsState(if (state.step == BackupStep.MADE) colors.emerald else colors.amber, tween(EFS_SIZE_MS), label = "efs-backup-colour")
@@ -170,7 +177,7 @@ private fun BackupPanel(state: PartitionBackups.State, backups: PartitionBackups
                         // The app's own folder goes with the app.
                         Text(stringResource(if (newest.file != null) R.string.efs_backup_keep_app else R.string.efs_backup_keep), style = DescriptionStyle, color = colors.foreground)
                     }
-                    else -> Text(stringResource(R.string.efs_backup_first_note), style = DescriptionStyle, color = colors.foreground)
+                    else -> Text(stringResource(firstNote), style = DescriptionStyle, color = colors.foreground)
                 }
                 if (step != BackupStep.MAKING) shown.error?.let {
                     Text(stringResource(if (newest != null) R.string.efs_backup_failed_new else R.string.efs_backup_failed, it), style = DescriptionStyle, color = colors.destructive)

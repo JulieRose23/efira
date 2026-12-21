@@ -122,6 +122,27 @@ class MtkDimensityTest {
         assertEquals(-98.0, first.cells.first().csiRsrp!!, 3.0)
     }
 
+    @Test
+    fun twoEmptySimsBothTakeTheirOwnStack() {
+        // Raw MediaTek log (MediatekRaw): two empty SimRadios (slot 0 and slot 1) with real Dimensity 800U 0x7001 v3
+        // records on protocol stacks 1 (EARFCN 1849) and 2 (EARFCN 523). Stack 1's LTE primary cell must not pull
+        // stack 2 onto slot 0 and drop SIM 2.
+        val p1 = MtkNr.record(50, hexToBytes("113c0000180a017029460170b6249c6e8201c01003ef0000390700082b482303b5ffb5ffa4fff3f3f300c0ffc0ffafff0d0b0d000000000000000000"))!!
+        val p2 = MtkNr.record(50, hexToBytes("113c0000280a01703946017004df9b6e8201fe5203ef00000b02000844452203b2ffb2ffaefff4f4f400bdffbdffb8ff282828000000000000000000"))!!
+        val empty = Reading.Cells(RadioSnapshot(SourceKind.MEDIATEK, 0, listOf(
+            SimRadio(1, 0, "", NetworkMode.NONE, emptyList()),
+            SimRadio(2, 1, "", NetworkMode.NONE, emptyList()),
+        )))
+        val told = MediatekSource.withRecords(empty, listOf(p1, p2))
+        val (first, second) = told.snapshot.sims
+        assertEquals(1849, first.primary!!.arfcn)
+        assertEquals(239, first.primary!!.pci)
+        assertEquals(523, second.primary!!.arfcn)
+        assertEquals(239, second.primary!!.pci)
+        assertNotNull(first.diag)
+        assertNotNull(second.diag)
+    }
+
     /**
      * Dimensity 8400 on Telekom.de NR NSA: neighbour records hold one beam in each of their 16 blocks, and the serving
      * cell's record lists its other beams. All must be read, not just the first block.
@@ -276,6 +297,28 @@ class MtkDimensityTest {
         assertEquals(48.614568, layers.macDown, 1e-6)
         assertEquals(0x04ab3818 / 1e6, layers.pdcpDown!!, 1e-6)
         assertEquals(0x10dd60 / 1e6, layers.pdcpUp!!, 1e-6)
+    }
+
+    @Test
+    fun lteSinrTheModemLeftUncomputedComesFromTheRawSamples() {
+        // A Dimensity 8400's deactivated B20 SCell (vodafone.de): 40 dB on every antenna, samples of 12 and 11 dB.
+        val body = hexToBytes(
+            "082903009c1800082a026403fff8f8f7b1ffadffb1ffb8ffb3ffb8ff28282800ff7fff7fff7fff7f0000ffffa5ffa0ffa5ff0000" +
+                "a4ffa0ffa4ffb1ffacffb1fff7f7f700b9ffb4ffb9ff0c0b0c00a5ffa0ffa5ffb0ffacffb0fff8f8f700b8ffb3ffb8ff0b0b0b00",
+        )
+        val scell = MtkLte.serving(body)!!
+        assertEquals("1 6300 297 -79.0", "${scell.carrier} ${scell.earfcn} ${scell.pci} ${scell.rsrp}")
+        assertEquals(12.0, scell.sinr!!, 0.0)
+        assertEquals(listOf(11.0, 12.0), scell.sinrRx)
+        // The second sample not taken, as the modem writes it: the first alone.
+        val one = body.copyOf().also { b -> for (k in 78 until 104) b[k] = if (k % 2 == 0) -1 else 0 }
+        assertEquals(12.0, MtkLte.serving(one)!!.sinr!!, 0.0)
+        // Version 7 has no samples: no SINR rather than 40.
+        val older = MtkLte.serving(body.copyOf().also { it[0] = 7 })!!
+        assertNull(older.sinr)
+        assertTrue(older.sinrRx.isEmpty())
+        // A computed SINR stays as it is.
+        assertEquals(9.0, MtkLte.serving(body.copyOf().also { it[28] = 9 })!!.sinr!!, 0.0)
     }
 
     @Test

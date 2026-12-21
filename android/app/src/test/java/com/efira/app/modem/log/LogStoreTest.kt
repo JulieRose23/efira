@@ -6,7 +6,9 @@ import com.efira.app.modem.ModemProcessor
 import com.efira.app.modem.asn1.MessageDecoder
 import com.efira.app.modem.sec.SdmState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.lang.reflect.Proxy
@@ -286,6 +288,71 @@ class LogStoreTest {
         assertEquals(emptyList<String>(), store.listing().folders)
     }
 
+    /** A saved log of ten app lines in the folder [folder], and a part of it: lines 4 to 6. */
+    private fun logAndPart(store: LogStore, folder: String?): Pair<LogStore.Entry, File> {
+        val file = store.newSession(1_000_000)
+        ModemSession.live(file, meta, ModemProcessor(decoder), SdmState()).apply {
+            for (n in 1..10) addApp(1_000_000L + n, -1, "line $n")
+            close()
+        }
+        store.closed(file)
+        store.save(store.list().single(), "drive", folder)
+        val entry = store.list().single()
+        val part = store.partFile(entry.name)
+        LogCut.write(entry.file!!, part, 1_000_004, 1_000_006, emptyList(), diag = true)
+        return entry to part
+    }
+
+    @Test
+    fun aPartTakesItsLogsPlace() {
+        val dir = temp()
+        for ((store, folder) in listOf(LogStore(Folders(File(dir, "a"))) to null, LogStore(Folders(File(dir, "b"))) to "Trips", withHome(File(dir, "c")) to "Trips")) {
+            val (entry, part) = logAndPart(store, folder)
+            assertTrue(store.replace(entry, part, LogCut.Gaps()))
+            val now = store.list().single()
+            val file = entry.file!!
+            assertEquals(file, now.file)
+            assertEquals(listOf("line 4", "line 5", "line 6"), records(file).map { (it as AppRecord).text })
+            assertEquals(listOf(file.name), file.parentFile!!.list()!!.toList())
+            assertEquals(false, part.exists())
+        }
+    }
+
+    @Test
+    fun aLogItsPartLacksSomethingOfIsNotReplaced() {
+        for (gaps in listOf(LogCut.Gaps(lost = 1), LogCut.Gaps(damaged = 1, broken = 1), LogCut.Gaps(broken = 1), LogCut.Gaps(unread = 1))) {
+            val store = LogStore(Folders(temp()))
+            val (entry, part) = logAndPart(store, null)
+            val file = entry.file!!
+            val before = file.readBytes()
+            assertTrue(runCatching { store.replace(entry, part, gaps) }.exceptionOrNull() is LogStore.NotWhole)
+            assertEquals(file, store.list().single().file)
+            assertTrue(before.contentEquals(file.readBytes()))
+        }
+    }
+
+    @Test
+    fun aLogStaysWhenItsPartCannotTakeItsPlace() {
+        val store = LogStore(Folders(temp()))
+        val (entry, part) = logAndPart(store, "Trips")
+        val file = entry.file!!
+        val before = file.readBytes()
+        // The part went meanwhile; then no way to write beside the log.
+        val held = File(part.parentFile, "held").also { part.renameTo(it) }
+        assertTrue(runCatching { store.replace(entry, part, LogCut.Gaps()) }.isFailure)
+        assertTrue(before.contentEquals(file.readBytes()))
+        held.renameTo(part)
+        val place = file.parentFile!!
+        place.setWritable(false)
+        try {
+            assertTrue(runCatching { store.replace(entry, part, LogCut.Gaps()) }.isFailure)
+        } finally {
+            place.setWritable(true)
+        }
+        assertTrue(before.contentEquals(file.readBytes()))
+        assertEquals(listOf("drive"), store.list().map { it.name })
+    }
+
     /** A store whose Documents/<app> is [home] (Android 11 and later), with its app folder beside it. */
     private fun withHome(dir: File, home: File = File(dir, "Documents/Efira")) = LogStore(Folders(File(dir, "app")), home)
 
@@ -406,6 +473,103 @@ class LogStoreTest {
         assertEquals(listOf(false), listing.entries.map { it.saved })
         assertEquals(emptyList<String>(), listing.folders)
         assertTrue(store.unsavedName()!!.endsWith("/Efira/unsaved"))
+    }
+
+    /**
+     * Shared storage as Android shows it to an app without storage permission: its own files only (not [others]); a folder
+     * listed by the case it has on disk and no other; the index asked in any case.
+     */
+    private class Android(private val others: Set<String>) : SharedFiles(ContextWrapper(null)) {
+        private fun spelt(folder: File): String? = folder.parentFile?.list()?.firstOrNull { it.equals(folder.name, ignoreCase = true) }
+        private fun own(folder: File): List<String> = folder.list().orEmpty().filter { it !in others }
+        public override fun listed(folder: File): List<String> = if (spelt(folder) == folder.name) own(folder) else emptyList()
+        public override fun indexed(folder: File): List<String> = own(folder)
+        override fun holdsOthers(folder: File): Boolean = folder.list().orEmpty().any { it in others }
+    }
+
+    /** A closed one-line session of [store]'s that ended at [ended]. */
+    private fun session(store: LogStore, startedAt: Long, ended: Long): File {
+        val file = store.newSession(startedAt)
+        ModemSession.live(file, meta, ModemProcessor(decoder), SdmState()).apply {
+            addApp(startedAt + 1, -1, "line")
+            close()
+        }
+        store.closed(file)
+        file.setLastModified(ended)
+        return file
+    }
+
+    @Test
+    fun sessionsIndexedUnderAnotherCaseOfTheFolderArePrunedToo() {
+        // On disk the folder is "Unsaved" and keeps that name: another install's log is in it, and Android renames no such
+        // folder. New sessions are indexed under "Unsaved" as well, so a listing of "unsaved" finds none of them: they
+        // would never be shown, moved or deleted.
+        val dir = temp()
+        val home = File(dir, "Documents/Efira")
+        val folder = File(home, "Unsaved").apply { mkdirs() }
+        assumeTrue("takes any case, as Android's storage does", File(home, "unsaved").isDirectory)
+        File(home, "unsaved (renaming)/in the way").mkdirs()
+        val theirs = File(folder, "2026-12-10 13-24-14.mlog").apply { writeText("another install's") }
+        val android = Android(setOf(theirs.name))
+        val store = LogStore(Folders(File(dir, "app")), home, android)
+        val now = System.currentTimeMillis()
+        val ended = (0 until 6).map { session(store, 1_000_000L + it * 60_000L, now - (6 - it) * 3_600_000L) }
+        assertEquals(emptyList<String>(), android.listed(File(home, LogStore.UNSAVED)))
+        assertEquals(6, store.list().count { !it.saved })
+
+        // A prune while the next one is recorded: it and the last two stay, and it goes on into the same file.
+        val file = store.newSession(5_000_000)
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
+        live.addApp(5_000_001, -1, "first")
+        live.drain()
+        store.prune()
+        live.addApp(5_000_002, -1, "second")
+        live.close()
+        store.closed(file)
+        assertEquals(listOf(false, false, false, false, true, true), ended.map { it.exists() })
+        assertEquals(listOf("first", "second"), records(file).map { (it as AppRecord).text })
+
+        // The other install's log is neither listed nor deleted, and the app knows there is one.
+        assertEquals(3, store.list().size)
+        assertTrue(theirs.exists())
+        assertTrue(store.othersHidden())
+        assertTrue("Unsaved" in home.list()!!)
+        theirs.delete()
+        assertFalse(store.othersHidden())
+    }
+
+    @Test
+    fun theLastThreeSessionsStayHoweverOld() {
+        val store = LogStore(Folders(temp()))
+        val day = 86_400_000L
+        val now = System.currentTimeMillis()
+        val sessions = listOf(400, 300, 30, 8).mapIndexed { n, days -> session(store, 1_000_000L + n * 60_000L, now - days * day) }
+        store.prune()
+        assertEquals(listOf(false, true, true, true), sessions.map { it.exists() })
+    }
+
+    @Test
+    fun sessionsThereBeforeTheAppsDataStaySessions() {
+        // The app's data was cleared: nothing says the folder is its own, but nobody named the logs in it.
+        val dir = temp()
+        val home = File(dir, "Documents/Efira")
+        val before = withHome(dir, home)
+        val now = System.currentTimeMillis()
+        repeat(4) { session(before, 1_000_000L + it * 60_000L, now - (4 - it) * 3_600_000L) }
+        val store = LogStore(Folders(File(dir, "cleared")), home)
+        val listing = store.listing()
+        assertEquals(emptyList<String>(), listing.folders)
+        assertEquals(List(4) { false }, listing.entries.map { it.saved })
+        store.prune()
+        assertEquals(3, store.list().size)
+    }
+
+    @Test
+    fun aSessionIsToldByItsName() {
+        val stamped = LogStore.stamp(System.currentTimeMillis())
+        for (name in listOf(stamped, "2026-12-14 04-17-44 (3)", "2026-12-14 04-07-44 (2) (1)")) assertTrue(name, LogStore.isSession("$name.mlog"))
+        for (name in listOf("drive", "2026-12-14", "Trip $stamped", "$stamped home", "$stamped (home)")) assertFalse(name, LogStore.isSession("$name.mlog"))
+        assertFalse(LogStore.isSession("$stamped.txt"))
     }
 
     @Test

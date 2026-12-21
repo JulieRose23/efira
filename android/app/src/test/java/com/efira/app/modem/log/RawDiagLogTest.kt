@@ -233,10 +233,10 @@ class RawDiagLogTest {
         return file
     }
 
-    private fun export(file: File): ByteArray {
+    private fun export(file: File, expectedExt: String = DiagExport.MUXRAW): ByteArray {
         val out = ByteArrayOutputStream()
         RandomAccessFile(file, "r").use { input ->
-            assertEquals(DiagExport.MUXRAW, DiagExport.extension(input.channel))
+            assertEquals(expectedExt, DiagExport.extension(input.channel))
             DiagExport.write(input.channel, out)
         }
         return out.toByteArray()
@@ -295,5 +295,23 @@ class RawDiagLogTest {
         } + record
         val mcp = byteArrayOf(0xAE.toByte(), 0xCD.toByte(), 0xE8.toByte(), 0xF4.toByte(), 0xAC.toByte(), 0xCA.toByte(), trap.size.toByte(), 0, 0, 0) + trap
         assertArrayEquals(bytesA + frame + mcp + bytesB, out)
+    }
+
+    @Test
+    fun unisocRoundtripsAndExportsItsRawStream() {
+        val smpFrame = byteArrayOf(0x7E, 0x7E, 0x7E, 0x7E, 0x0C, 0x00, 0x01, 0x9C.toByte(), 0x00, 0x00, 0x52, 0x63, 1, 2, 3, 4)
+        val uFile = File(temp(), "unisoc.mlog")
+        val uLive = ModemSession.live(uFile, meta, ModemProcessor(decoder), SdmState())
+        val uSnap = snapshot(1_001_000L, -88.0).copy(source = SourceKind.UNISOC)
+        uLive.addReading(CellsRecord(uSnap), Reading.Cells(uSnap))
+        uLive.addDiag(DiagRecord(1_001_001L, DiagRecord.UNISOC, entry(0x74, 0, 1_001_001L, smpFrame)))
+        uLive.close()
+
+        val uLoaded = ModemSession.load(uFile, decoder)
+        assertEquals(SourceKind.UNISOC, (uLoaded.view(Long.MAX_VALUE - 1).reading as Reading.Cells).snapshot.source)
+        RandomAccessFile(uFile, "r").use { raf ->
+            assertEquals(DiagExport.SMPRAW, DiagExport.extension(raf.channel))
+        }
+        assertArrayEquals(smpFrame, export(uFile, DiagExport.SMPRAW))
     }
 }

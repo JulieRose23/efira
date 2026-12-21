@@ -89,6 +89,9 @@ object UeCapConfig {
         return (number / hash).toLong()
     }
 
+    /** Numbered filename of [carrier] for per-phone hardware [variant]. */
+    fun fileName(carrier: String, variant: Long): String = "${carrier}_${variant.toULong() * carrierHash(carrier).toULong()}.binarypb"
+
     /** "PLATFORM" of "PLATFORM_11376227466629817631.binarypb", "lte" of an LTE file. */
     fun carrierOf(fileName: String): String? = NAME.matchEntire(fileName)?.groupValues?.get(1)
 

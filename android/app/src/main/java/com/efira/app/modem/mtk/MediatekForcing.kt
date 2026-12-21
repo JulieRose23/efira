@@ -2,6 +2,7 @@ package com.efira.app.modem.mtk
 
 import com.efira.app.modem.BandFamily
 import com.efira.app.modem.CellLock
+import com.efira.app.modem.ClearSteps
 import com.efira.app.modem.Forcing
 import com.efira.app.modem.ForcingCommand
 import com.efira.app.modem.ModemJournal
@@ -116,13 +117,18 @@ class MediatekForcing(private val tensor: TensorBands? = null, private val at: (
     fun aggregation(): Boolean? = runCatching { MediatekAt.aggregationOf(at(MediatekAt.AGGREGATION)) }.getOrNull()
 
     /**
-     * Restores the aggregation switch where it was changed from here ([ForcingCommand.ClearAll]); a phone may keep it
-     * off by itself, so it isn't simply turned on.
+     * Restores the aggregation switch where it was changed from here, ignoring a refusal; a phone may keep it off by
+     * itself, so it isn't simply turned on.
      */
     fun aggregationBack() {
+        runCatching { restoreAggregation() }
+    }
+
+    /** [aggregationBack], throwing when the modem refuses; forgotten either way. */
+    private fun restoreAggregation() {
         val before = aggregationBefore ?: return
-        runCatching { at(MediatekAt.aggregation(before)) }
         aggregationBefore = null
+        at(MediatekAt.aggregation(before))
     }
 
     /**
@@ -320,26 +326,22 @@ class MediatekForcing(private val tensor: TensorBands? = null, private val at: (
             }
             is ForcingCommand.ClearAll -> {
                 val tensor = tensor
+                // Every step is tried, and every refusal reported together.
+                val steps = ClearSteps()
                 if (tensor != null) {
                     // Only what changed is restored, bands last: the modem isn't told anything it already holds.
-                    val problems = listOfNotNull(
-                        tensor.technologiesBefore?.let { before -> runCatching { technologies(tensor, before) }.exceptionOrNull() },
-                        if (command.state.cellForced) runCatching { at(MediatekAt.UNLOCK); lastLock = null }.exceptionOrNull() else null,
-                        runCatching { tensor.restore() }.exceptionOrNull(),
-                    )
-                    problems.firstOrNull()?.let { throw it }
-                    return
+                    tensor.technologiesBefore?.let { before -> steps.run("Network type") { technologies(tensor, before) } }
+                    if (command.state.cellForced) steps.run("Cell lock") { at(MediatekAt.UNLOCK); lastLock = null }
+                    steps.run("Bands") { tensor.restore() }
+                } else {
+                    // The lock first: the modem then searches once, with nothing held, as technologies and bands come
+                    // back, not once for them and again when the lock goes.
+                    steps.run("Cell lock") { at(MediatekAt.UNLOCK); lastLock = null }
+                    steps.run("Network type") { technologies(command.state.openTechnologies.ifEmpty { setOf(Rat.LTE) }) }
+                    steps.run("Bands") { at(MediatekAt.bandCommand(hardware(), extended(), allWords)) }
                 }
-                val hardware = hardware()
-                // The lock first: the modem then searches once, with nothing held, as technologies and bands come back,
-                // not once for them and again when the lock goes.
-                val problems = listOfNotNull(
-                    runCatching { at(MediatekAt.UNLOCK); lastLock = null }.exceptionOrNull(),
-                    runCatching { technologies(command.state.openTechnologies.ifEmpty { setOf(Rat.LTE) }) }.exceptionOrNull(),
-                    runCatching { at(MediatekAt.bandCommand(hardware, extended(), allWords)) }.exceptionOrNull(),
-                )
-                aggregationBack()
-                problems.firstOrNull()?.let { throw it }
+                if (aggregationBefore != null) steps.run("Carrier aggregation") { restoreAggregation() }
+                steps.failure()?.let { throw IOException(it) }
             }
             is ForcingCommand.Mode -> throw IOException("MediaTek: the NR mode is not set from the app")
             is ForcingCommand.LockPlmn, ForcingCommand.ReleasePlmn -> throw IOException("MediaTek: PLMN lock is not available")

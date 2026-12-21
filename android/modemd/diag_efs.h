@@ -300,7 +300,7 @@ static int efs_get(const char *path, int size, unsigned char *out, int *got) {
     req_begin(&q, EFS_GET);
     req_u32(&q, (uint32_t)size);
     req_u32(&q, (uint32_t)strlen(path) + 1);
-    req_u16(&q, 1);
+    req_u16(&q, efs_next_seq());
     req_text(&q, path);
     int n = efs_ask(&q);
     if (n < 14) return -1;
@@ -318,7 +318,7 @@ static int efs_put(const char *path, const unsigned char *data, int size) {
     req_begin(&q, EFS_PUT);
     req_u32(&q, (uint32_t)size);
     req_u32(&q, 0x41);                                  /* O_CREAT | O_WRONLY */
-    req_u16(&q, 1);
+    req_u16(&q, efs_next_seq());
     req_bytes(&q, data, (size_t)size);
     req_text(&q, path);
     return efs_ask(&q) < 10 ? -1 : efs_i32(6);
@@ -329,7 +329,7 @@ static int efs_put(const char *path, const unsigned char *data, int size) {
 static int efs_sync_start(uint32_t *token) {
     struct efs_req q;
     req_begin(&q, EFS_SYNC);
-    req_u16(&q, 0);
+    req_u16(&q, efs_next_seq());
     req_text(&q, "/");
     int n = efs_ask(&q);
     if (n < 8) return -1;
@@ -626,11 +626,11 @@ static int write_efs_commit(int fd, const char *in) {
 static int write_efs_synced(int fd, const char *in) {
     struct efs_req q;
     req_begin(&q, EFS_SYNC_STATUS);
-    req_u16(&q, 0);
+    req_u16(&q, efs_next_seq());
     req_u32(&q, (uint32_t)strtoul(strstr(in, "\"sync\":") ? strstr(in, "\"sync\":") + 7 : "0", NULL, 10));
     req_text(&q, "/");
     if (efs_ask(&q) < 11 || efs_i32(7)) return efs_fail(fd, "sync status", 0);
-    return efs_rsp[6] ? write_all(fd, "{\"ok\":true,\"synced\":true}\n", 26) : write_all(fd, "{\"ok\":true,\"synced\":false}\n", 27);
+    return efs_rsp[6] == 1 ? write_all(fd, "{\"ok\":true,\"synced\":true}\n", 26) : write_all(fd, "{\"ok\":true,\"synced\":false}\n", 27);
 }
 
 /* ── NV items by number ─────────────────────────────────────────────────────────────────────────────────────────

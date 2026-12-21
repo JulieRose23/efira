@@ -88,6 +88,8 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
         step("files") { write("files.txt", files()) }
         step("covers") { write("screenshots.txt", com.efira.app.ui.settings.ScreenshotCover.report()) }
         step("shizuku") { write("shizuku.txt", modem.shellForcingDiagnostics() + "\nStatus: ${modem.shellStatus ?: "not tried"}\n") }
+        // Samsung's *#0011# without root: the last screen the reader saw and what it read of it.
+        step("servicemode") { com.efira.app.modem.shizuku.ServiceModeTrace.text()?.let { write("modem-log/samsung-servicemode.txt", it) } }
         step("modem log") { modemLog(work) }
         step("crash log") { crashLog(work) }
         // Qualcomm: the newest raw payload of each log code (versions differ between modems).
@@ -101,6 +103,8 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
             modem.mediatekRaw()?.takeIf { it.isNotEmpty() }?.let { File(work, "modem-log/mtk-stream.bin").apply { parentFile?.mkdirs() }.writeBytes(it) }
             // The helper's last status, even after readings fell back to Android.
             modem.mediatekStatus?.let { write("modem-log/mtk-status.txt", it.toString()) }
+            modem.unisocStatus?.let { write("modem-log/unisoc-status.txt", it.toString()) }
+            modem.unisocState()?.let { write("modem-log/unisoc-state.json", it) }
             // The modem's description of its trace and engineering messages (no SIM or network data): decodes fields
             // of other MediaTek modems, such as Dimensity 5G.
             val layout = File(context.filesDir, "modem/md1_mdmlayout.bin")
@@ -240,6 +244,7 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
         line("Root access", modem.rootAccess.value.name)
         line("Root problem", modem.rootProblem.value?.let { "${it.reason}: ${it.message}" } ?: "—")
         line("Shannon expected", com.efira.app.modem.sec.ShannonSource.likely().toString())
+        line("UNISOC expected", com.efira.app.modem.unisoc.UnisocSource.likely().toString())
         line("Source", state.source?.name ?: "—")
         line("DIAG problem", modem.diagProblem ?: "—")
         line("Shannon firmware", modem.shannonFirmware ?: "—")
@@ -256,7 +261,7 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
         if (forcing.isEmpty()) line("Forcing", "not read")
         for ((slot, held) in forcing.toSortedMap()) line("Forcing SIM ${slot + 1}", held.summary().ifEmpty { "nothing forced" } + "\n      $held")
         line("Log folder", modem.logs.folderName() ?: "app's own")
-        line("Unsaved logs", modem.logs.unsavedName() ?: "app's own")
+        line("Unsaved logs", (modem.logs.unsavedName() ?: "app's own") + if (modem.logs.othersHidden()) ", another install's in ${modem.logs.othersPlace}" else "")
         for (sim in state.sims) {
             append('\n')
             line("SIM ${sim.sim.slot + 1}", "${sim.sim.carrier}, ${sim.sim.mode.label}, operator ${sim.operator?.title ?: "—"}" + if (sim.sim.limited) ", LIMITED SERVICE" else "")
@@ -409,7 +414,7 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
     private fun crashLog(work: File) {
         val crash = CrashLog.all(context).firstOrNull() ?: return
         val live = modem.session.value?.file
-        val log = CrashLog.logOf(crash.at, modem.logs.list().filter { it.file == null || it.file != live }) ?: return
+        val log = CrashLog.logOf(crash.at, modem.logs.list().filter { !it.others && (it.file == null || it.file != live) }) ?: return
         val out = File(work, "modem-log/crash/${log.name}.mlog")
         if (File(work, "modem-log/${out.name}").exists()) return
         if (log.size > LOG_MAX) throw IllegalStateException("${out.name} is ${log.size shr 20} MB, over ${LOG_MAX shr 20} MB: not taken")

@@ -1,6 +1,7 @@
 package com.efira.app.modem.asn1
 
 import com.efira.app.modem.SipText
+import com.efira.app.modem.mtk.MtkSignal
 import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
@@ -18,6 +19,8 @@ class MessageDecoder(private val open: (String) -> InputStream) {
     internal val lte by lazy { AsnSchema.load(open("asn1/lte-rrc.schema")) }
     internal val nr by lazy { AsnSchema.load(open("asn1/nr-rrc.schema")) }
     internal val umts by lazy { AsnSchema.load(open("asn1/umts-rrc.schema")) }
+    internal val lpp by lazy { AsnSchema.load(open("asn1/lpp.schema")) }
+    internal val ulp by lazy { AsnSchema.load(open("asn1/ulp.schema")) }
 
     /**
      * Null if the message can't be decoded (channel not given by the log, bytes not matching). System information
@@ -76,9 +79,13 @@ class MessageDecoder(private val open: (String) -> InputStream) {
             // "MIB" on Qualcomm: the modem's own MIB log, as fields.
             L3Layer.LTE_RRC -> if (message.asnType == L3.MIB_LOG_TYPE) L3.mibLogFields(message.pdu)
             else message.asnType?.let { expand(lte.decode(it, message.pdu), nrSide = false) }
-            L3Layer.NR_RRC -> (message.asnType?.let { nr.decode(it, message.pdu) } ?: nrPiece(message.pdu))?.let { expand(it, nrSide = true) }
+            L3Layer.NR_RRC -> if (message.asnType == MtkSignal.PAGING_EVENT) MtkSignal.pagingFields(message.pdu)
+            else (message.asnType?.let { nr.decode(it, message.pdu) } ?: nrPiece(message.pdu))?.let { expand(it, nrSide = true) }
+            // Logged after a security header: the header's fields, then the message under "message" (Nas.secured).
             L3Layer.LTE_EMM, L3Layer.LTE_ESM -> Nas.lte(message.pdu, message.uplink)
+                ?.let { tree -> message.security?.let { Nas.secured(it, tree, lte = true, message.uplink) } ?: tree }?.let(::expandNas)
             L3Layer.NR_MM, L3Layer.NR_SM -> Nas.nr(message.pdu)
+                ?.let { tree -> message.security?.let { Nas.secured(it, tree, lte = false, message.uplink) } ?: tree }?.let(::expandNas)
             L3Layer.SIP -> sip(message.pdu)
             // 2G: RR and packet-channel RLC/MAC control messages, by octets and CSN.1 bits.
             L3Layer.GSM_RR -> GsmRrTree.decode(message.pdu, message.channel, message.uplink)
@@ -87,10 +94,95 @@ class MessageDecoder(private val open: (String) -> InputStream) {
             L3Layer.GMM, L3Layer.GSM_SM, L3Layer.GSM_MM, L3Layer.GSM_CC, L3Layer.SMS, L3Layer.SS -> NasGsm.decode(message.pdu, message.uplink)
             // 3G RRC (TS 25.331, like LTE and NR): a channel message or an SI block the modem reassembled itself; NAS
             // in direct transfers and whole SI blocks in BCH messages are decoded in place.
-            L3Layer.UMTS_RRC -> umtsType(message)?.let { expandUmts(umts.decode(it, message.pdu), message.uplink) }
+            L3Layer.UMTS_RRC -> when {
+                message.name == L3.UMTS_EXTENSION_SIB || message.name.startsWith("SysInfoType (") ->
+                    umtsExtensionSib(message.pdu)?.let { expandUmts(it, message.uplink) }
+                message.name == "System Information Container" -> umtsSystemInformationContainer(message.pdu)?.let { expandUmts(it, message.uplink) }
+                else -> umtsType(message)?.let { expandUmts(umts.decode(it, message.pdu), message.uplink) }
+            }
+            L3Layer.CDMA_1X -> if (com.efira.app.modem.sec.SdmRaw.isSignal(message.log)) shannonCdma1xTree(message) else Cdma1xTree.decode(message.pdu, message.channel, message.uplink)
+            L3Layer.EVDO -> EvdoTree.decode(message.pdu, message.channel, message.uplink)
+            L3Layer.LPP -> lpp.decode(message.asnType ?: "LPP-Message", message.pdu)
+            L3Layer.ULP -> expandUlp(ulp.decode(message.asnType ?: "ULP-PDU", message.pdu))
+            L3Layer.PC5_RRC -> decodePc5(message)
         }
     } catch (_: AsnFailure) {
         null
+    }
+
+    private fun decodePc5(message: L3Message): AsnNode? {
+        val type = message.asnType ?: return null
+        val nrPc5 = message.channel == "SBCCH-SL-BCH-NR" || message.channel == "SCCH-NR" || type == "SCCH-Message" ||
+            type.endsWith("Sidelink") || type.contains("Sidelink-") || type.contains("NR-")
+        return if (nrPc5) expand(nr.decode(type, message.pdu), nrSide = true) else lte.decode(type, message.pdu)
+    }
+
+    /** Expands LPP containers embedded in LTE Generic NAS Transport (type 1) and 5G NAS Transport / multiplePayloads (type 3). */
+    private fun expandNas(node: AsnNode): AsnNode {
+        val lteLpp = node.children.firstOrNull { it.name == "genericMessageContainerType" }?.value?.startsWith("1 (") == true
+        val nrLpp = node.children.firstOrNull { it.name == "payloadContainerType" }?.value?.startsWith("3 (") == true
+        if (!lteLpp && !nrLpp) return AsnNode(node.name, node.value, node.children.map(::expandNas))
+        return AsnNode(node.name, node.value, node.children.map { child ->
+            val target = (lteLpp && child.name == "genericMessageContainer") ||
+                (nrLpp && (child.name == "payloadContainer" || child.name == "payload"))
+            if (target && child.children.isEmpty() && child.value != null) {
+                decodeLpp(child.value)?.let { AsnNode(child.name, null, it.children) } ?: child
+            } else {
+                expandNas(child)
+            }
+        })
+    }
+
+    /** Expands LPP-Message octet strings carried inside ULP SUPL POS lPPPayload lists. */
+    private fun expandUlp(node: AsnNode): AsnNode {
+        if (node.name == "lPPPayload") {
+            return AsnNode(node.name, node.value, node.children.map { child ->
+                if (child.children.isEmpty() && child.value != null) {
+                    decodeLpp(child.value)?.let { AsnNode(child.name, null, it.children) } ?: child
+                } else child
+            })
+        }
+        return if (node.children.isEmpty()) node else AsnNode(node.name, node.value, node.children.map(::expandUlp))
+    }
+
+    private fun decodeLpp(hex: String): AsnNode? {
+        val data = bytes(hex) ?: return null
+        return try {
+            lpp.decode("LPP-Message", data)
+        } catch (_: AsnFailure) {
+            null
+        }
+    }
+
+    /** Shannon 1x items omit MSG_TYPE from the payload; prepend the mapped C.S0005 type for full field decoding. */
+    private fun shannonCdma1xTree(message: L3Message): AsnNode {
+        val spec = message.asnType
+        if (spec != null) {
+            val sep = spec.indexOf(':')
+            if (sep > 0) {
+                val stdChannel = spec.substring(0, sep)
+                val msgType = spec.substring(sep + 1).toIntOrNull()
+                if (msgType != null) {
+                    val framed = ByteArray(1 + message.pdu.size)
+                    framed[0] = msgType.toByte()
+                    message.pdu.copyInto(framed, 1)
+                    Cdma1xTree.decode(framed, stdChannel, message.uplink)?.let { return it }
+                }
+            }
+        }
+        return shannonCdmaTree(message)
+    }
+
+    /** Fallback for Shannon 1x items whose tag is not mapped to a C.S0005 MSG_TYPE. */
+    private fun shannonCdmaTree(message: L3Message): AsnNode {
+        val hex = message.pdu.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+        val fields = buildList {
+            message.channel?.let { add(AsnNode("channel", it, emptyList())) }
+            message.uplink?.let { add(AsnNode("direction", if (it) "Uplink" else "Downlink", emptyList())) }
+            add(AsnNode("length", "${message.pdu.size} bytes", emptyList()))
+            add(AsnNode("payload", hex, emptyList()))
+        }
+        return AsnNode(message.name, null, fields)
     }
 
     /**
@@ -111,10 +203,40 @@ class MessageDecoder(private val open: (String) -> InputStream) {
         return AsnNode(all.firstOrNull()?.name ?: "SIP", null, all.drop(1))
     }
 
+    /**
+     * 25.331's extension blocks, the commonest first. SysInfoType19 precedes SysInfoType11bis because a SIB19 with
+     * eutra-FrequencyAndPriorityInfoList and v920NonCriticalExtensions starts with 011, which can also satisfy
+     * SysInfoType11bis's TD-SCDMA measurementControlSysInfo-LCR branch, whereas FDD SysInfoType11bis does not match
+     * SysInfoType19.
+     */
+    private val EXTENSION_SIBS = listOf(
+        "SysInfoType19", "SysInfoType11bis", "SysInfoTypeSB3", "SysInfoType15bis", "SysInfoType15-1bis", "SysInfoType15-2bis", "SysInfoType15-3bis",
+        "SysInfoType15-6", "SysInfoType15-7", "SysInfoType15-8", "SysInfoType15-2ter", "SysInfoType20", "SysInfoType21", "SysInfoType22",
+        "SysInfoType15-1ter", "SysInfoType11ter", "SysInfoType23", "SysInfoType24", "SysInfoType25",
+    )
+
+    /** An unnamed 3G extension block: zero-padded to the end first, else ending in the last octet with spare tail bits. */
+    private fun umtsExtensionSib(pdu: ByteArray): AsnNode? =
+        EXTENSION_SIBS.firstNotNullOfOrNull { umts.decodePadded(it, pdu) }
+            ?: EXTENSION_SIBS.firstNotNullOfOrNull { umts.decodeToLastOctet(it, pdu) }
+
+    /** Schema type of an unnamed 3G extension block, for RrcMask. */
+    internal fun umtsExtensionSibType(pdu: ByteArray): String? =
+        EXTENSION_SIBS.firstOrNull { umts.decodePadded(it, pdu) != null }
+            ?: EXTENSION_SIBS.firstOrNull { umts.decodeToLastOctet(it, pdu) != null }
+
+    /** Decodes a 3G System-Information-Container, tolerating an unstripped leading block-type byte 68 (0x44). */
+    private fun umtsSystemInformationContainer(pdu: ByteArray): AsnNode? = try {
+        umts.decode("System-Information-Container", pdu)
+    } catch (_: AsnFailure) {
+        if (pdu.size >= 2 && (pdu[0].toInt() and 0xFF) == 68) umts.decode("System-Information-Container", pdu.copyOfRange(1, pdu.size)) else null
+    }
+
     /** The 25.331 type of a 3G RRC message: its channel's message, or the block the modem named ("SysInfoType 3"). */
     internal fun umtsType(message: L3Message): String? {
         val name = message.name
         if (name == "MIB") return "MasterInformationBlock"
+        if (name == "System Information Container") return "System-Information-Container"
         if (name.startsWith("SysInfoType ")) return name.removePrefix("SysInfoType ").takeIf { !it.startsWith("(") }?.let { "SysInfoType$it" }
         return when (message.channel) {
             "UL-CCCH", "UL-DCCH", "DL-CCCH", "DL-DCCH", "BCCH-BCH", "BCCH-FACH", "PCCH", "MCCH", "MSCH" -> "${message.channel}-Message"
@@ -244,8 +366,8 @@ class MessageDecoder(private val open: (String) -> InputStream) {
             !nrSide && name.startsWith("nr-SecondaryCellGroupConfig") -> { bytes -> Inner(nr.decode("RRCReconfiguration", bytes).children, true) }
             !nrSide && name.startsWith("nr-RadioBearerConfig") -> { bytes -> Inner(nr.decode("RadioBearerConfig", bytes).children, true) }
             nrSide && (name == "secondaryCellGroup" || name == "masterCellGroup") -> { bytes -> Inner(nr.decode("CellGroupConfig", bytes).children, true) }
-            !nrSide && name.startsWith("dedicatedInfoNAS") -> { bytes -> Nas.lte(bytes)?.let { Inner(it.children, false) } }
-            nrSide && name.startsWith("dedicatedNAS-Message") -> { bytes -> Nas.nr(bytes)?.let { Inner(it.children, true) } }
+            !nrSide && name.startsWith("dedicatedInfoNAS") -> { bytes -> Nas.lte(bytes)?.let { Inner(expandNas(it).children, false) } }
+            nrSide && name.startsWith("dedicatedNAS-Message") -> { bytes -> Nas.nr(bytes)?.let { Inner(expandNas(it).children, true) } }
             // One RAT's message carried over the other's connection ("ul-DCCH-MessageNR-r15",
             // "dl-DCCH-MessageEUTRA-r16"): NR measurement reports and responses over LTE (EN-DC) and vice versa, and
             // NR-DC SCG messages over the MCG (ULInformationTransferMRDC's ul-DCCH-MessageNR). The third character is
@@ -268,6 +390,15 @@ class MessageDecoder(private val open: (String) -> InputStream) {
             // octet strings, which 36.331 cannot express with CONTAINING.
             !nrSide && name.startsWith("appliedCapabilityFilterCommon") -> { bytes -> Inner(nr.decode("UE-CapabilityRequestFilterCommon", bytes).children, true) }
             !nrSide && name.startsWith("measResultSCG-r1") -> { bytes -> Inner(nr.decode("MeasResultSCG-Failure", bytes).children, true) }
+            // UTRA system information container in LTE RRCConnectionRelease / redirection (TS 36.331).
+            !nrSide && name.startsWith("utra-BCCH-Container") -> { bytes -> Inner(expandUmts(umts.decode("System-Information-Container", bytes), uplink = false).children, false) }
+            // Sidelink / PC5 relay & preconfiguration containers inside NR and LTE Uu/PC5 RRC messages.
+            // (sl-PagingDelivery-r17, sl-SIB1-Delivery-r17, sl-SystemInformationDelivery-r17 use CONTAINING in the schema.)
+            nrSide && name.startsWith("sl-MeasResultServingRelay") -> { bytes -> Inner(nr.decode("SL-MeasResultRelay-r17", bytes).children, true) }
+            nrSide && name.startsWith("sl-MeasResultsCandRelay") -> { bytes -> Inner(nr.decode("SL-MeasResultListRelay-r17", bytes).children, true) }
+            nrSide && name.startsWith("sl-PreconfigurationNR") -> { bytes -> Inner(nr.decode("SL-PreconfigurationNR-r16", bytes).children, true) }
+            !nrSide && name.startsWith("sl-Preconfiguration-r12") -> { bytes -> Inner(lte.decode("SL-Preconfiguration-r12", bytes).children, false) }
+            !nrSide && name.startsWith("sl-V2X-Preconfiguration") -> { bytes -> Inner(lte.decode("SL-V2X-Preconfiguration-r14", bytes).children, false) }
             else -> return null
         }
         val bytes = bytes(hex) ?: return null

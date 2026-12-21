@@ -1,0 +1,13 @@
+# MCC+MNC → the name phones show on an operator's satellite (direct-to-cell) network, over plmn_fixes.tsv and
+# plmn_wikipedia.tsv: from the operator's own pages where they give it, else from what phones on it were seen to show,
+# else the service's own name.
+21416	Orange SpaceX
+23402	O2 Satellite
+255707	Kyivstar-SpaceX
+302723	Rogers Satellite
+310830	T-Mobile SpaceX
+312190	T-Mobile TXT911
+44055	au Starlink Direct
+50511	Telstra SpaceX
+53013	One NZ SpaceX
+72435	Vivo Starlink

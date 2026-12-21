@@ -115,6 +115,12 @@ fun hideId(text: String?): String? = text?.let { hideId(it) }
 fun hideId(number: Number?): String? = hideId(number?.toString())
 
 /**
+ * A caption that goes whole while the identities are hidden (a site's address under its cell's row): its middle while it
+ * turns, then nothing — not a dash. Marked as [hideId]'s while they are hidden in screenshots alone.
+ */
+fun hideCaption(text: String?): String? = text?.let { hideId(it).takeUnless { shown -> shown == HiddenIds.DASH && it != HiddenIds.DASH } }
+
+/**
  * Applies [hideId] to each identity that follows its name in a line of text ("PCI: 748", "eNB 105005/0 · TAC 1498").
  * Channels and the network stay.
  */

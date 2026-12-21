@@ -287,6 +287,21 @@ private fun CheckRows(services: EfiraApp.Services, source: SourceKind?, slot: In
                 status?.let { it.error.ifEmpty { if (it.mode == "monitor") "md_monitor · EM ${it.engineering}, signalling ${it.signalling}" else "log ${it.mode}, ${it.bytes} B" } },
             )
         }
+        source == SourceKind.UNISOC -> modem.unisocStatus.let { status ->
+            Check(
+                modemTitle, Mark.PASS, stringResource(R.string.modem_source_unisoc_untested),
+                status?.let { s ->
+                    s.error.ifEmpty {
+                        listOfNotNull(
+                            s.mode.takeIf { it.isNotEmpty() },
+                            s.firmware.takeIf { it.isNotEmpty() },
+                            if (s.bytes > 0) "log ${s.bytes} B" else null,
+                            s.logError.takeIf { it.isNotEmpty() }?.let { "log: $it" },
+                        ).joinToString(" · ").ifEmpty { null }
+                    }
+                },
+            )
+        }
         problem?.reason == RootFailure.Reason.NO_HELPER -> Check(modemTitle, Mark.FAIL, stringResource(R.string.modem_check_modem_none), problem?.message)
         problem?.reason == RootFailure.Reason.BUSY -> Check(modemTitle, Mark.FAIL, stringResource(R.string.modem_check_modem_busy), problem?.message)
         problem?.reason == RootFailure.Reason.LOST -> Check(modemTitle, Mark.WAIT, stringResource(R.string.modem_check_modem_lost), problem?.message)

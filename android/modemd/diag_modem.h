@@ -62,6 +62,15 @@ static int efs_cmd(const unsigned char *req, int n) {
 
 static int32_t efs_i32(int at) { int32_t v; memcpy(&v, efs_rsp + at, 4); return v; }
 
+/* Sequence number for EFS2 commands that carry one (PUT, GET, SYNC, SYNC_STATUS): the modem caches the last reply for
+ * a repeated packet with the same sequence number, so polling with a fixed one returns a stale status. */
+static uint16_t efs_seq;
+static uint16_t efs_next_seq(void) {
+    if (!efs_seq) efs_seq = (uint16_t)getpid();
+    if (!++efs_seq) ++efs_seq;
+    return efs_seq;
+}
+
 /* The request's "path", unescaped; 0 when absent. */
 static int efs_path(const char *in, char *out, size_t cap) {
     const char *p = strstr(in, "\"path\":");
@@ -169,7 +178,8 @@ static int write_lte_lock(int fd, const char *in) {
  *   {"cmd":"modem_restart"} -> {"ok":true,"offline":"<hex>","crash":"<hex>"} */
 static int write_modem_restart(int fd) {
     char a[64], b[64], msg[256];
-    unsigned char sync[8] = { 0x4B, 0x13, 0x30, 0, 0, 0, '/', 0 };
+    uint16_t seq = efs_next_seq();
+    unsigned char sync[8] = { 0x4B, 0x13, 0x30, 0, (unsigned char)seq, (unsigned char)(seq >> 8), '/', 0 };
     efs_cmd(sync, 8);
     unsigned char offline[3] = { 0x29, 0, 0 };
     int n = efs_cmd(offline, 3);

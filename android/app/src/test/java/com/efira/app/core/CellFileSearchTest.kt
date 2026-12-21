@@ -108,6 +108,43 @@ class CellFileSearchTest {
     }
 
     @Test
+    fun byTheAddressAndTheOperator() {
+        val text = """
+            tech;mcc;mnc;operator;site;lat;lon;cell;address
+            LTE;262;01;Blue Net;S1;50.45;30.52;1;Main Street 22, 10178 Berlin
+            LTE;262;01;;S2;50.46;30.52;7;Harbour 1
+            LTE;262;02;Red;S3;50.47;30.52;7;
+        """.trimIndent()
+        val files = listOf(CellFiles.Entry("a", "a.csv", 0, 0, enabled = true, network = null, data = CellFileParser.parse(text)))
+        fun names(query: String) = CellFileSearch.find(files, CellTech.ALL, query, here).found.map { it.site.name }
+        assertEquals(listOf("S1"), names("main street"))
+        assertEquals(listOf("S1"), names("berlin main"))
+        assertEquals(listOf("S1"), names("10178"))
+        // Part of a number is not it.
+        assertTrue(names("101").isEmpty())
+        assertEquals(listOf("S1", "S2"), names("blue"))
+        assertEquals(listOf("S3"), names("red"))
+        // The rest of the words are a cell's.
+        assertEquals(listOf("S2"), names("blue ci 7"))
+        assertTrue(names("b").none { it == "S2" && CellFileSearch.find(files, CellTech.ALL, "b", here).total == 3 })
+    }
+
+    @Test
+    fun byTheDescription() {
+        val text = """
+            tech;mcc;mnc;site;lat;lon;cell;description
+            LTE;262;01;S1;50.45;30.52;1;Rooftop, 32 m
+            LTE;262;01;S2;50.46;30.52;7;Mast in the park
+        """.trimIndent()
+        val files = listOf(CellFiles.Entry("a", "a.csv", 0, 0, enabled = true, network = null, data = CellFileParser.parse(text)))
+        fun names(query: String) = CellFileSearch.find(files, CellTech.ALL, query, here).found.map { it.site.name }
+        assertEquals(listOf("S1"), names("rooftop"))
+        assertEquals(listOf("S2"), names("park mast"))
+        assertEquals(listOf("S1"), names("32"))
+        assertTrue(names("3").isEmpty())
+    }
+
+    @Test
     fun onlyWhatIsOnTheMap() {
         assertEquals(listOf("Main Street 22", "Main Street 2", "Harbour"), names("", techs = CellTech.LTE.bit))
         val off = CellFiles.Entry("f1", "test.csv", 0, 0, enabled = false, network = null, data = entry.data)
@@ -146,5 +183,13 @@ class CellFileSearchTest {
             println("search «$query»: ${result.total} in ${(System.nanoTime() - start) / 1_000_000} ms")
         }
         assertEquals("SITE_14999", CellFileSearch.find(listOf(big), CellTech.ALL, "114999", here).found.single().site.name)
+    }
+
+    @Test
+    fun aNetworkOffTheMapIsNotLookedIn() {
+        val two = CellFiles.Entry("f2", "two.csv", 0, 0, enabled = true, network = null, data = CellFileParser.parse("tech;operator;site;lat;lon\nLTE;Acme;Mill A;50.45;30.5\nLTE;Big;Mill B;50.46;30.5"))
+        fun names(hidden: Set<String>) = CellFileSearch.find(listOf(two), CellTech.ALL, "mill", here, hidden).found.map { it.site.name }
+        assertEquals(listOf("Mill A", "Mill B"), names(emptySet()))
+        assertEquals(listOf("Mill A"), names(setOf("big")))
     }
 }

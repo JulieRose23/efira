@@ -17,6 +17,12 @@ internal object RlcMacTree {
         try {
             val type = r.bits(6)
             trace?.named("messageType")
+            if (uplink && pdu.size == 1) {
+                // An access burst instead of a control block: the acknowledgement's type and CTRL_ACK.
+                f.leaf("messageType", L3.PACKET_ACK)
+                f.leaf("ctrlAck", r.bits(2))
+                return AsnNode("RLC/MAC", null, f.nodes)
+            }
             val name = (if (uplink) L3.GPRS_UL else L3.GPRS_DL)[type]
             f.leaf("messageType", "0x%02x".format(type) + (name?.let { " ($it)" } ?: ""))
             if (uplink) up(f, type, r) else down(f, type, r)

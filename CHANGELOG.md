@@ -1,5 +1,58 @@
 # What's new in Efira for Android
 
+## v1.7-beta (1471) · 2026-12-21
+
+- Modem logs: raw logs open in the app — .qmdl, .qmdl2, .qdss, .dlf, .sdmraw, .sdm, .muxz, .muxraw, .trp and field-test .log / .log.gz; add a .gpx for the track.
+- Modem logs: a .trp without the modem's own packets opens too, from the values its recorder decoded.
+- Modem logs: the last three unsaved sessions are kept; sessions of another install are listed once you give access.
+- Modem logs: a new log knows the vendor, bands and broadcast of cells seen earlier.
+- Modem logs: a trimmed part holds exactly its time span; a damaged log is never replaced by its part.
+- Cell files: any size; each operator in its own colour and shape, site names on the map, sector petals with the serving one lit; tap the legend to hide an operator.
+- Cell files: «Record new data» collects what your files lack — new cells, a changed PCI, channel or TAC, new sites placed by Timing Advance (fix them with a pin); also from saved logs; merge into your CSV.
+- Cell files: site address and description, shown in Cell Table too; cells in Signalling are named from your files.
+- Map: a flag button marks the moment in the current log, a tap on «Mark N» opens all marks; the logs menu opens from the map too.
+- Map: «5G only» in Layers — only the points with 5G; stations from files show without internet again.
+- Satellite networks: a satellite before the network type; for Starlink, the satellite and its beam instead of eNB / Cell.
+- Wide screens: two pages side by side, each with its own swipes — unfolded foldables, tablets and a phone on its side; nothing sits under the navigation buttons or the camera.
+- Floating bars (speed test, scripts, update, player) stay where you drop them on tablets, foldables and a phone on its side.
+- CA Matrix: up to five carriers in a row, the sixth and more below.
+- 5G band: on a channel shared by several bands (n77/n78, n41/n90) it shows only when the modem or the network names it, otherwise a dash.
+- LTE vendor detection: Nokia is no longer taken for Ericsson.
+- Signalling filter: «Clear all» and a search of message types with «Only these».
+- Signalling: bytes are folded by default, a long press copies only them; LPP, SUPL and more of 5G NAS and 3G system information are decoded.
+- Samsung with root: IMS SIP messages in Signalling, decrypted from IPsec, even when DIAG is closed.
+- Without root (Shizuku), Samsung: cells from *#0011# in a hidden window (testing).
+- Without root (Shizuku), OPPO / OnePlus / Realme: LTE and NR SINR, channel, PCI and band from the system log (testing).
+- Without root: an NSA leg no longer shows as a cell with PCI 0; on Exynos the previous cell's ID no longer stays on a new PCI.
+- Restart modem (Qualcomm, Exynos): stages with a timer and «Radio off / on»; Qualcomm also «Sync EFS to flash», and the restart waits until your changes are written; Pixel also «Reload combination files».
+- Data preferences (Qualcomm): LTE RX chains, NR MIMO by band, LTE UL 64-QAM, DL 4×4 MIMO, a summary of active limits; SIM 2 has its own settings.
+- Exynos NV: 15 more switches (some not tested), NR limits by band, a choice of the carrier's UE capability profile, a summary of active limits.
+- Exynos NV: values are read right while another app holds the modem's AT channel; NR band switches of Pixel 8 are recognised.
+- Exynos, LTE CA: an SCell with the same PCI as the PCell shows its own antennas and RSRP / RSRQ per antenna.
+- Forcing: «Clear all» goes on after a step the modem refuses; a helper that did not answer says why.
+- MediaTek NVRAM (root): records with search, export and backup, editing with «Put back», 30 known settings as plain switches.
+- MediaTek: SIM 2 with root, 0.5 / 0.25 s refresh at once, RRC state, Access Delay, LTE layers and PMI; real SINR instead of 40 dB on idle carriers.
+- MediaTek: dropped and failed IMS calls from the modem, the call's access (VoLTE, VoNR, VoWiFi) and latency; right width of 5G carriers.
+- MediaTek Helio: 2G signalling, coding schemes, TBF and cell parameters.
+- 2G: C/I during EDGE, every frequency of a hopping channel, a «GSM C/I by Frequency» table.
+- 3G on Exynos: RRC state, HSDPA / HSUPA and RLC statistics, transmit powers, speech codec and quality of calls.
+- 3G on Qualcomm: WCDMA Data Metrics — DC-HSDPA, HSUPA, RLC.
+- Qualcomm: NB-IoT and LTE-M pages; CDMA 1x and 1xEV pages show up when the phone meets such a network.
+- Qualcomm: PDSCH BLER counts every block of the carrier, paging and system information included.
+- Qualcomm: active NR BWP from the modem; NR uplink on X53, LTE uplink on X75, NR Timing Advance on X70 and Snapdragon 695.
+- Qualcomm: LTE neighbours while connected on Snapdragon 855 and X65; call latency without RTP packets.
+- Qualcomm: a lost LTE cell no longer stays on screen, and its NSA leg goes with it.
+- Older Qualcomm (Snapdragon 435, 820, 835, 845): more rows instead of dashes — CQI, rank, uplink MCS, BLER, powers or random access, depending on the chip.
+- Pixel 8/8a: NR rank, CQI, RB, MCS, modulation and BLER under load, right CSI-SINR and RRC state; SCell width in 5G; no more junk neighbour rows.
+- Pixel 6/6a: NR readings in NSA. Pixel 7 Pro: right TAC in 5G SA on older firmware.
+- Pixel: NR-DC on SA (n257) in the cell table and matrices; EVS band in Codec; call latency from the modem's report.
+- 5G: broadcast of a neighbour no longer replaces the serving cell's TDD pattern, SC Offset and width.
+- UNISOC: first support (not tested).
+- Long screenshots: no gaps or overlaps at the joins.
+- «Hide in screenshots and recordings»: the covers no longer flash when the phone turns, where Android allows it.
+- Fixes: the speed test no longer hangs when the LibreSpeed list is cut off; «Restart the modem» works again on X52.
+- Other fixes and improvements.
+
 ## v1.6-beta (1199) · 2026-12-15
 
 - Modem logs: marks on the timeline and the map — tap one to jump to it; trim a log to the part you need.

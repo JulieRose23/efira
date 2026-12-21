@@ -12,6 +12,7 @@ import com.efira.app.modem.qc.NrRachTry
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.qc.RachAttemptEnd
 import com.efira.app.modem.qc.RachConfig
+import com.efira.app.modem.qc.RachDelay
 import com.efira.app.modem.qc.RachGrant
 import com.efira.app.modem.qc.RachLog
 import com.efira.app.modem.qc.RachMsg1
@@ -103,6 +104,10 @@ internal object AccessMask {
                 tick("rar_", log.answeredAt)
                 set("rnti", log.temporaryRnti)
                 set("ta", log.timingAdvance)
+            }
+            is RachDelay -> json(MtkRach.CODE_DELAY) {
+                put("ms", log.ms)
+                if (log.nr) put("nr", true)
             }
             // Shannon NR records have no such code: kept under their own, limited to the bytes that are decoded.
             is NrRachRecord -> kept(raw, 0..3, 8..23, 28..36)

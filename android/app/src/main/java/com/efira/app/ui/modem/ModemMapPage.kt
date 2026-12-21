@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -50,19 +51,20 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.EfiraApp
 import com.efira.app.core.CellFiles
-import com.efira.app.core.CellTech
 import com.efira.app.core.FileSite
 import com.efira.app.core.GpsSource
 import com.efira.app.core.TrackMetric
-import com.efira.app.map.FileSites
+import com.efira.app.map.FileSiteLayer
 import com.efira.app.map.MapEngine
 import com.efira.app.map.ModemTrack
 import com.efira.app.map.ModemTrackView
+import com.efira.app.modem.FileCellIndex
 import com.efira.app.modem.ModemState
 import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedSim
@@ -77,19 +79,26 @@ import com.efira.app.ui.files.FileSearchPanel
 import com.efira.app.ui.files.FileSiteCard
 import com.efira.app.ui.files.FilesMenuSection
 import com.efira.app.ui.files.OpenFileSite
+import com.efira.app.ui.files.PlacingSite
+import com.efira.app.ui.files.SitePin
+import com.efira.app.ui.files.SitePlacingBar
 import com.efira.app.ui.files.rememberFileActions
 import com.efira.app.ui.glass.GlassState
 import com.efira.app.ui.glass.LocalGlass
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.unit.sp
 import com.efira.app.core.MapStyleId
@@ -118,6 +127,9 @@ class ModemMapHost(
     /** One-shot request to open a file site; the map page clears it. */
     var fileWanted by mutableStateOf<com.efira.app.modem.FileMatch?>(null)
 
+    /** One-shot request to show a collected cell's site, or the way to put it in its place; the map page clears it. */
+    var collectedWanted by mutableStateOf<com.efira.app.core.CollectedCell?>(null)
+
     /** One-shot request to fit a whole file; the map page clears it. */
     var fileShown by mutableStateOf<CellFiles.Entry?>(null)
 
@@ -137,11 +149,15 @@ internal fun ModemMapPage(
     onSim: (Int) -> Unit,
     /** What IMS voice is registered over (VoLTE…), after the network in the title; null leaves it out. */
     voice: String?,
+    /** Served from a satellite: a satellite before the network type in the title. */
+    satellite: Boolean,
     session: ModemSession?,
     cursor: Cursor?,
     /** The floating bar's top, measured from the bottom of the screen. */
     overBar: Dp,
     onLive: () -> Unit,
+    /** Opens the logs sheet. */
+    onLogs: () -> Unit,
     /** Holds the live reading; null when there is nothing to hold or it is already held. */
     onHold: (() -> Unit)?,
     /** Map only, panels hidden; [onBare] changes it. */
@@ -151,7 +167,8 @@ internal fun ModemMapPage(
     onMoment: (Long) -> Unit,
     /** Bars above the floating bar; given the free area's top (screen px) and the bars' total height. */
     bars: @Composable androidx.compose.foundation.layout.ColumnScope.(top: () -> Float, height: () -> Float) -> Unit,
-    replayStash: PopupStash,
+    /** The bars whose tabs, swiped aside, stand over this map; its legend and buttons make way. */
+    tabs: List<PopupStash>,
     /** Car mode, if on: the map is [bare] under it and every tap goes to [onBare]. */
     car: CarState? = null,
     /** The floor plan replaces the map while [IndoorState.on]. */
@@ -160,8 +177,12 @@ internal fun ModemMapPage(
     head: ModemHead,
     /** Beside the modem pages in a wide window (WideColumns): no head card over it, the modem's own bars under it. */
     embedded: Boolean = false,
-    /** Px the modem's bars take over the page's bottom while [embedded]; read at layout. */
+    /** Px the modem's bars take over the page's bottom while [embedded], as far as [barsEnd]; read at layout. */
     lift: () -> Int = { 0 },
+    /** Where those bars end, px from the window's left: what stands further right stays down. */
+    barsEnd: () -> Int = { 0 },
+    /** Where the floating bar ends, px from the window's left, for a column beginning under it ([embedded]). */
+    barEnd: () -> Int = { 0 },
     /** The map controls' corner button: opens the map over the window, or with [fullscreen] puts it back beside the pages. */
     onFullscreen: (() -> Unit)? = null,
     fullscreen: Boolean = false,
@@ -173,7 +194,10 @@ internal fun ModemMapPage(
     val handovers by settings.modemMapHandovers.state.collectAsStateWithLifecycle()
     LaunchedEffect(handovers) { engine.setModemHandovers(handovers) }
     val metric by settings.modemMapMetric.state.collectAsStateWithLifecycle()
-    val nsaLeg by settings.modemMapNsaLeg.state.collectAsStateWithLifecycle()
+    val nsaChoice by settings.modemMapNsaLeg.state.collectAsStateWithLifecycle()
+    val nrOnly by settings.modemMapNrOnly.state.collectAsStateWithLifecycle()
+    // NR-only colours NSA by its leg: the anchor's value at a dot shown for its NR would mislead.
+    val nsaLeg = nsaChoice || nrOnly
     // Track labels are built (with the track) only while one of them is on.
     val values by settings.modemMapValues.state.collectAsStateWithLifecycle()
     val speedDown by settings.modemMapSpeedDown.state.collectAsStateWithLifecycle()
@@ -219,10 +243,11 @@ internal fun ModemMapPage(
     val passed = cursor?.let { it.at.takeIf { at -> at > (it.session.firstReadingAt ?: it.session.firstAt) } }
     LaunchedEffect(engine, passed) { engine.setModemMoment(passed) }
     var trackSlot by remember { mutableStateOf<Int?>(null) }
+    var trackNrOnly by remember { mutableStateOf<Boolean?>(null) }
     // Cell names per SIM, kept for the session so switching SIMs back doesn't unpack the log again.
     val namings = remember(session) { HashMap<Int, CellNaming>() }
     LaunchedEffect(engine, live) { engine.setModemLabelFade(!live) }
-    LaunchedEffect(session, slot, slot2, metric, legends, legends2, nsaLeg, noData, live, labelled, valued, labelDown, labelUp) {
+    LaunchedEffect(session, slot, slot2, metric, legends, legends2, nsaLeg, nrOnly, noData, live, labelled, valued, labelDown, labelUp) {
         val shown = session
         if (shown == null) {
             track = ModemTrackView.NONE
@@ -233,7 +258,8 @@ internal fun ModemMapPage(
             trackFade.snapTo(1f)
             return@LaunchedEffect
         }
-        val swap = trackSlot != null && trackSlot != slot && track.size > 0
+        // NR-only changes dots along the whole track: swapped in with the SIM switch's fade.
+        val swap = track.size > 0 && ((trackSlot != null && trackSlot != slot) || (trackNrOnly != null && trackNrOnly != nrOnly))
         val fadeOut = if (swap) launch { trackFade.animateTo(0f, tween(TRACK_OUT_MS, easing = TRACK_EASE)) } else null
         val naming = namings.getOrPut(slot) { CellNaming() }
         // The revision is a state flow: updates during a build collapse into the newest.
@@ -246,9 +272,10 @@ internal fun ModemMapPage(
                 val built = ModemTrack.build(places, samples, metric, { value, measured ->
                     val key = LegendKey.of(levelOf(metric), measured)
                     legends.of(key).color(value, betterUp = !key.level.worseUp).toArgb()
-                }, noData, nsaLeg)
+                }, noData, nsaLeg, nrOnly)
                 val number: ((com.efira.app.modem.Sample) -> Double?)? = if (valued) { sample -> ModemTrack.valueOf(sample, metric, nsaLeg)?.first } else null
-                Triple(built, samples, if (labelled) com.efira.app.map.TrackLabels.geoJson(places, samples, number, labelDown, labelUp) else MapEngine.EMPTY)
+                val labelledSamples = if (nrOnly) samples.filter(ModemTrack::hasNr) else samples
+                Triple(built, samples, if (labelled) com.efira.app.map.TrackLabels.geoJson(places, labelledSamples, number, labelDown, labelUp) else MapEngine.EMPTY)
             }
             // Two SIMs in Car mode: offset each track to its side of the road, enough to part the dots at this zoom.
             val zoom = engine.zoom
@@ -257,7 +284,7 @@ internal fun ModemMapPage(
                 val other = ModemTrack.build(shown.placesUpTo(), shown.samplesUpTo(slot2), metric, { value, measured ->
                     val key = LegendKey.of(levelOf(metric), measured)
                     legends2.of(key).color(value, betterUp = !key.level.worseUp).toArgb()
-                }, noData, nsaLeg)
+                }, noData, nsaLeg, nrOnly)
                 val metres = CAR_TRACK_ASIDE_DP * EQUATOR_METRES * kotlin.math.cos(Math.toRadians(latitude)) / (512.0 * Math.pow(2.0, zoom))
                 val left = view.points.aside(metres)
                 val right = other.points.aside(-metres)
@@ -267,6 +294,7 @@ internal fun ModemMapPage(
             fadeOut?.join()
             track = view
             trackSlot = slot
+            trackNrOnly = nrOnly
             if (beside != null) {
                 engine.setModemTrack(beside[0], beside[1], view.points)
                 engine.setModemTrack2(beside[2], beside[3])
@@ -285,12 +313,20 @@ internal fun ModemMapPage(
             if (live) delay(UPDATE_MS * (1 + view.size / LONG_TRACK_DOTS))
         }
     }
-    val servingKey = sim?.primary?.file?.let(::fileKey)
-    LaunchedEffect(names, servingKey) {
-        val files = names.values.mapNotNull { it.file }.distinctBy(::fileKey)
-        val glows = files.map { Glow(it.site.lon, it.site.lat, it.site.operator?.key.orEmpty(), fileKey(it)) }
+    val fileIndex by services.cellFiles.index.collectAsStateWithLifecycle()
+    LaunchedEffect(session, slot, fileIndex) {
+        val naming = namings[slot] ?: return@LaunchedEffect
+        withContext(Dispatchers.Default) { naming.match(if (session?.meta?.anonymous == true) FileCellIndex.EMPTY else fileIndex) }
+        naming.known().let { (found, all) -> names = found; seen = all }
+    }
+    val servingKey = sim?.primary?.file?.let(::mastKey)
+    val looks by com.efira.app.core.NetworkLooks.chosen.collectAsStateWithLifecycle()
+    LaunchedEffect(names, servingKey, looks) {
+        val files = names.values.mapNotNull { it.file }.distinctBy(::mastKey)
+        val glows = files.map { file -> file.site.mast.let { Glow(it.lon, it.lat, it.network.look.hex, mastKey(file)) } }
         engine.setModemServed(servedJson(glows, servingKey))
     }
+    LaunchedEffect(looks) { engine.redrawFileMarks() }
 
     val phone = state.location
     LaunchedEffect(host.fitWanted, track.bounds, phone != null) {
@@ -373,15 +409,23 @@ internal fun ModemMapPage(
             else places.joinToString(",", """{"type":"FeatureCollection","features":[""", "]}") { """{"type":"Feature","geometry":{"type":"Point","coordinates":[${it.lon},${it.lat}]},"properties":{}}""" },
         )
     }
-    // A log's marks at a held moment only: not live, nor under Car mode's own marks. A tapped flag leaves the camera.
-    MapMarkFlags(engine, session.takeIf { cursor != null && car == null }, services.modem.revision) { at ->
+    // Bare, a tapped dot, flag or site brings back only what tells of it: the head card, the replay bars, the site's card.
+    // A map tap or Back takes them away again; a panel opened from them brings the rest back ([dress]).
+    var told by remember { mutableStateOf(false) }
+    // The dot [told] is of, to be kept clear of what came back over the map; with the tap's time, so each tap is looked at.
+    var toldDot by remember { mutableStateOf<Pair<com.efira.app.modem.LatLon, Long>?>(null) }
+    val bareThen by androidx.compose.runtime.rememberUpdatedState(bare)
+    // A log's marks, live too, not under Car mode's own marks. A tapped flag leaves the camera; live, it holds there.
+    MapMarkFlags(engine, session.takeIf { car == null }, services.modem.revision) { at ->
         host.following = false
-        services.modemPlayer.seek(at)
+        if (bareThen) told = true
+        if (services.modemPlayer.cursor.value == null) services.modemPlayer.hold(at) else services.modemPlayer.seek(at)
     }
     // A tapped track dot stops following, so the camera stays put.
     val moment by androidx.compose.runtime.rememberUpdatedState(onMoment)
     val carNow by androidx.compose.runtime.rememberUpdatedState(car)
     val carTap by androidx.compose.runtime.rememberUpdatedState(onBare)
+    val dress = remember { { if (bareThen && carNow == null) carTap(false) } }
     DisposableEffect(engine) {
         engine.onModemTrackClick = { at ->
             // In Car mode a track tap is a plain map tap.
@@ -389,6 +433,10 @@ internal fun ModemMapPage(
                 carTap(true)
             } else {
                 host.following = false
+                if (bareThen) {
+                    told = true
+                    toldDot = engine.trackDotTapped?.let { it to android.os.SystemClock.uptimeMillis() }
+                }
                 moment(at)
             }
         }
@@ -419,21 +467,31 @@ internal fun ModemMapPage(
             if (cardless) head.rootTop + gap else if (head.mapEnd > 0) head.rootTop + head.mapEnd + gap else 0
         }
     }
+    val barEndNow by androidx.compose.runtime.rememberUpdatedState(barEnd)
     var bottom by remember { mutableIntStateOf(0) }
     var rootHeight by remember { mutableIntStateOf(0) }
     // Px from the window's left: beside the modem pages (embedded) the camera centres in the map's column.
     var pageLeft by remember { mutableIntStateOf(0) }
+    // Px from its right: under the system's bar there.
+    var pageRight by remember { mutableIntStateOf(0) }
+    var pageEnd by remember { mutableIntStateOf(0) }
+    val barsEndNow by androidx.compose.runtime.rememberUpdatedState(barsEnd)
+    // 1 over the modem's bars, 0 clear of them; moved there, as the widest of them comes or goes.
+    val legendOver = overBarsBy { pageLeft + with(density) { 12.dp.toPx() } < barsEndNow() }
+    val buttonsOver = overBarsBy { pageEnd - with(density) { BUTTONS_ROOM.toPx() } < barsEndNow() }
     // overBar from before going bare keeps the credits button in place. A plain holder, not state: set in composition.
     val dressedOverBar = remember { arrayOf(overBar) }
     if (!bare) dressedOverBar[0] = overBar
     val creditsBottom = with(density) { (dressedOverBar[0] - 8.dp - 20.dp - ATTRIBUTION_HALF).roundToPx() }
     // Observed, not keys: the legend moves on every frame of a bar's animation.
     LaunchedEffect(engine, creditsBottom) {
-        snapshotFlow { carNow?.room to listOf(top, bottom, rootHeight, pageLeft) }.collect { (room, own) ->
-            val (top, bottom, rootHeight, left) = own
+        snapshotFlow { carNow?.room to listOf(top, bottom, rootHeight, pageLeft, pageRight) + barEndNow() }.collect { (room, own) ->
+            val (top, bottom, rootHeight, left, right) = own
+            // Beside the pages the column may begin left of the floating bar's end; the credits button stands after it.
+            val credits = if (cardless) maxOf(left, barEndNow()) else left
             // In Car mode its own card and bar set the padding.
             if (room != null) engine.setPadding(room.top, room.bottom, attributionLeft = true, left = room.left, right = room.right)
-            else if (rootHeight > 0) engine.setPadding(top, (rootHeight - bottom).coerceAtLeast(0), attributionLeft = true, attributionBottom = creditsBottom, left = left)
+            else if (rootHeight > 0) engine.setPadding(top, (rootHeight - bottom).coerceAtLeast(0), attributionLeft = true, attributionBottom = creditsBottom, left = left, right = right, iconSide = credits)
         }
     }
 
@@ -444,6 +502,7 @@ internal fun ModemMapPage(
     val spoofed = spoofing?.takeIf { gps != GpsSource.NETWORK && cursor == null }
     var layersOpen by remember { mutableStateOf(false) }
     var gpsOpen by remember { mutableStateOf(false) }
+    var marksOpen by remember { mutableStateOf(false) }
     var gpsTest by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var cellsOpen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     // ID formats of the map's SIM; NR split at the gNB ID length learned for the network.
@@ -547,15 +606,25 @@ internal fun ModemMapPage(
     )
 
     val cellFiles = services.cellFiles
-    val keptFiles by cellFiles.files.collectAsStateWithLifecycle()
+    // With the collected cells' own sites after the files.
+    val keptFiles by cellFiles.layers.collectAsStateWithLifecycle()
     val fileTechs by cellFiles.techs.collectAsStateWithLifecycle()
-    LaunchedEffect(keptFiles, fileTechs) {
-        val (json, masks) = withContext(Dispatchers.Default) { FileSites.geoJson(keptFiles, fileTechs) to FileSites.masks(keptFiles, fileTechs) }
-        engine.setFileSites(json, masks)
+    val fileHidden by cellFiles.hidden.collectAsStateWithLifecycle()
+    // What the map's sites are numbered by: a collected one's place may have changed since.
+    val drawnFiles = remember { arrayOf(keptFiles) }
+    LaunchedEffect(keptFiles, fileTechs, fileHidden) {
+        val last = engine.fileLayer
+        val layer = withContext(Dispatchers.Default) { FileSiteLayer.of(keptFiles, fileTechs, fileHidden, last) }
+        drawnFiles[0] = keptFiles
+        engine.setFileSites(layer)
     }
+    val fileAzimuths by cellFiles.azimuths.collectAsStateWithLifecycle()
+    LaunchedEffect(engine, fileAzimuths) { engine.setFileAzimuths(fileAzimuths) }
     var fileOpen by remember { mutableStateOf<OpenFileSite?>(null) }
     val fileSearch = com.efira.app.ui.files.rememberFileSearch()
+    var placing by remember { mutableStateOf<PlacingSite?>(null) }
     fun openGpsTest(open: Boolean) {
+        placing = null
         gpsTest = open
         if (open) {
             cellsOpen = false
@@ -569,6 +638,7 @@ internal fun ModemMapPage(
     var fileFly by remember { mutableStateOf<FileSite?>(null) }
     fun openFile(entry: CellFiles.Entry, index: Int, site: FileSite, found: List<com.efira.app.core.FileCell> = emptyList()) {
         fileOpen = OpenFileSite(entry, index, site, found)
+        if (bareThen) told = true
         fileFly = site
         gpsTest = false
         host.following = false
@@ -578,13 +648,13 @@ internal fun ModemMapPage(
         snapshotFlow { bottom }.collectLatest {
             delay(FILE_FLY_SETTLE_MS)
             while (engine.cameraPosition() == null) delay(100)
-            engine.flyTo(site.lat, site.lon, minZoom = FILE_ZOOM, speed = 0.9)
+            site.mast.let { engine.flyTo(it.lat, it.lon, minZoom = FILE_ZOOM, speed = 0.9) }
             fileFly = null
         }
     }
     DisposableEffect(engine) {
         engine.onFileSiteClick = { fileIndex, siteIndex ->
-            val entry = cellFiles.files.value.getOrNull(fileIndex)
+            val entry = drawnFiles[0].getOrNull(fileIndex)
             val site = entry?.data?.sites?.getOrNull(siteIndex)
             // Car mode has no room for a site card; the tap goes to Car mode.
             if (carNow != null) carTap(true) else if (entry != null && site != null) openFile(entry, siteIndex, site)
@@ -594,35 +664,112 @@ internal fun ModemMapPage(
     // Opening a site cancels the first-view fit.
     LaunchedEffect(host.fileWanted) {
         val found = host.fileWanted ?: return@LaunchedEffect
-        val entry = cellFiles.files.value.firstOrNull { it.id == found.fileId }
+        val entry = cellFiles.layers.value.firstOrNull { it.id == found.fileId }
         if (entry != null) {
             host.fitWanted = false
-            openFile(entry, found.siteIndex, found.site)
+            openFile(entry, found.siteIndex, found.site, listOf(found.cell))
         }
         host.fileWanted = null
     }
-    DisposableEffect(fileOpen) {
-        val open = fileOpen
-        if (open != null) {
-            val legacy = open.site.techs and CellTech.LEGACY.inv() == 0
-            engine.setFileSelected(open.site.lat, open.site.lon, FileSites.colorHex(open.site.operator), legacy)
-        }
-        onDispose { engine.setFileSelected(null, null) }
+    // The site whose card opens once the map has it.
+    var awaited by remember { mutableStateOf<com.efira.app.core.NodeKey?>(null) }
+    fun place(site: PlacingSite) {
+        dress()
+        placing = site
+        fileOpen = null
+        cellsOpen = false
+        gpsTest = false
+        layersOpen = false
+        host.following = false
+        host.fitWanted = false
     }
-    // Close the open site when its file is turned off or removed.
+    fun placed(site: PlacingSite, there: Boolean) {
+        placing = null
+        if (!there) return
+        cellFiles.setCollectedShown(true)
+        awaited = site.nodes.first()
+    }
+    fun openCollected(cell: com.efira.app.core.CollectedCell) {
+        val on = cellFiles.index.value.collected.firstOrNull { it.cell.key == cell.key }
+        val entry = on?.let { cellFiles.layers.value.firstOrNull { it.id == on.fileId } }
+        if (entry != null) {
+            host.fitWanted = false
+            openFile(entry, on.siteIndex, on.site)
+        } else if (!cell.placed) place(PlacingSite(cell))
+    }
+    LaunchedEffect(host.collectedWanted) {
+        openCollected(host.collectedWanted ?: return@LaunchedEffect)
+        host.collectedWanted = null
+    }
+    LaunchedEffect(car != null) { if (car != null) placing = null }
+    DisposableEffect(engine, placing) {
+        val site = placing
+        if (site != null) {
+            // Off the map meanwhile: its mark would cover what the pin is to stand on.
+            cellFiles.setAside(site.nodes)
+            engine.onPlaceClick = { lat, lon -> engine.flyTo(lat, lon, durationMs = PLACE_TAP_MS) }
+        }
+        onDispose {
+            if (site != null) cellFiles.setAside(emptySet())
+            engine.onPlaceClick = null
+            engine.showReach(null)
+        }
+    }
+    LaunchedEffect(placing) {
+        val site = placing ?: return@LaunchedEffect
+        val cell = site.cell
+        val from = if (cell.placed) com.efira.app.modem.WorkedOutPlace(cell.lat, cell.lon, cell.accuracyM.toDouble(), measured = true) else cellFiles.guess(cell.nodeKey)
+        // Once the bar is laid out, so that the map's free part is what is left over it.
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        snapshotFlow { bottom }.filter { it > 0 }.mapLatest { delay(FILE_FLY_SETTLE_MS) }.first()
+        while (engine.cameraPosition() == null) delay(100)
+        if (from == null) return@LaunchedEffect
+        if (from.radiusM < com.efira.app.core.FileSite.ROUGH_M) {
+            engine.flyTo(from.lat, from.lon, minZoom = PLACE_ZOOM, speed = 0.9)
+            return@LaunchedEffect
+        }
+        engine.showReach(com.efira.app.map.SiteReach.Circle(from.lat, from.lon, from.radiusM, site.network.look.hex))
+        val tall = from.radiusM / 111_195
+        val wide = tall / kotlin.math.cos(Math.toRadians(from.lat))
+        engine.fitTo(listOf(from.lat - tall to from.lon - wide, from.lat + tall to from.lon + wide), maxZoom = PLACE_ZOOM)
+    }
+    LaunchedEffect(awaited, keptFiles) {
+        val node = awaited ?: return@LaunchedEffect
+        val on = cellFiles.index.value.collected.firstOrNull { it.cell.nodeKey == node } ?: return@LaunchedEffect
+        val entry = keptFiles.firstOrNull { it.id == on.fileId && it.data?.table === on.site.table } ?: return@LaunchedEffect
+        awaited = null
+        openFile(entry, on.siteIndex, on.site)
+    }
+    androidx.activity.compose.BackHandler(placing != null) { placing?.let { placed(it, there = it.cell.placed) } }
+    // From one to another at once: a site may move as its place is worked out, with its card open.
+    LaunchedEffect(engine, fileOpen) { engine.setFileSelected(fileOpen?.site) }
+    DisposableEffect(engine) { onDispose { engine.setFileSelected(null) } }
+    // Close the open site when its file is turned off or removed, or its network is taken off the map meanwhile: opened
+    // from another page, a site of a network off the map is shown all the same.
     LaunchedEffect(keptFiles) {
         val open = fileOpen ?: return@LaunchedEffect
-        if (keptFiles.none { it.id == open.entry.id && it.enabled }) fileOpen = null
+        val entry = keptFiles.firstOrNull { it.id == open.entry.id && it.enabled }
+        if (entry?.data === open.entry.data || entry != null && entry.data == null) return@LaunchedEffect
+        // The file has changed, or a file has a collected site by now: the card goes on with the same site there.
+        fileOpen = (if (entry != null) listOf(entry) else if (open.entry.id == FileCellIndex.OWN) keptFiles.filter { it.enabled } else emptyList())
+            .firstNotNullOfOrNull { now -> now.data?.siteAs(open.site)?.let { OpenFileSite(now, it.index, it) } }
+    }
+    val hiddenLast = remember { arrayOf(fileHidden) }
+    LaunchedEffect(fileHidden) {
+        val gone = fileHidden - hiddenLast[0]
+        hiddenLast[0] = fileHidden
+        if (fileOpen?.site?.network?.key in gone) fileOpen = null
     }
     androidx.activity.compose.BackHandler(fileOpen != null) { fileOpen = null }
     fun showFile(entry: CellFiles.Entry) {
-        val sites = entry.data?.sites.orEmpty()
-        if (sites.isEmpty()) return
+        val extent = entry.data?.extent ?: return
         host.following = false
         host.fitWanted = false
-        engine.fitTo(listOf(sites.minOf { it.lat } to sites.minOf { it.lon }, sites.maxOf { it.lat } to sites.maxOf { it.lon }), maxZoom = 15.0)
+        engine.fitTo(listOf(extent.south to extent.west, extent.north to extent.east), maxZoom = 15.0)
     }
-    val fileActions = rememberFileActions(cellFiles, onShow = ::showFile, onLeave = { layersOpen = false })
+    val fileActions = rememberFileActions(
+        cellFiles, services.logSweep, onShow = ::showFile, onCollected = { openCollected(it) }, onLeave = { layersOpen = false },
+    )
     // Waits until the map is up and its camera restored.
     LaunchedEffect(host.fileShown) {
         val entry = host.fileShown ?: return@LaunchedEffect
@@ -638,14 +785,32 @@ internal fun ModemMapPage(
         if (bare) {
             layersOpen = false
             gpsOpen = false
+            marksOpen = false
         }
         chrome.animateTo(if (bare) 0f else 1f, tween(CHROME_MS))
     }
     val dressed = !bare || chrome.value > 0f
+    // What tells of a tapped dot or site ([told]): out with the panels, back on its own.
+    LaunchedEffect(bare) { if (!bare) told = false }
+    val telling = remember { Animatable(if (bare) 0f else 1f) }
+    LaunchedEffect(bare, told) { telling.animateTo(if (!bare || told) 1f else 0f, tween(CHROME_MS)) }
+    val tells = !bare || told || telling.value > 0f
+    val untell = {
+        told = false
+        fileOpen = null
+    }
+    androidx.activity.compose.BackHandler(bare && told, untell)
+    LaunchedEffect(toldDot) {
+        val dot = toldDot?.first ?: return@LaunchedEffect
+        val y = engine.cameraSnapshot()?.toScreen(dot.lat, dot.lon)?.y ?: return@LaunchedEffect
+        val clear = with(density) { DOT_CLEAR.toPx() }
+        val end = if (bottom > top) bottom else rootHeight
+        if (y < top + clear || y > end - clear) engine.flyTo(dot.lat, dot.lon, durationMs = DOT_INTO_VIEW_MS)
+    }
     val bareNow by androidx.compose.runtime.rememberUpdatedState(bare)
     val toBare by androidx.compose.runtime.rememberUpdatedState(onBare)
     DisposableEffect(engine) {
-        engine.onModemMapClick = { toBare(!bareNow) }
+        engine.onModemMapClick = { if (bareNow && told) untell() else toBare(!bareNow) }
         onDispose { engine.onModemMapClick = null }
     }
 
@@ -654,7 +819,7 @@ internal fun ModemMapPage(
     val planFade by androidx.compose.animation.core.animateFloatAsState(
         if (planOn) 1f else 0f, tween(if (planOn) PLAN_IN_MS else PLAN_OUT_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing), label = "plan",
     )
-    val indoorUi = if (indoor != null && (planOn || planFade > 0f)) rememberIndoorUi(services, indoor, session, cursor, slot, metric, legends, nsaLeg) else null
+    val indoorUi = if (indoor != null && (planOn || planFade > 0f)) rememberIndoorUi(services, indoor, session, cursor, slot, metric, legends, nsaLeg, nrOnly) else null
     // Kept so the bar can leave after the plan has gone.
     val lastIndoorUi = remember { arrayOfNulls<IndoorUi>(1) }
     if (indoorUi != null) lastIndoorUi[0] = indoorUi
@@ -684,7 +849,7 @@ internal fun ModemMapPage(
     val mode = sim?.let { modeTitle(it, state.source) }
     val title by androidx.compose.runtime.rememberUpdatedState(
         MapTitle(
-            mode?.mode, mode?.aggregation, sim?.let(::networkName).orEmpty(), voice, sims.map { it.sim.slot }, simPicked, onSim,
+            mode?.mode, mode?.aggregation, sim?.let(::networkName).orEmpty(), voice, satellite, sims.map { it.sim.slot }, simPicked, onSim,
             // No lambda here captures the cursor: it holds its session.
             lockTap = if (cursor != null) onLive.takeIf { cursor.log == null } else onHold,
             lockHeld = cursor != null,
@@ -700,7 +865,8 @@ internal fun ModemMapPage(
         }
     }
     val planNow by androidx.compose.runtime.rememberUpdatedState(planLayer)
-    val chromeNow = remember { { chrome.value } }
+    val chromeNow = remember { { telling.value } }
+    val logsNow by androidx.compose.runtime.rememberUpdatedState(onLogs)
     // The head card sits above the floor plan and below this page's menus.
     val givenTitle = remember {
         @Composable {
@@ -710,15 +876,24 @@ internal fun ModemMapPage(
                 gpsOpen = gpsOpen,
                 layersOpen = layersOpen,
                 onTitle = {
+                    dress()
                     cellsOpen = !cellsOpen
                     if (cellsOpen) {
                         gpsTest = false
                         fileOpen = null
+                        placing = null
                         fileSearch.close()
                     }
                 },
-                onGps = { gpsOpen = true },
-                onLayers = { layersOpen = true },
+                onLogs = { logsNow() },
+                onGps = {
+                    dress()
+                    gpsOpen = true
+                },
+                onLayers = {
+                    dress()
+                    layersOpen = true
+                },
             )
         }
     }
@@ -742,7 +917,7 @@ internal fun ModemMapPage(
     }
     androidx.compose.runtime.SideEffect {
         head.mapGlass = if (indoorUi != null) planGlass else host.glass
-        head.mapDressed = dressed
+        head.mapDressed = tells
         head.under = if (planGiven) givenPlan else null
     }
     CompositionLocalProvider(LocalGlass provides if (indoorUi != null) planGlass else host.glass) {
@@ -752,6 +927,8 @@ internal fun ModemMapPage(
                 rootHeight = bounds.bottom.toInt()
                 pageTop = bounds.top.toInt()
                 pageLeft = bounds.left.toInt()
+                pageEnd = bounds.right.toInt()
+                pageRight = (coordinates.findRootCoordinates().size.width - bounds.right).toInt().coerceAtLeast(0)
             },
         ) {
             if (indoorUi != null) {
@@ -761,6 +938,64 @@ internal fun ModemMapPage(
                     indoorUi.freeTop = (top - pageTop).coerceAtLeast(0).toFloat()
                     indoorUi.freeBottom = (rootHeight - pageTop - overBarPx - barsHeight).coerceAtLeast(0f)
                 }
+            }
+            val fileShown = fileOpen
+            // Keeps the last site drawn while its card animates out.
+            val lastFile = remember { arrayOf(fileShown) }
+            if (fileShown != null) lastFile[0] = fileShown
+            // Reads the bars' height (which changes every frame of a bar's animation) only while a panel sits on them.
+            val barsRoom = if (fileShown != null || placing != null || cellsOpen || gpsTest || searching) overBars() else overBar
+            val room = with(density) { (rootHeight - top).coerceAtLeast(0).toDp() } - barsRoom - 8.dp - GPS_TEST_MAP_STRIP
+            val panelPlace = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 12.dp, end = 12.dp, bottom = barsRoom + 8.dp)
+                .then(dropped)
+            // What tells of a tapped dot or site: under the other panels, which open over it.
+            if (tells) Box(Modifier.fillMaxSize().graphicsLayer { alpha = telling.value }) {
+            PanelSlot(fileShown != null, panelPlace) {
+                val shown = lastFile[0] ?: return@PanelSlot
+                GlassBox(
+                    colors.glassPanel, RoundedCornerShape(16.dp),
+                    Modifier
+                        .heightIn(max = room.coerceAtLeast(GPS_TEST_MIN))
+                        .onGloballyPositioned { if (fileShown != null && !inShot()) bottom = it.boundsInRoot().top.toInt() },
+                    shadow = 8.dp,
+                    cached = true,
+                ) {
+                    val collected = remember(fileIndex, shown) { fileIndex.collected.filter { it.fileId == shown.entry.id && it.site in shown.mast } }
+                    val own = collected.filter { it.fileId == FileCellIndex.OWN }
+                    val onPlace = {
+                        val first = own.first()
+                        place(PlacingSite(own.mapTo(LinkedHashSet()) { it.cell.nodeKey }, own.map { it.site.name }.distinct().joinToString(" · "), first.cell))
+                    }
+                    FileSiteCard(shown, collected, cellFiles::setLook, onPlace.takeIf { own.isNotEmpty() }, onClose = { fileOpen = null })
+                }
+            }
+            Column(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 12.dp)
+                    .padding(bottom = overBar)
+                    // Not the shot's own layout (ui/shot)
+                    .onSizeChanged {
+                        barsNow = it.height
+                        if (!inShot()) barsHeight = it.height
+                    }
+                    .then(com.efira.app.ui.shot.droppedInShot(barsDrop)),
+            ) {
+                // Indoor's bar takes its room at once, so the plan is fitted above it from the first frame.
+                val barOf = indoorUi ?: lastIndoorUi[0]
+                androidx.compose.animation.AnimatedVisibility(
+                    planOn && indoorUi != null && indoorUi.barShown,
+                    enter = androidx.compose.animation.fadeIn(tween(PLAN_IN_MS)) +
+                        androidx.compose.animation.slideInVertically(tween(PLAN_IN_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { it / 4 },
+                    exit = androidx.compose.animation.fadeOut(tween(PLAN_OUT_MS)) +
+                        androidx.compose.animation.slideOutVertically(tween(PLAN_OUT_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { it / 4 },
+                ) {
+                    if (barOf != null) IndoorBar(barOf, Modifier.padding(top = 8.dp))
+                }
+                bars({ top.toFloat() }, { barsHeight.toFloat() })
+            }
             }
             if (dressed) Box(Modifier.fillMaxSize().graphicsLayer { alpha = chrome.value }) {
 
@@ -807,29 +1042,27 @@ internal fun ModemMapPage(
                 }
             }
 
-            val fileShown = fileOpen
-            // Keeps the last site drawn while its card animates out.
-            val lastFile = remember { arrayOf(fileShown) }
-            if (fileShown != null) lastFile[0] = fileShown
-            // Reads the bars' height (which changes every frame of a bar's animation) only while a panel sits on them.
-            val barsRoom = if (fileShown != null || cellsOpen || gpsTest || searching) overBars() else overBar
-            val room = with(density) { (rootHeight - top).coerceAtLeast(0).toDp() } - barsRoom - 8.dp - GPS_TEST_MAP_STRIP
-            val panelPlace = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(start = 12.dp, end = 12.dp, bottom = barsRoom + 8.dp)
-                .then(dropped)
-            PanelSlot(fileShown != null, panelPlace) {
-                val shown = lastFile[0] ?: return@PanelSlot
-                GlassBox(
-                    colors.glassPanel, RoundedCornerShape(16.dp),
-                    Modifier
-                        .heightIn(max = room.coerceAtLeast(GPS_TEST_MIN))
-                        .onGloballyPositioned { if (fileShown != null && !inShot()) bottom = it.boundsInRoot().top.toInt() },
-                    shadow = 8.dp,
-                    cached = true,
-                ) {
-                    FileSiteCard(shown, onClose = { fileOpen = null })
-                }
+            val placingNow = placing
+            val lastPlacing = remember { arrayOf(placingNow) }
+            if (placingNow != null) lastPlacing[0] = placingNow
+            // The pin's point is where the camera puts its target: the middle of what the panels leave free.
+            val pin = { Offset((pageLeft + engine.view.width) / 2f, (top + bottom) / 2f) }
+            androidx.compose.animation.AnimatedVisibility(
+                placingNow != null && top > 0 && bottom > top,
+                enter = androidx.compose.animation.fadeIn(tween(PANEL_IN_MS)) + androidx.compose.animation.slideInVertically(tween(PANEL_IN_MS)) { -it / 2 },
+                exit = androidx.compose.animation.fadeOut(tween(PANEL_OUT_MS)),
+            ) { lastPlacing[0]?.let { SitePin(engine, it.network, { pin() - Offset(pageLeft.toFloat(), pageTop.toFloat()) }) } }
+            PanelSlot(placingNow != null, panelPlace) {
+                val site = lastPlacing[0] ?: return@PanelSlot
+                SitePlacingBar(
+                    site, onCancel = { placed(site, there = site.cell.placed) },
+                    onDone = {
+                        val there = pin().let { engine.placeAt(android.graphics.PointF(it.x, it.y)) }
+                        if (there != null) cellFiles.setPlace(site.nodes, there.lat, there.lon)
+                        placed(site, there = there != null || site.cell.placed)
+                    },
+                    Modifier.onGloballyPositioned { if (placing != null && !inShot()) bottom = it.boundsInRoot().top.toInt() },
+                )
             }
             // Above the keyboard while the list's search has it up.
             val keyboard = with(density) { WindowInsets.ime.getBottom(this).toDp() }
@@ -868,13 +1101,13 @@ internal fun ModemMapPage(
                     )
                 }
             }
-            PanelSlot(fileShown == null && !cellsOpen && searching, cellsPlace) {
+            PanelSlot(fileShown == null && placing == null && !cellsOpen && searching, cellsPlace) {
                 FileSearchPanel(
-                    fileSearch, keptFiles, fileTechs,
+                    fileSearch, keptFiles, fileTechs, fileHidden,
                     from = { searchFrom },
                     onSite = { found -> openFile(found.entry, found.index, found.site, found.cells) },
                     room = if (keyboard > barsRoom) cellsRoom.coerceAtLeast(120.dp) else cellsRoom.coerceAtLeast(GPS_TEST_MIN),
-                    modifier = Modifier.onGloballyPositioned { if (fileShown == null && searching && !inShot()) bottom = it.boundsInRoot().top.toInt() },
+                    modifier = Modifier.onGloballyPositioned { if (fileShown == null && placing == null && searching && !inShot()) bottom = it.boundsInRoot().top.toInt() },
                 )
             }
             PanelSlot(fileShown == null && !cellsOpen && !searching && gpsTest, panelPlace) {
@@ -888,17 +1121,18 @@ internal fun ModemMapPage(
                     )
                 }
             }
-            val plain = fileShown == null && !cellsOpen && !gpsTest && !searching
+            val plain = fileShown == null && placing == null && !cellsOpen && !gpsTest && !searching
             var legendAt by remember { mutableStateOf(0f to 0f) }
             var buttonsAt by remember { mutableStateOf(0f to 0f) }
-            val legendCovered by remember(replayStash) { derivedStateOf { replayStash.covers(-1, legendAt.first, legendAt.second) } }
-            val buttonsCovered by remember(replayStash) { derivedStateOf { replayStash.covers(1, buttonsAt.first, buttonsAt.second) } }
+            // Beside the pages, the window's left edge is theirs.
+            val legendCovered by remember(tabs, embedded) { derivedStateOf { !embedded && tabs.any { it.covers(-1, legendAt.first, legendAt.second) } } }
+            val buttonsCovered by remember(tabs) { derivedStateOf { tabs.any { it.covers(1, buttonsAt.first, buttonsAt.second) } } }
             val legendAside = animateDpAsState(if (legendCovered) TAB_WIDTH else 0.dp, TAB_ASIDE, label = "legend aside")
             val buttonsAside = animateDpAsState(if (buttonsCovered) TAB_WIDTH else 0.dp, TAB_ASIDE, label = "buttons aside")
             androidx.compose.animation.AnimatedVisibility(
                 plain,
                 Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = overBar + 8.dp)
-                    .offset { IntOffset(legendAside.value.roundToPx(), -barsLift - lift()) }
+                    .offset { IntOffset(legendAside.value.roundToPx(), -barsLift - (lift() * legendOver.value).roundToInt() - if (embedded && pageLeft < barEnd()) DOTS_ROOM.roundToPx() else 0) }
                     .then(dropped)
                     .onGloballyPositioned { coordinates -> if (!inShot()) legendAt = coordinates.boundsInRoot().let { it.top to it.bottom } },
                 enter = androidx.compose.animation.fadeIn(tween(PANEL_IN_MS)),
@@ -918,7 +1152,7 @@ internal fun ModemMapPage(
             androidx.compose.animation.AnimatedVisibility(
                 plain,
                 Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = overBar + 8.dp)
-                    .offset { IntOffset(-buttonsAside.value.roundToPx(), -barsLift - lift()) }
+                    .offset { IntOffset(-buttonsAside.value.roundToPx(), -barsLift - (lift() * buttonsOver.value).roundToInt()) }
                     .then(dropped)
                     .onGloballyPositioned { coordinates -> if (!inShot()) buttonsAt = coordinates.boundsInRoot().let { it.top to it.bottom } },
                 enter = androidx.compose.animation.fadeIn(tween(PANEL_IN_MS)),
@@ -930,6 +1164,7 @@ internal fun ModemMapPage(
                 if (zoomOf != null && mapButtons < 1f) IndoorZoom(zoomOf, Modifier.graphicsLayer { alpha = 1f - mapButtons })
                 if (mapButtons > 0f) Column(Modifier.graphicsLayer { alpha = mapButtons }, horizontalAlignment = Alignment.End) {
                     if (searchable) FileSearchButton(fileSearch::show, Modifier.padding(bottom = 6.dp))
+                    MapMarkButton(session != null && cursor?.log == null && car == null, services, onMarks = { marksOpen = true })
                     com.efira.app.ui.main.MapControls(
                         bearing = { bearing },
                         pitch = { pitch },
@@ -948,32 +1183,6 @@ internal fun ModemMapPage(
                 }
             }
 
-            Column(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 12.dp)
-                    .padding(bottom = overBar)
-                    // Not the shot's own layout (ui/shot)
-                    .onSizeChanged {
-                        barsNow = it.height
-                        if (!inShot()) barsHeight = it.height
-                    }
-                    .then(com.efira.app.ui.shot.droppedInShot(barsDrop)),
-            ) {
-                // Indoor's bar takes its room at once, so the plan is fitted above it from the first frame.
-                val barOf = indoorUi ?: lastIndoorUi[0]
-                androidx.compose.animation.AnimatedVisibility(
-                    planOn && indoorUi != null && indoorUi.barShown,
-                    enter = androidx.compose.animation.fadeIn(tween(PLAN_IN_MS)) +
-                        androidx.compose.animation.slideInVertically(tween(PLAN_IN_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { it / 4 },
-                    exit = androidx.compose.animation.fadeOut(tween(PLAN_OUT_MS)) +
-                        androidx.compose.animation.slideOutVertically(tween(PLAN_OUT_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { it / 4 },
-                ) {
-                    if (barOf != null) IndoorBar(barOf, Modifier.padding(top = 8.dp))
-                }
-                bars({ top.toFloat() }, { barsHeight.toFloat() })
-            }
-
             // Clamped: the title may not be laid out yet when panels return to a map that came up bare (Car mode).
             val menuTop = (with(density) { (titleBottom - pageTop).toDp() } + 4.dp).coerceAtLeast(0.dp)
             MoreMenu(layersOpen, menuTop, { layersOpen = false }, endRoom = { head.mapCardRoom }) {
@@ -987,7 +1196,8 @@ internal fun ModemMapPage(
                         MenuSeparator()
                         MenuToggle(stringResource(R.string.modem_map_handover_marks), handovers) { settings.modemMapHandovers.set(!handovers) }
                         MenuToggle(stringResource(R.string.modem_map_motion), motionShown) { settings.modemMapMotion.set(!motionShown) }
-                        MenuToggle(stringResource(R.string.modem_map_nsa_leg), nsaLeg) { settings.modemMapNsaLeg.set(!nsaLeg) }
+                        MenuToggle(stringResource(R.string.modem_map_nr_only), nrOnly) { settings.modemMapNrOnly.set(!nrOnly) }
+                        MenuToggle(stringResource(R.string.modem_map_nsa_leg), nsaLeg, enabled = !nrOnly) { settings.modemMapNsaLeg.set(!nsaChoice) }
                         LabelsRow(values, speedDown, speedUp, settings)
                         MenuSeparator()
                         FilesMenuSection(cellFiles, fileActions)
@@ -1044,6 +1254,13 @@ internal fun ModemMapPage(
                 }
             }
             }
+            val lastMarksSession = remember { arrayOfNulls<ModemSession>(1) }
+            if (session != null) lastMarksSession[0] = session
+            LaunchedEffect(session == null) { if (session == null) marksOpen = false }
+            val marksSession = session ?: lastMarksSession[0]
+            if (marksSession != null) {
+                MarksSheet(marksOpen && session != null, marksSession, cursor?.at, live = cursor?.log == null, services, onDismiss = { marksOpen = false })
+            }
         }
     }
 }
@@ -1054,6 +1271,10 @@ private const val PLAN_OUT_MS = 220
 
 /** Bare-mode fade, ms. */
 private const val CHROME_MS = 180
+
+/** The map's move to a place tapped while a site is put in its place, ms; and how near it starts. */
+private const val PLACE_TAP_MS = 260
+private const val PLACE_ZOOM = 17.0
 
 /** Panel enter and exit, ms. */
 private const val PANEL_IN_MS = 240
@@ -1082,6 +1303,7 @@ private data class MapTitle(
     val aggregation: String?,
     val network: String,
     val voice: String?,
+    val satellite: Boolean,
     val slots: List<Int>,
     val picked: Int,
     val onSim: (Int) -> Unit,
@@ -1098,6 +1320,7 @@ private fun MapTitleBar(
     gpsOpen: Boolean,
     layersOpen: Boolean,
     onTitle: () -> Unit,
+    onLogs: () -> Unit,
     onGps: () -> Unit,
     onLayers: () -> Unit,
 ) {
@@ -1123,7 +1346,10 @@ private fun MapTitleBar(
                     pop()
                 }
             }
-            Text(text, Modifier.titleMode(), style = TITLE_MODE, color = colors.foreground, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            Row(Modifier.titleMode(), verticalAlignment = Alignment.CenterVertically) {
+                SatelliteMark(title.satellite, 14.dp)
+                Text(text, Modifier.weight(1f, fill = false), style = TITLE_MODE, color = colors.foreground, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            }
             Row(Modifier.titleSide(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 SubtitleWithVoice(title.network, title.voice, TITLE_NETWORK, colors.mutedForeground, Modifier.weight(1f, fill = false))
                 // 12 dp keeps the network line at its 12 sp height.
@@ -1132,7 +1358,8 @@ private fun MapTitleBar(
         }
         // While the head moves to or from the page, its buttons leave before these come.
         Row(Modifier.titleSide(), verticalAlignment = Alignment.CenterVertically) {
-            SimSlotSwitch(title.slots, title.picked, title.onSim, Modifier.padding(start = 4.dp, end = 2.dp))
+            SimSlotSwitch(title.slots, title.picked, title.onSim, Modifier.padding(start = 4.dp, end = 2.dp), icon = false)
+            TitleBarButton(R.drawable.ic_folder, stringResource(R.string.modem_logs), onLogs, size = MAP_BUTTON)
             // Width and opacity change in layout and draw; no content lambda, whose captures could miss an update here.
             val lockShown = androidx.compose.animation.core.animateFloatAsState(
                 if (title.lockTap != null) 1f else 0f, tween(LOCK_MS, easing = HEAD_EASE), label = "map-lock",
@@ -1163,8 +1390,25 @@ private fun MapTitleBar(
     }
 }
 
-/** 36 dp, not the modem pages' 40, so the mode with its aggregation ("NR-NSA 3+3CA") fits on a 393 dp phone. */
+/**
+ * 36 dp, not the modem pages' 40, and a SIM switch without its icon, so the mode with its aggregation ("NR-NSA 3+3CA")
+ * fits on a 393 dp phone beside two SIMs, the lock and three buttons.
+ */
 private val MAP_BUTTON = 36.dp
+
+/** How much higher the legend stands beside the modem pages where their dots, over the floating bar, reach under it. */
+private val DOTS_ROOM = 18.dp
+
+/** What the map's buttons take at the page's end, with the gap to a bar. */
+private val BUTTONS_ROOM = 56.dp
+
+/** [over] as a factor, 0 to 1, that moves. */
+@Composable
+private fun overBarsBy(over: () -> Boolean): androidx.compose.runtime.State<Float> {
+    val now by androidx.compose.runtime.rememberUpdatedState(over)
+    val reached by remember { derivedStateOf { now() } }
+    return androidx.compose.animation.core.animateFloatAsState(if (reached) 1f else 0f, tween(PANEL_IN_MS), label = "over the bars")
+}
 
 /** The hold lock coming or going as a log opens or closes. */
 private const val LOCK_MS = 200
@@ -1374,32 +1618,35 @@ private fun legendNumber(value: Double): String {
     return text.replace('-', '−')
 }
 
-/** A file site's key: file ID and site index. */
-private fun fileKey(file: com.efira.app.modem.FileMatch): String = "${file.fileId}:${file.siteIndex}"
+/** A file's mast, all its sites as one key. */
+private fun mastKey(file: com.efira.app.modem.FileMatch): String = "${file.fileId}:${file.site.mast.index}"
 
-private class Glow(val lon: Double, val lat: Double, val operator: String, val key: String)
+private class Glow(val lon: Double, val lat: Double, val color: String, val key: String)
 
-/** GeoJSON for the served sites' glow: `o` the network, `n` 1 for the one serving now. */
+/** GeoJSON for the served sites' glow: `c` the colour, `n` 1 for the one serving now. */
 private fun servedJson(glows: List<Glow>, serving: String?): String {
     if (glows.isEmpty()) return MapEngine.EMPTY
     val out = StringBuilder("""{"type":"FeatureCollection","features":[""")
     glows.forEachIndexed { index, glow ->
         if (index > 0) out.append(',')
         out.append("""{"type":"Feature","geometry":{"type":"Point","coordinates":[""").append(glow.lon).append(',').append(glow.lat)
-        out.append("""]},"properties":{"o":"""").append(glow.operator).append("""","n":""").append(if (glow.key == serving) 1 else 0).append("}}")
+        out.append("""]},"properties":{"c":"""").append(glow.color).append("""","n":""").append(if (glow.key == serving) 1 else 0).append("}}")
     }
     return out.append("]}").toString()
 }
 
 @Composable
-private fun MenuToggle(title: String, checked: Boolean, onClick: () -> Unit) {
+private fun MenuToggle(title: String, checked: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    val shade by androidx.compose.animation.core.animateFloatAsState(if (enabled) 1f else 0.4f, tween(150), label = "menu-toggle")
     Row(
-        Modifier.fillMaxWidth().height(44.dp).pressable(onClick, shape = RoundedCornerShape(6.dp), pressedScale = 0.99f).padding(horizontal = 8.dp),
+        Modifier.fillMaxWidth().height(44.dp).pressable(onClick, enabled = enabled, shape = RoundedCornerShape(6.dp), pressedScale = 0.99f)
+            .graphicsLayer { alpha = shade }.padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(title, style = AppType.sm, color = appColors.foreground, maxLines = 1, modifier = Modifier.weight(1f))
-        com.efira.app.ui.settings.AppSwitch(checked, onToggle = onClick)
+        // The row fades as a whole (the switch's own disabled look would jump and dim it twice).
+        com.efira.app.ui.settings.AppSwitch(checked, onToggle = onClick.takeIf { enabled })
     }
 }
 
@@ -1524,13 +1771,27 @@ private const val RETRY_MS = 30_000L
 
 /**
  * Names one SIM's track cells as the page does, at the reading where each first served. Unpacking those readings is the
- * slow part (minutes of log per cell), so each cell is resolved once, after the track is drawn; unnamed ones are
- * retried after [RETRY_MS] in case a file is turned on. [name] runs off the main thread; [known] is thread-safe.
+ * slow part (minutes of log per cell), so each cell is read once, after the track is drawn, and matched again as the files
+ * change ([match]); one whose reading named none is read again after [RETRY_MS]. [name] and [match] run off the main
+ * thread; [known] is thread-safe.
  */
 private class CellNaming {
     private val named = HashMap<Long, com.efira.app.modem.ResolvedCell>()
     private val read = HashMap<Long, com.efira.app.modem.ResolvedCell>()
     private val missed = HashMap<Long, Long>()
+
+    /** Where the phone was when each first served. */
+    private val places = HashMap<Long, com.efira.app.modem.LatLon>()
+
+    /** Names the cells read so far by [files], which have changed: a site may be gone, or stand elsewhere by now. */
+    fun match(files: FileCellIndex) = synchronized(this) {
+        for ((id, was) in read.entries.map { it.key to it.value }) {
+            val file = files.resolve(was.cell, FileCellIndex.networkOf(was.cell.mcc, was.cell.mnc), places[id])
+            val now = com.efira.app.modem.ResolvedCell(was.cell, file?.cell?.azimuth?.takeIf { it >= 0 }?.let { com.efira.app.modem.Azimuth(it, estimated = false) }, file)
+            read[id] = now
+            if (file != null) named[id] = now else named -= id
+        }
+    }
 
     /** Cells resolved so far: those a file names, and all that were read. */
     fun known(): Pair<Map<Long, com.efira.app.modem.ResolvedCell>, Map<Long, com.efira.app.modem.ResolvedCell>> =
@@ -1573,6 +1834,7 @@ private class CellNaming {
             val serving = modem.named(reading, place, files = !session.meta.anonymous).sims.firstOrNull { it.sim.slot == slot }?.primary
             synchronized(this) {
                 if (serving != null) read[cell] = serving
+                if (place != null) places[cell] = place
                 if (serving != null && serving.file != null) named[cell] = serving else missed[cell] = now
             }
         }
@@ -1607,3 +1869,7 @@ private val GPS_TEST_MIN = 220.dp
 
 /** The legend lists this many newest cells; the rest are counted. */
 private const val MAX_CELLS = 6
+
+/** A tapped dot nearer than this to the head card or the panels below is moved into the free part, in this time. */
+private val DOT_CLEAR = 24.dp
+private const val DOT_INTO_VIEW_MS = 320

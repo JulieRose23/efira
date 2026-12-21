@@ -212,11 +212,14 @@ static void rtp_log(uint64_t stamp, const uint8_t *p, int n) {
  * jitter, u32 LSR, u32 DLSR) plus u16 "Rdtrip Time": the round trip the modem derived from LSR and DLSR when the
  * block reports on its own stream; 30 bytes per block up to v10, 26 from v11. Half the last nonzero round trip is the
  * call's latency, ms. The X105's packets had no block, or one without an LSR yet (the network had no sender report
- * from the phone yet), so no round trip. Versions 15–17 not seen. */
+ * from the phone yet), so no round trip. Versions 15–17 and 19 not seen; laid out as 14. */
 #define RTCP_LOG 0x156A
-#define RTCP_LAST_VERSION 18
+#define RTCP_LAST_VERSION 19
 #define RTCP_BLOCK 26
 static int rtcp_rtt[SIMS];            /* last round trip a block reported during the call, ms; 0: none */
+static int rtcp_seen_win[SIMS];       /* an 0x156A arrived in the current window */
+static int rtcp_quiet[SIMS];          /* windows without 0x156A while 0x1568 RTP is not live */
+static int rtcp_live[SIMS];           /* RTCP is active on its own (without live 0x1568) */
 static long rtcp_logs, rtcp_other;    /* 0x156A logs read; of an unknown version, or too short */
 static int rtcp_other_version;
 
@@ -239,6 +242,8 @@ static void rtcp_log(const uint8_t *p, int n) {
         return;
     }
     rtcp_logs++;
+    rtcp_seen_win[sim] = 1;
+    if (version >= 4 && (p[1] >> 3) >= 1 && (p[1] >> 3) <= 3) rtp_rat[sim] = p[1] >> 3;
     int count;
     int at = rtcp_blocks(p, n, &count);
     const int stride = version <= 10 ? 30 : RTCP_BLOCK;
@@ -278,6 +283,72 @@ static void rohc_log(int up, const uint8_t *p, int n) {
     r->whole += whole;
 }
 
+/* ── Vocoder headers (0x1914/0x1915, 0x7143/0x7144), RTP loss (0x1569) ───────────────────────────────────────────
+ * Never stores speech audio, VSID or SSRC. */
+struct vocoder_state {
+    int seen, quiet, has_mvs, has_rate, has_hdr;
+    uint32_t net_id, media_id;
+    int ul, drop_cnt, frame_hdr, umts_rate;
+    long frames, drops, umts_frames, umts_bfi;
+};
+struct rtp_loss_state {
+    int seen, quiet, has_codec, has_type, has_totals;
+    int codec, loss_type;
+    long lost, frames;
+    uint32_t total_lost, total_pkts;
+};
+static struct vocoder_state vocoder_s[SIMS];
+static struct rtp_loss_state rtp_loss_s[SIMS];
+
+static void vocoder_log(int ul, const uint8_t *p, int n) {
+    if (n < 55 || le32(p + 10) != 0x131E1u || le16(p) < 55) return;
+    struct vocoder_state *v = &vocoder_s[sim];
+    v->seen = v->has_mvs = v->has_hdr = 1;
+    v->quiet = 0;
+    v->ul = ul;
+    v->net_id = le32(p + 28);
+    v->drop_cnt = (int)le16(p + 32);
+    v->media_id = le32(p + 48);
+    v->frame_hdr = p[54];
+    v->frames++;
+    v->drops += v->drop_cnt;
+}
+
+static void umts_vocoder_log(int rx, const uint8_t *p, int n) {
+    if (n < 3) return;
+    struct vocoder_state *v = &vocoder_s[sim];
+    v->seen = 1;
+    v->quiet = 0;
+    v->umts_frames++;
+    if (p[0] == 3) {
+        v->umts_rate = p[1];
+        v->has_rate = 1;
+    } else if (rx && p[0] == 4 && ((p[1] >> 1) & 1)) {
+        v->umts_bfi++;
+    }
+}
+
+static void rtp_loss_log(const uint8_t *p, int n) {
+    if (n < 11 || p[0] < 4 || p[0] > 14) return;
+    int v = p[0], required = v == 4 ? 11 : v <= 6 ? 12 : v == 7 ? 16 : 20;
+    if (n < required) return;
+    struct rtp_loss_state *l = &rtp_loss_s[sim];
+    /* The loss count grew by a byte in v5. Cumulative totals arrived in v7 and doubled in width in v8. */
+    l->lost += v == 4 ? p[1] : le16(p + 1);
+    int codec = v == 4 ? 8 : 9;
+    l->codec = p[codec];
+    l->loss_type = p[codec + 1];
+    l->frames += p[codec + 2];
+    l->has_codec = l->has_type = 1;
+    l->has_totals = v >= 7;
+    if (l->has_totals) {
+        l->total_lost = v == 7 ? le16(p + 12) : le32(p + 12);
+        l->total_pkts = v == 7 ? le16(p + 14) : le32(p + 16);
+    }
+    l->seen = 1;
+    l->quiet = 0;
+}
+
 /* Writes the SIM's streams into its "stats" answer, as DiagStats.rtp reads them. "rtp_down" and "rtp_up" are
  * [span ms, packets, payload bytes, lost, last payload size, payload type (-1: unknown), jitter ms, clock Hz, packets
  * since the stream began, lost since, null, null, SSRC]; "speech" [received, sent] names the codec and rate
@@ -307,8 +378,21 @@ static size_t rtp_put(char *out, size_t cap, long ms) {
     }
     /* The call is over: its bandwidth and round trip must not carry into the next call, whose events precede its
      * first packet. */
-    if (rtp_live[sim] && !live) evs_band_params[sim] = evs_band_init[sim] = rtcp_rtt[sim] = rtp_rat[sim] = 0;
+    if (rtp_live[sim] && !live) {
+        evs_band_params[sim] = evs_band_init[sim] = rtcp_rtt[sim] = rtp_rat[sim] = 0;
+        rtcp_live[sim] = rtcp_quiet[sim] = rtcp_seen_win[sim] = 0;
+    }
     rtp_live[sim] = live;
+    if (live) {
+        rtcp_live[sim] = rtcp_quiet[sim] = rtcp_seen_win[sim] = 0;
+    } else if (rtcp_seen_win[sim]) {
+        rtcp_live[sim] = 1;
+        rtcp_quiet[sim] = 0;
+        rtcp_seen_win[sim] = 0;
+    } else if (rtcp_live[sim] && ++rtcp_quiet[sim] > 5) {
+        rtcp_live[sim] = rtcp_quiet[sim] = rtcp_rtt[sim] = rtp_rat[sim] = 0;
+    }
+    const int call_live = live || rtcp_live[sim];
     if (names[0] || names[1]) {
         RPUT(",\"speech\":[");
         for (int i = 0; i < 2; i++) {
@@ -317,8 +401,8 @@ static size_t rtp_put(char *out, size_t cap, long ms) {
         }
         RPUT("]");
     }
-    if (live && rtcp_rtt[sim]) RPUT(",\"rtt\":%d", rtcp_rtt[sim]);
-    if (live && rtp_rat[sim]) RPUT(",\"rtp_rat\":%d", rtp_rat[sim]);
+    if (call_live && rtcp_rtt[sim]) RPUT(",\"rtt\":%d", rtcp_rtt[sim]);
+    if (call_live && rtp_rat[sim]) RPUT(",\"rtp_rat\":%d", rtp_rat[sim]);
     int rates = 0;
     for (int up = 0; up < 2; up++) {
         struct rohc_dir *r = &rohc_s[sim][up];
@@ -335,6 +419,39 @@ static size_t rtp_put(char *out, size_t cap, long ms) {
             else RPUT("%snull", up ? "," : "");
         }
         RPUT("]");
+    }
+    struct rtp_loss_state *l = &rtp_loss_s[sim];
+    if (l->seen) {
+        if (l->quiet <= 3) {
+            RPUT(",\"rtp_loss\":{\"lost\":%ld", l->lost);
+            if (l->has_codec) RPUT(",\"codec\":%d", l->codec);
+            if (l->has_type) RPUT(",\"type\":%d,\"frames\":%ld", l->loss_type, l->frames);
+            if (l->has_totals) RPUT(",\"total_lost\":%u,\"total_pkts\":%u", l->total_lost, l->total_pkts);
+            RPUT("}");
+            l->lost = 0;
+            l->frames = 0;
+            l->quiet++;
+        } else {
+            memset(l, 0, sizeof *l);
+        }
+    }
+    struct vocoder_state *v = &vocoder_s[sim];
+    if (v->seen) {
+        if (v->quiet <= 3) {
+            RPUT(",\"vocoder\":{\"frames\":%ld,\"drops\":%ld", v->frames, v->drops);
+            if (v->has_mvs) RPUT(",\"dir\":%d,\"net_id\":%u,\"media_id\":%u,\"drop_cnt\":%d", v->ul, v->net_id, v->media_id, v->drop_cnt);
+            if (v->has_hdr) RPUT(",\"frame_hdr\":%d", v->frame_hdr);
+            if (v->umts_frames) RPUT(",\"umts_frames\":%ld,\"umts_bfi\":%ld", v->umts_frames, v->umts_bfi);
+            if (v->has_rate) RPUT(",\"rate\":%d", v->umts_rate);
+            RPUT("}");
+            v->frames = 0;
+            v->drops = 0;
+            v->umts_frames = 0;
+            v->umts_bfi = 0;
+            v->quiet++;
+        } else {
+            memset(v, 0, sizeof *v);
+        }
     }
     if (rtp_logs || rtp_other) RPUT(",\"rtp_logs\":[%ld,%ld,%d]", rtp_logs, rtp_other, rtp_other_version);
     if (rtcp_logs || rtcp_other) RPUT(",\"rtcp_logs\":[%ld,%ld,%d]", rtcp_logs, rtcp_other, rtcp_other_version);

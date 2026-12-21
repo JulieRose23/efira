@@ -244,8 +244,28 @@ class QcNrRachTest {
         assertEquals(1, nine.result)
         assertFalse(nine.answered)
         assertNull(nine.timingAdvance)
-        // Before 2.3 the header is elsewhere: no fields.
-        assertNull((RachLogs.parse(3, 0, 1, 0xB88A, payload(2, 1, 104, bytes = mapOf(23 to 3), words = mapOf(64 to 5))) as NrRachTry).counter)
+        // 1.1 to 2.2: the 2.x head, Msg1's part from byte 24 (no subcarrier spacings before it), Msg2's from 56.
+        val early = RachLogs.parse(
+            3, 0, 1, 0xB88A,
+            payload(
+                2, 1, 104, bytes = mapOf(18 to 4, 23 to 3, 29 to 158, 31 to 22),
+                words = mapOf(16 to 1, 24 to moment(300, 1), 34 to 129, 38 to 15, 56 to moment(301, 5), 62 to 0x4321, 64 to 9),
+            ),
+        ) as NrRachTry
+        assertEquals(1, early.counter)
+        assertEquals(4, early.ssb)
+        assertEquals(true, early.contentionFree)
+        assertTrue(early.answered)
+        assertEquals(158, early.prachConfig)
+        assertEquals(22, early.preamble)
+        assertEquals(129, early.root)
+        assertEquals(15, early.raRnti)
+        assertEquals(RadioTick(300, 1), early.sentAt)
+        assertEquals(RadioTick(301, 5), early.answeredAt)
+        assertEquals(0x4321, early.temporaryRnti)
+        assertEquals(9, early.timingAdvance)
+        // Unknown versions keep fields null rather than reading wrong offsets.
+        assertNull((RachLogs.parse(3, 0, 1, 0xB88A, payload(1, 5, 104, bytes = mapOf(23 to 3), words = mapOf(64 to 5))) as NrRachTry).counter)
     }
 
     @Test

@@ -150,7 +150,7 @@ private fun GlassModalSheetBody(visible: Boolean, onDismiss: () -> Unit, cornerR
                     shadow = 8.dp,
                 ) {
                     Box {
-                        Column(Modifier.padding(top = if (gripOverContent) 0.dp else 14.dp, bottom = bottomInset)) { content() }
+                        Column(Modifier.clearOfSides().padding(top = if (gripOverContent) 0.dp else 14.dp, bottom = bottomInset)) { content() }
                         // Grip handle over the top edge, without pushing content down.
                         Box(Modifier.align(Alignment.TopCenter).padding(top = 4.dp).width(36.dp).height(4.dp).background(colors.mutedForeground.copy(alpha = 0.3f), RoundedCornerShape(2.dp)))
                     }

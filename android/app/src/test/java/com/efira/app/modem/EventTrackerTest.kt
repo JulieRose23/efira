@@ -136,6 +136,16 @@ class EventTrackerTest {
         )
         // Most messages are no event.
         assertTrue(titles(nas(L3.LTE_EMM_IN, 0x07, 0x61), nas(L3.LTE_EMM_OUT, 0x07, 0x43)).isEmpty())
+        // A modem that passes a whole integrity-only PDU (MediaTek): the Extended Service Request's service type
+        // follows the 6-byte security header.
+        val esr = L3.lteNasMessage(++number, 5_000, 1, bytes("171122334405074c00"), uplink = true, esm = false)!!
+        assertEquals("Extended Service Request", esr.name)
+        assertEquals(listOf("Extended_Service_Request", "Outgoing_Call_Attempt"), titles(esr))
+        // A message logged protected and plain (Qualcomm, Shannon) is one row (QcDecode with a stream): one event.
+        val stream = com.efira.app.modem.qc.L3Stream()
+        fun logged(code: Int, hex: String) = com.efira.app.modem.qc.QcDecode.log(com.efira.app.modem.qc.QcLogRaw(++number, 6_000 + number, 1, code, bytes("01090500$hex")), stream)
+        val tau = "0748010bf600f11000010123456789"
+        assertEquals(listOf("TAU_Attempt"), listOfNotNull(logged(L3.LTE_EMM_OUT, tau), logged(L3.LTE_EMM_PROT_OUT, "171122334405$tau")).flatMap(tracker::on).map { it.title })
     }
 
     @Test
@@ -157,5 +167,16 @@ class EventTrackerTest {
         assertEquals(listOf("LTE_CA_Activation", "LTE_SCell_Added"), ModemEvents.between(on72, aggregated, 1).map { it.title })
         assertEquals(listOf("LTE_CA_Deactivation", "LTE_SCell_Removed"), ModemEvents.between(aggregated, on72, 1).map { it.title })
         assertTrue(ModemEvents.between(on72, on72, 1).isEmpty())
+    }
+
+    @Test
+    fun anIdentityThatComesLaterIsNoChangeOfCell() {
+        fun on(id: Long?, pci: Int = 72) =
+            SimRadio(1, 0, "", NetworkMode.LTE, listOf(RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = pci, arfcn = 1600, cellId = id)))
+        fun titles(before: SimRadio, now: SimRadio) = ModemEvents.between(before, now, 1, connected = false).map { it.title }
+        assertTrue(titles(on(null), on(256)).isEmpty())
+        assertTrue(titles(on(256), on(null)).isEmpty())
+        assertEquals(listOf("LTE_Cell_Reselection"), titles(on(256), on(null, pci = 80)))
+        assertEquals("another cell with the same PCI", listOf("LTE_Cell_Reselection"), titles(on(256), on(257)))
     }
 }

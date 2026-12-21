@@ -99,4 +99,33 @@ class PageOrderTest {
         )
         assertEquals(defaultPages(SourceKind.SHIZUKU, PageSet.PLAIN), defaultPages(SourceKind.ANDROID, PageSet.PLAIN))
     }
+
+    @Test
+    fun cdmaAndEvdoPillsOnlyOnceMet() {
+        fun pills(onScreen: PageSet, picked: PageSet? = null, orders: PageOrders = PageOrders.NONE) =
+            PageSet.MODES.filter { pillShown(it, onScreen, picked, orders) }
+        assertEquals(listOf(PageSet.NSA, PageSet.SA, PageSet.LTE, PageSet.UMTS, PageSet.GSM), pills(PageSet.LTE))
+        assertEquals(listOf(PageSet.NSA, PageSet.SA, PageSet.LTE, PageSet.UMTS, PageSet.CDMA, PageSet.GSM), pills(PageSet.CDMA))
+        assertEquals(listOf(PageSet.NSA, PageSet.SA, PageSet.LTE, PageSet.UMTS, PageSet.EVDO, PageSet.GSM), pills(PageSet.LTE, picked = PageSet.EVDO))
+        // Reordered while on 1xEV: kept on offer.
+        val saved = PageOrders.parse("evdo=graph,data")
+        assertEquals(listOf(PageSet.NSA, PageSet.SA, PageSet.LTE, PageSet.UMTS, PageSet.EVDO, PageSet.GSM), pills(PageSet.LTE, orders = saved))
+        // An order of the removed TD-SCDMA set is dropped.
+        assertEquals(PageOrders.NONE, PageOrders.parse("tdscdma=graph,data"))
+    }
+
+    @Test
+    fun cdmaAndEvdoTitlesAreTheirNames() {
+        val qc = SourceKind.QUALCOMM
+        assertEquals("CDMA", PageSet.CDMA.label)
+        assertEquals("1xEV", PageSet.EVDO.label)
+        assertEquals("1xRTT Data", pageTitle(ModemPage.DATA, PageSet.CDMA, qc))
+        assertEquals("1xEV Data", pageTitle(ModemPage.DATA, PageSet.EVDO, qc))
+        assertEquals("CDMA Dedicated Mode", pageTitle(ModemPage.DEDICATED, PageSet.CDMA, qc))
+        assertEquals("1xEV Dedicated Mode", pageTitle(ModemPage.DEDICATED, PageSet.EVDO, qc))
+        assertEquals("1xEV Cell Graphing", pageTitle(ModemPage.GRAPH, PageSet.EVDO, qc))
+        assertEquals("CDMA Cell Configurations", pageTitle(ModemPage.CONFIG, PageSet.CDMA, qc))
+        assertEquals("CDMA", com.efira.app.modem.Rat.CDMA.label)
+        assertEquals("1xEV", com.efira.app.modem.Rat.EVDO.label)
+    }
 }

@@ -30,7 +30,6 @@
     <string name="shizuku_modem_only">Only the modem\'s own commands can do this, and this phone doesn\'t pass them without root.</string>
     <string name="shizuku_restarted_unknown">The phone has restarted since this was set, and its radio doesn\'t say what still applies.</string>
     <string name="shizuku_mtk_main_only">Without root, this MediaTek modem can be forced only on SIM %1$d (the main one).</string>
-    <string name="shizuku_mtk_sim_other">SIM %1$d is read through Shizuku.</string>
     <string name="shizuku_mtk_no_request">Telephony has no MediaTek OEM request, so forcing without root isn\'t available.</string>
 
     <!-- %1$s: result of a change through Android telephony. -->
@@ -115,6 +114,34 @@
     <string name="shizuku_samsung_mode_refused">Samsung\'s telephony did not take that 5G mode.</string>
     <string name="shizuku_samsung_menu_denied">Samsung lets only its own apps open the band menu.</string>
     <string name="shizuku_samsung_menu_missing">The Samsung band menu was not found on this phone.</string>
+    <string name="shizuku_samsung_sm_title">Samsung ServiceMode</string>
+    <string name="shizuku_samsung_sm_hint">Without root, via Shizuku: reads 2G, 4G and 5G cells from *#0011# while it stays open · Not tested</string>
+    <string name="shizuku_samsung_sm_subtitle">Background virtual window (*#0011#)</string>
+    <string name="shizuku_samsung_sm_sim">SIM in ServiceMode</string>
+    <string name="shizuku_samsung_sm_sim_hint">Only one SIM reports at a time in *#0011#.</string>
+    <string name="shizuku_samsung_sm_sim_n">SIM %1$d</string>
+    <string name="shizuku_samsung_sm_guide">Dial *#0011# once and leave it in Recents. Tap Start: Efira moves it to a hidden window, chooses the SIM below and keeps it open while you use other apps. Pauses while the phone is locked.</string>
+    <string name="shizuku_samsung_sm_dial">Open dialer (*#0011#)</string>
+    <string name="shizuku_samsung_sm_start">Start background window</string>
+    <string name="shizuku_samsung_sm_starting">Starting…</string>
+    <string name="shizuku_samsung_sm_stop">Stop background window</string>
+    <string name="shizuku_samsung_sm_off">Off</string>
+    <string name="shizuku_samsung_sm_active">Reading · SIM %1$d</string>
+    <string name="shizuku_samsung_sm_on_screen">Reading · SIM %1$d · on screen</string>
+    <string name="shizuku_samsung_sm_on_screen_any">Reading · on screen</string>
+    <string name="shizuku_samsung_sm_no_readings">No readings</string>
+    <string name="shizuku_samsung_sm_why_silent">*#0011# is open but sends nothing.</string>
+    <string name="shizuku_samsung_sm_why_menu">*#0011# shows its menu: Efira could not choose SIM %1$d.</string>
+    <string name="shizuku_samsung_sm_why_no_row">SIM %1$d is not in the *#0011# menu.</string>
+    <string name="shizuku_samsung_sm_why_dump">Efira could not read the *#0011# menu.</string>
+    <string name="shizuku_samsung_sm_why_unread">This *#0011# screen is not read yet.</string>
+    <string name="shizuku_samsung_sm_why_other_sim">*#0011# shows the other SIM.</string>
+    <string name="shizuku_samsung_sm_why_no_match">*#0011# shows a cell SIM %1$d is not on.</string>
+    <string name="shizuku_samsung_sm_why_closed">*#0011# was closed or moved back to the screen. Tap Start again.</string>
+    <string name="shizuku_samsung_sm_why_recents">*#0011# is not in Recents: dial it once, then tap Start.</string>
+    <string name="shizuku_samsung_sm_waiting">Waiting for unlock</string>
+    <string name="shizuku_samsung_sm_setup">Setup needed</string>
+    <string name="shizuku_samsung_sm_error">Error</string>
 
     <string name="shizuku_mtk_bands_off">The modem did not switch on %1$s.</string>
     <string name="shizuku_mtk_kept_off">On this network the modem keeps %1$s off even without a lock, so they\'re left out of the list.</string>

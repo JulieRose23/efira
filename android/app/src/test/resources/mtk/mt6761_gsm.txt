@@ -1,0 +1,10 @@
+# A Helio A22 registering and attaching in a GSM cell with EDGE: channel (#GLOBAL_ID) and message as the modem's records give
+# them. The cell's identity in System Information Type 3 is made up; messages with a phone's identity are left out.
+501 08061b123462f2200001c8010a156544b800004e0f2b2b
+501 08060080005847e55212a5383142db2b2b2b2b2b2b2b2b
+501 050607028004c71e01240980d0efa40fa8002b2b2b2b2b
+503 0a00
+503 7206
+504 7f
+200 48240b1502008c43f8040b2b2b2b2b2b2b2b2b2b2b2b2b
+201 40226bff8821ec01002b2b2b2b2b2b2b2b2b2b2b2b2b2b

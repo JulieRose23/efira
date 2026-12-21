@@ -39,24 +39,29 @@ internal data class IdFormats(
     val gsmLac: NumberFormat = NumberFormat.DECIMAL,
     val gsmCell: NumberFormat = NumberFormat.DECIMAL,
 ) {
-    /** The area code's name per RAT: TAC (LTE, NR), LAC (WCDMA, GSM). */
-    fun areaLabel(rat: Rat): String = if (rat == Rat.LTE || rat == Rat.NR) "TAC" else "LAC"
+    /** The area code's name per RAT: TAC (LTE, NR), NID (CDMA, 1xEV), LAC (WCDMA, GSM). */
+    fun areaLabel(rat: Rat): String = when (rat) {
+        Rat.LTE, Rat.NR -> "TAC"
+        Rat.CDMA, Rat.EVDO -> "NID"
+        else -> "LAC"
+    }
 
-    /** The cell's TAC (NR shares LTE's format) or LAC, in its RAT's format. */
+    /** The cell's TAC (NR shares LTE's format), LAC, or NID, in its RAT's format. */
     fun area(rat: Rat, value: Int): String = when (rat) {
         Rat.LTE, Rat.NR -> tac
         Rat.WCDMA -> wcdmaLac
-        Rat.GSM -> gsmLac
+        Rat.GSM, Rat.CDMA, Rat.EVDO -> gsmLac
     }.write(value.toLong())
 
-    /** The label for an LTE, WCDMA or GSM cell ID (NR's: [NciShow.title]). */
+    /** The label for an LTE, WCDMA, CDMA or GSM cell ID (NR's: [NciShow.title]). */
     fun cellLabel(rat: Rat): String = when (rat) {
         Rat.LTE -> if (lteCell.split) "eNB / Cell" else "Cell ID"
         Rat.WCDMA -> if (wcdmaCell.split) "RNC / Cell" else "CID"
+        Rat.CDMA, Rat.EVDO -> "BID"
         else -> "CID"
     }
 
-    /** An LTE (ECI), WCDMA (UC-Id) or GSM (CI) cell ID in its format; NR's goes by [NciShow]. */
+    /** An LTE (ECI), UTRAN (UC-Id), CDMA (BID) or GSM (CI) cell ID in its format; NR's goes by [NciShow]. */
     fun cell(rat: Rat, id: Long): String = when (rat) {
         Rat.LTE -> lteCell.write(id, LTE_CELL_BITS)
         Rat.WCDMA -> wcdmaCell.write(id, WCDMA_CELL_BITS)

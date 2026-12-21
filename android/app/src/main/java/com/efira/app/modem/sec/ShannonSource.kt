@@ -65,6 +65,9 @@ class ShannonSource(
      */
     private val umtsCarriers = HashMap<Int, Pair<Int?, Long>>()
 
+    /** The codec bandwidth of a call, on a Pixel ([ImsCodecLog]). */
+    private val imsCodec = if (ShannonNv.pixel) ImsCodecLog() else null
+
     /** Time of the last round. */
     private var lastRoundAt = 0L
 
@@ -150,7 +153,10 @@ class ShannonSource(
         val sims = ArrayList<SdmSimRaw>()
         // Items the modem sends without a SIM (radio 0: NR physical layer statistics and scheduler records) go to each
         // SIM; the decoder assigns them to the SIM the statistics name (SdmDecode.NR_DOWNLINK_SIM).
-        val shared = byRadio[0].orEmpty()
+        var shared = byRadio[0].orEmpty()
+        // The helper reports RTP for a few seconds past its last packet.
+        val media = listOf(3, 4).any { (shared[SdmRaw.key(0x83, it)]?.ageMs ?: Int.MAX_VALUE) < RTP_FRESH_MS }
+        imsCodec?.item(media, now)?.let { shared = shared + (SdmDecode.imsCodecKey to it) }
         // The modem's radio 1 is the first SIM slot.
         for (slot in shownSlots(cards.map { it.slot }, (0..1).filter { !byRadio[it + 1].isNullOrEmpty() })) {
             val card = cards.firstOrNull { it.slot == slot }
@@ -221,11 +227,14 @@ class ShannonSource(
         /** Minimum pause between readings, however long one took. */
         private const val MIN_GAP_MS = 50L
 
+        /** The helper sums RTP once a second. */
+        private const val RTP_FRESH_MS = 1_500
+
         /** The modem answers a new session within 0.5–0.8 s (Exynos 5123, Exynos 5400). */
         private const val FIRST_ANSWER_MS = 3_000L
 
         /** modemd/efira-sdmd.c's VERSION; bumped whenever what it requests from the modem or returns changes. */
-        const val HELPER_VERSION = "42"
+        const val HELPER_VERSION = "57"
 
         /**
          * SIM slots a reading includes: those the phone lists, once it lists any. A slot without a SIM (card removed,
@@ -249,6 +258,18 @@ class ShannonSource(
             }
             val board = (Build.HARDWARE + " " + Build.BOARD).lowercase()
             return board.contains("exynos") || board.startsWith("s5e") || board.contains("universal")
+        }
+
+        /**
+         * [likely] for the phone a log was written on, by its chip and modem firmware as the log names them
+         * (com.efira.app.modem.log.LogMeta: "Google Tensor G4" with "g5400c-…", "Samsung s5e9925"; a board name before
+         * Android 12). False where the log names no chip.
+         */
+        fun likely(chip: String?, baseband: String?): Boolean {
+            val named = chip?.trim()?.lowercase() ?: return false
+            if (named.startsWith("google")) return !com.efira.app.modem.mtk.MediatekSource.mediatekRadio("", baseband.orEmpty(), chip.trim().substringAfter(' '))
+            if (named.startsWith("samsung")) return true
+            return named.contains("exynos") || named.startsWith("s5e") || named.contains("universal")
         }
     }
 }

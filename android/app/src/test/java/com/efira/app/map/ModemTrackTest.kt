@@ -177,6 +177,29 @@ class ModemTrackTest {
     }
 
     @Test
+    fun nrOnlyDrawsReadingsWithNrAndKeepsEveryCell() {
+        // Plus a fix with no reading near it, which is a no-data dot only with every reading shown.
+        val places = walk(6) + Timed(20_000L, LatLon(50.45, 8.52))
+        fun reading(at: Long, cell: Long, rat: Rat, rsrp: Double?, nr: Double? = null) = Sample(
+            at = at, cellId = cell, rsrp = rsrp, rsrq = null, sinr = null, rssi = null, s1Rsrp = null, s1Sinr = null, s1Rssi = null,
+            pusch = null, down = null, up = null, rbs = null, mods = null, ulMods = null, ranks = null, nrRsrp = nr, rat = rat,
+        )
+        // LTE alone, NSA, NSA on the next cell, LTE alone again, SA, then UMTS.
+        val samples = listOf(
+            reading(0, 1L, Rat.LTE, -99.0), reading(1_000, 1L, Rat.LTE, -99.0, -110.0), reading(2_000, 2L, Rat.LTE, -90.0, -95.0),
+            reading(3_000, 3L, Rat.LTE, -85.0), reading(4_000, 4L, Rat.NR, -80.0), reading(5_000, 5L, Rat.WCDMA, -70.0),
+        )
+        assertEquals(7, ModemTrack.build(places, samples, TrackMetric.RSRP, level, grey).size)
+        val view = ModemTrack.build(places, samples, TrackMetric.RSRP, level, grey, nrOnly = true)
+        assertEquals(listOf(1_000L, 2_000L, 4_000L), view.points.at.toList())
+        // Handovers marked only onto a shown dot (to cells 2 and 4), yet all four counted.
+        assertEquals(2, JSONObject(view.marks).getJSONArray("features").length())
+        assertEquals(4, view.stats.handovers)
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L), view.cells)
+        assertEquals(listOf(1L, 2L, 4L), view.runs.map { it.cell })
+    }
+
+    @Test
     fun rssiRsrqAndTxPowerColourByTheirOwnNumbers() {
         val places = walk(3)
         fun reading(at: Long, rsrq: Double?, rssi: Double?, pusch: Double?) = Sample(

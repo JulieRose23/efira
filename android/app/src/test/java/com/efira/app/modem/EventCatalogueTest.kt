@@ -6,6 +6,7 @@ import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.ModemLog
+import com.efira.app.modem.qc.QcDecode
 import com.efira.app.modem.qc.NrRachTrigger
 import com.efira.app.modem.qc.NrRachTry
 import org.junit.Assert.assertEquals
@@ -223,6 +224,91 @@ class EventCatalogueTest {
         assertEquals(listOf("VoWiFi", "VoWiFi"), incoming.map { it.detail })
     }
 
+    /**
+     * A MediaTek "IMS Call Status Event" (0x2200 v6) as the app logs it: [status], direction ([outgoing]), access (0 LTE,
+     * 1 NR), [cause], [reason], the Reason [text] at byte 108, the modem's [endReason] at 238.
+     */
+    private fun imsState(status: Int, at: Long, outgoing: Boolean = true, access: Int = 0, cause: Int = 0, reason: Int = 0, text: String = "", endReason: Int = 0): ModemLog {
+        val body = ByteArray(240)
+        body[0] = 6
+        body[1] = status.toByte()
+        body[2] = 1
+        body[3] = access.toByte()
+        body[4] = if (outgoing) 0 else 1
+        body[5] = cause.toByte()
+        body[6] = reason.toByte()
+        body[7] = (reason shr 8).toByte()
+        text.toByteArray().copyInto(body, 108)
+        body[238] = endReason.toByte()
+        return QcDecode.log(com.efira.app.modem.mtk.MtkCall.stateLog(0x2200, body, ++number, at, 1)!!)!!
+    }
+
+    /** A Dimensity's VoNR call as its states came (no SIP of it read): set up, ringing, answered, ended by the phone. */
+    @Test
+    fun aMediatekCallOnlyTheModemToldOf() {
+        val made = events(
+            imsState(2, 13_674, access = 1), imsState(4, 14_246, access = 1), imsState(1, 15_712, access = 1),
+            imsState(0, 27_106, access = 1, cause = 1, reason = 1000, text = "User ends call"),
+        )
+        assertEquals(listOf("Outgoing_Call_Attempt", "Outgoing_Call_Alerting", "Outgoing_Call_Connected", "Outgoing_Call_Complete"), made.map { it.title })
+        assertEquals(listOf("VoNR", "VoNR", "VoNR", "VoNR, by the phone, User ends call"), made.map { it.detail })
+        // A call already up when the reading began is not made up from its middle.
+        assertEquals(emptyList<String>(), titles(imsState(1, 40_000), imsState(0, 50_000, cause = 1, reason = 0)))
+    }
+
+    /** The modem tells of a drop that SIP never shows (no BYE): it stands once no SIP end has come for 3 s. */
+    @Test
+    fun aMediatekCallDroppedWithoutBye() {
+        events(sip(invite("d1"), up = true, at = 10_000), sip(answer("d1", "180 Ringing"), up = false, at = 11_000), sip(answer("d1", "200 OK"), up = false, at = 12_000))
+        assertEquals(emptyList<String>(), titles(imsState(0, 20_000, cause = 3, reason = 1000, endReason = 18)))
+        val later = events(emm(false, 0x07, 0x61).let { L3Message(it.number, 24_000, 1, it.layer, it.uplink, null, it.name, null, null, null, it.pdu) })
+        val drop = later.single { it.title.endsWith("Drop") }
+        assertEquals("Outgoing_Call_Drop", drop.title)
+        assertEquals("VoLTE, by the phone, coverage lost", drop.detail)
+        assertEquals(20_000, drop.at)
+        // A BYE after that finds no call.
+        assertEquals(emptyList<String>(), titles(sip("BYE sip:x SIP/2.0\r\nCall-ID: d1\r\nCSeq: 2 BYE\r\n\r\n", up = true, at = 25_000)))
+    }
+
+    /** A BYE soon after the modem's end takes the call, the modem's fault (one the BYE names not) added. */
+    @Test
+    fun aMediatekEndAndItsBye() {
+        events(sip(invite("e1"), up = false, at = 10_000), sip(answer("e1", "200 OK"), up = true, at = 11_000))
+        assertEquals(emptyList<String>(), titles(imsState(0, 20_000, outgoing = false, cause = 3, reason = 1000, endReason = 6)))
+        val bye = events(sip("BYE sip:x SIP/2.0\r\nCall-ID: e1\r\nCSeq: 2 BYE\r\n\r\n", up = true, at = 20_050)).single()
+        assertEquals("Incoming_Call_Drop", bye.title)
+        assertEquals("VoLTE, by the phone, no RTP", bye.detail)
+        // A normal end: the BYE's own words, once.
+        events(sip(invite("e2"), up = true, at = 30_000), sip(answer("e2", "200 OK"), up = false, at = 31_000))
+        assertEquals(emptyList<String>(), titles(imsState(0, 40_000, cause = 1, reason = 1000, text = "User ends call")))
+        val normal = events(sip("BYE sip:x SIP/2.0\r\nCall-ID: e2\r\nCSeq: 2 BYE\r\n\r\n", up = true, at = 40_020), sip(answer("e2", "200 OK", "BYE"), up = false, at = 46_000))
+        assertEquals(listOf("Outgoing_Call_Complete"), normal.map { it.title })
+        assertEquals("VoLTE, by the phone", normal.single().detail)
+    }
+
+    /** The modem's states come before the call's SIP: one call, its INVITE joining the one the modem began. */
+    @Test
+    fun aMediatekCallTheModemToldOfFirst() {
+        val made = events(
+            imsState(2, 10_000), sip(invite("f1"), up = true, at = 10_010), sip(answer("f1", "180 Ringing"), up = false, at = 11_000), imsState(4, 11_005),
+            sip(answer("f1", "200 OK"), up = false, at = 12_000), imsState(1, 12_004),
+            sip("BYE sip:x SIP/2.0\r\nCall-ID: f1\r\nCSeq: 2 BYE\r\n\r\n", up = false, at = 30_000), imsState(0, 30_010, cause = 1, reason = 0),
+        )
+        assertEquals(listOf("Outgoing_Call_Attempt", "Outgoing_Call_Alerting", "Outgoing_Call_Connected", "Outgoing_Call_Complete"), made.map { it.title })
+        assertEquals("VoLTE, by the network", made.last().detail)
+    }
+
+    /** A call the modem retries another way: the IMS attempt fails as the 2G/3G one begins. */
+    @Test
+    fun aMediatekCallRetriedOverCs() {
+        val made = events(
+            sip(invite("r1"), up = true, at = 10_000), sip(answer("r1", "183 Session Progress"), up = false, at = 11_000),
+            imsState(0, 11_500, cause = 4, reason = 1000), cs(true, 0x05, 0x24, 0x01, at = 12_000),
+        )
+        assertEquals(listOf("Outgoing_Call_Attempt", "Outgoing_Call_Setup", "Outgoing_Call_Failure", "Outgoing_Call_Attempt"), made.map { it.title })
+        assertEquals(listOf("VoLTE", "VoLTE", "VoLTE, by the phone, retried", "CS"), made.map { it.detail })
+    }
+
     @Test
     fun aCsFallbackCallAndA2g3gCall() {
         val made = events(
@@ -296,6 +382,11 @@ class EventCatalogueTest {
         assertEquals("EARFCN:1300, PCI: 77", events(report(0x99, 0x08, 0x14, 0x05, 0x4D, 0x00)).single().detail)
         assertEquals("LTE → NR", events(report(0x51, 0x04, 0x24)).single().detail)
         assertEquals("T3480", events(report(0x66, 0x06, 0x75)).single().detail)
+        // Codes outside the tables give no detail rather than a number: reselection failure cause 20, timer 99, EVS
+        // bandwidth 9; EVS_PARAMS: VSID, encoder and decoder bandwidth (SWB, 9), DTX, encoder rate.
+        assertEquals("EARFCN:1300, PCI: 78", events(report(0x4C, 0x06, 0x14, 0x05, 0x4E, 0x00, 20)).single().detail)
+        assertEquals(null, events(report(0x66, 0x06, 99)).single().detail)
+        assertEquals("Encoder SWB", events(report(0x43, 0x0B, 0, 0, 0, 0, 2, 9, 0, 7)).single().detail)
         // An X52 reports SIM 2's selection twice in one millisecond: one event.
         val twice = bytes("080a0014050000ad01")
         assertEquals(listOf("LTE_Cell_Selection"), titles(DiagEvents.parse(++number, 7_000, 2, twice)!!, DiagEvents.parse(++number, 7_000, 2, twice)!!))
@@ -330,7 +421,141 @@ class EventCatalogueTest {
         stat(70_000, 8)
         assertEquals("other failure, EARFCN:1500, PCI: 51", request(70_100))
         stat(80_000, 40)
-        assertEquals("cause 40, EARFCN:1500, PCI: 51", request(80_100))
+        assertEquals("other failure, EARFCN:1500, PCI: 51", request(80_100))
+    }
+
+    @Test
+    fun aLegacyCellReportAndItsExtTwinAreOneEvent() {
+        fun report(at: Long, vararg b: Int) = DiagEvents.parse(++number, at, 1, bytes(*b))!!
+        fun batch(vararg logs: ModemLog) = tracker.ahead(logs.toList()).let { events(*logs).map { it.title to it.detail } }
+        // LTE_RRC_CELL_RESEL_STARTED (2201) with the EARFCN cut to 16 bits, then in the same millisecond its
+        // _EXT_EARFCN twin (2572): EARFCN 66786 (band 66), PCI 77. The twin's whole EARFCN is listed.
+        assertEquals(
+            listOf("LTE_Cell_Reselection_Attempt" to "EARFCN:66786, PCI: 77"),
+            batch(report(5_000, 0x99, 0x08, 0xE2, 0x04, 0x4D, 0x00), report(5_000, 0x0C, 0x0A, 0xE2, 0x04, 0x01, 0x00, 0x4D, 0x00)),
+        )
+        // The _EXT one first (2568 before 1611): one.
+        assertEquals(
+            listOf("LTE_Cell_Reselection" to "EARFCN:1300, PCI: 77"),
+            batch(report(6_000, 0x08, 0x0A, 0x01, 0x14, 0x05, 0x00, 0x00, 0x4D, 0x00), report(6_000, 0x4B, 0x06, 0x01, 0x14, 0x05, 0x4D, 0x00)),
+        )
+        // The pair split over two 0x1FFB logs a second apart, each read in its own batch (1612, then 2569): one.
+        assertEquals(
+            listOf("LTE_Reselection_Failure" to "EARFCN:1300, PCI: 77, Forbidden TA"),
+            batch(report(7_000, 0x4C, 0x06, 0x14, 0x05, 0x4D, 0x00, 0x05)) + batch(report(8_010, 0x09, 0x0A, 0x14, 0x05, 0x00, 0x00, 0x4D, 0x00, 0x05)),
+        )
+        // A legacy report without a twin is an event; the same one a moment later is another.
+        assertEquals(listOf("LTE_Cell_Reselection_Attempt" to "EARFCN:1300, PCI: 77"), batch(report(9_000, 0x99, 0x08, 0x14, 0x05, 0x4D, 0x00)))
+        assertEquals(listOf("LTE_Cell_Reselection_Attempt" to "EARFCN:1300, PCI: 77"), batch(report(9_200, 0x99, 0x08, 0x14, 0x05, 0x4D, 0x00)))
+        // A selection redone 150 ms later, each time as a pair: two.
+        fun selected(at: Long) = arrayOf(report(at, 0x4B, 0x06, 0x00, 0x14, 0x05, 0x4D, 0x00), report(at, 0x08, 0x0A, 0x00, 0x14, 0x05, 0x00, 0x00, 0x4D, 0x00))
+        assertEquals(listOf("LTE_Cell_Selection", "LTE_Cell_Selection"), batch(*selected(12_000), *selected(12_150)).map { it.first })
+        // A legacy report alone, then a pair 28 ms later: two, the lone one not taken for the pair's twin.
+        assertEquals(listOf("LTE_Cell_Selection", "LTE_Cell_Selection"), batch(selected(14_000).first(), *selected(14_028)).map { it.first })
+        // A pair split the other way (2568, then 1611 in the next log): one, with the _EXT report's EARFCN.
+        assertEquals(
+            listOf("LTE_Cell_Selection" to "EARFCN:66786, PCI: 78"),
+            batch(report(16_000, 0x08, 0x0A, 0x00, 0xE2, 0x04, 0x01, 0x00, 0x4E, 0x00)) + batch(report(17_009, 0x4B, 0x06, 0x00, 0xE2, 0x04, 0x4E, 0x00)),
+        )
+        // Another cell's report between the two: neither is the other's twin.
+        assertEquals(
+            listOf("EARFCN:1300, PCI: 79", "EARFCN:1300, PCI: 80", "EARFCN:1300, PCI: 79"),
+            (batch(report(19_000, 0x99, 0x08, 0x14, 0x05, 0x4F, 0x00)) +
+                batch(report(19_500, 0x99, 0x08, 0x14, 0x05, 0x50, 0x00), report(20_000, 0x0C, 0x0A, 0x14, 0x05, 0x00, 0x00, 0x4F, 0x00))).map { it.second },
+        )
+        // An _EXT report alone, its legacy twin 116 ms later in the next log, then a new pair _EXT first: two. The legacy
+        // report pairs with the one before it, not with the pair after it.
+        fun extCell(at: Long) = report(at, 0x08, 0x0A, 0x00, 0x14, 0x05, 0x00, 0x00, 0x52, 0x00)
+        fun legacyCell(at: Long) = report(at, 0x4B, 0x06, 0x00, 0x14, 0x05, 0x52, 0x00)
+        fun times(vararg logs: ModemLog) = tracker.ahead(logs.toList()).let { events(*logs).map { it.at } }
+        assertEquals(listOf(25_000L, 25_144L), times(extCell(25_000)) + times(legacyCell(25_116), extCell(25_144), legacyCell(25_144)))
+        // Two pairs _EXT first, 115 ms apart, in one batch: two.
+        assertEquals(2, batch(extCell(27_000), legacyCell(27_000), extCell(27_115), legacyCell(27_115)).size)
+        // A pair, then the legacy report again in the next log: the pair is spent, the third is an event of its own.
+        assertEquals(
+            listOf("EARFCN:1300, PCI: 81", "EARFCN:1300, PCI: 81"),
+            (batch(report(22_000, 0x99, 0x08, 0x14, 0x05, 0x51, 0x00), report(22_000, 0x0C, 0x0A, 0x14, 0x05, 0x00, 0x00, 0x51, 0x00)) +
+                batch(report(23_000, 0x99, 0x08, 0x14, 0x05, 0x51, 0x00))).map { it.second },
+        )
+    }
+
+    @Test
+    fun aCellChangeAReportNamedIsTheReports() {
+        fun cell(pci: Int, arfcn: Int, rat: Rat = Rat.LTE) = RadioCell(rat = rat, role = CellRole.PRIMARY, pci = pci, arfcn = arfcn)
+        fun sim(mode: NetworkMode, cell: RadioCell) = SimRadio(1, 0, "", mode, listOf(cell))
+        fun between(before: RadioCell, now: RadioCell, at: Long, mode: NetworkMode = NetworkMode.LTE) =
+            ModemEvents.between(sim(mode, before), sim(mode, now), at) { tracker.named(0, it, at) }.map { it.title }
+        // LTE_RRC_NEW_CELL_IND _EXT: reselection to EARFCN 1850, PCI 242. With idle or connected unknown, the readings'
+        // change to that cell 590 ms later is the report's; to another cell, or long after, it is their own.
+        assertEquals(listOf("LTE_Cell_Reselection"), titles(DiagEvents.parse(++number, 10_000, 1, bytes(0x08, 0x0A, 0x01, 0x3A, 0x07, 0x00, 0x00, 0xF2, 0x00))!!))
+        assertTrue(between(cell(172, 1850), cell(242, 1850), 10_590).isEmpty())
+        assertEquals(listOf("LTE_Cell_Change"), between(cell(172, 1850), cell(243, 1850), 10_590))
+        assertEquals(listOf("LTE_Cell_Change"), between(cell(172, 1850), cell(242, 1850), 13_000))
+        // WCDMA_CELL_SELECTED: UARFCN 10588, PSC 300.
+        assertEquals(listOf("WCDMA_Cell_Reselection"), titles(DiagEvents.parse(++number, 20_000, 1, bytes(0x34, 0x02, 0x5C, 0x29, 0x2C, 0x01))!!))
+        assertTrue(between(cell(301, 10588, Rat.WCDMA), cell(300, 10588, Rat.WCDMA), 20_457, NetworkMode.WCDMA).isEmpty())
+        assertTrue(between(cell(242, 1850), cell(300, 10588, Rat.WCDMA), 20_457, NetworkMode.WCDMA).isNotEmpty())
+    }
+
+    // A modem cell report that comes after readings named a change to the same cell is never dropped: it may be a new
+    // event (a selection after a detach, a return after a ping-pong), and readings cannot tell the two apart.
+    private val processor = ModemProcessor(decoder)
+
+    private fun read(at: Long, pci: Int, arfcn: Int = 1850, rat: Rat = Rat.LTE, mode: NetworkMode = NetworkMode.LTE) = processor.onReading(
+        RadioSnapshot(SourceKind.QUALCOMM, at, listOf(SimRadio(1, 0, "", mode, listOf(RadioCell(rat = rat, role = CellRole.PRIMARY, pci = pci, arfcn = arfcn))))),
+    ).map { it.title }
+
+    private fun reported(vararg logs: ModemLog) = logs.flatMap { processor.onLogs(listOf(it)).events }.map { it.title }
+
+    /** LTE_RRC_NEW_CELL_IND _EXT (2568): kind, EARFCN 1850, PCI. */
+    private fun newCell(at: Long, kind: Int, pci: Int) = DiagEvents.parse(++number, at, 1, bytes(0x08, 0x0A, kind, 0x3A, 0x07, 0x00, 0x00, pci, 0x00))!!
+
+    @Test
+    fun aModemCellReportIsListedAfterReadingsNamedTheSameCell() {
+        read(29_000, 172)
+        assertEquals(listOf("LTE_Cell_Change"), read(30_000, 242))
+        assertEquals(listOf("LTE_Cell_Reselection"), reported(newCell(30_700, 0x01, 0xF2)))
+        // WCDMA_CELL_SELECTED (UARFCN 10588, PSC 300) 600 ms after the readings' change to that cell.
+        read(39_000, 301, 10588, Rat.WCDMA, NetworkMode.WCDMA)
+        assertEquals(listOf("WCDMA_Cell_Change"), read(40_000, 300, 10588, Rat.WCDMA, NetworkMode.WCDMA))
+        assertEquals(listOf("WCDMA_Cell_Reselection"), reported(DiagEvents.parse(++number, 40_600, 1, bytes(0x34, 0x02, 0x5C, 0x29, 0x2C, 0x01))!!))
+    }
+
+    @Test
+    fun theModemsReturnToACellReadingsNamedIsListed() {
+        // Readings 172 -> 242, then the modem's reselections to 242, 243 and back to 242 within 2 s: all three.
+        read(49_000, 172)
+        assertEquals(listOf("LTE_Cell_Change"), read(50_000, 242))
+        assertEquals(
+            listOf("LTE_Cell_Reselection", "LTE_Cell_Reselection", "LTE_Cell_Reselection"),
+            reported(newCell(50_300, 0x01, 0xF2), newCell(50_800, 0x01, 0xF3), newCell(51_600, 0x01, 0xF2)),
+        )
+    }
+
+    @Test
+    fun selectionsAfterAHandoverReadingsNamedAreListed() {
+        // A handover report to 242 (not listed: handovers come from the signalling), readings 172 -> 242, then two
+        // selections of 242 235 ms apart: both.
+        read(60_000, 172)
+        assertTrue(reported(newCell(60_100, 0x02, 0xF2)).isEmpty())
+        assertEquals(listOf("LTE_Cell_Change"), read(61_000, 242))
+        assertEquals(listOf("LTE_Cell_Selection", "LTE_Cell_Selection"), reported(newCell(61_042, 0x00, 0xF2), newCell(61_277, 0x00, 0xF2)))
+    }
+
+    @Test
+    fun nrConnectedFromTheNetworksMessages() {
+        fun sa(pci: Int) = SimRadio(1, 0, "", NetworkMode.NR_SA, listOf(RadioCell(rat = Rat.NR, role = CellRole.PRIMARY, pci = pci, arfcn = 643296)))
+        // The phone's measurement report alone does not say: a log may hold it without the network's side.
+        events(nr("UL-DCCH", NR_REPORT))
+        assertEquals(null, tracker.connected(0))
+        assertEquals(listOf("NR_Handover_Request"), titles(nr("DL-DCCH", NR_HANDOVER)))
+        assertEquals(listOf("NR_Handover_Success"), titles(nr("UL-DCCH", NR_COMPLETE)))
+        assertEquals(true, tracker.connected(0))
+        // The handover is the signalling's: the readings add no cell change. After the release, a change is a reselection.
+        assertTrue(ModemEvents.between(sa(100), sa(300), 1, tracker.connected(0)).isEmpty())
+        events(nr("DL-DCCH", NR_RELEASE_TO_LTE))
+        assertEquals(false, tracker.connected(0))
+        assertEquals(listOf("NR_Cell_Reselection"), ModemEvents.between(sa(300), sa(301), 1, tracker.connected(0)).map { it.title })
     }
 
     @Test

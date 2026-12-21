@@ -1,5 +1,6 @@
 package com.efira.app.modem.mtk
 
+import com.efira.app.modem.ImsVoice
 import com.efira.app.modem.qc.DiagStats
 import com.efira.app.modem.qc.hexToBytes
 import com.efira.app.modem.qc.toJson
@@ -132,6 +133,53 @@ class MtkCallTest {
         assertEquals(live.copy(rtpDown = live.rtpDown!!.copy(ssrc = 0)), back)
         assertNull(back.rtpDown!!.ssrcText)
         assertTrue(back.rtpDown!!.total == 505L)
+    }
+
+    /** The access each call ran over, as its state events (0x2200) name it: NR, then LTE. */
+    @Test
+    fun theAccessOfEachCall() {
+        fun access(until: Long, now: Long = until) = JSONObject().put("ms", 1000).put("carriers", JSONArray()).also { call(until).put(it, now) }.let(DiagStats::parse).callLink?.access
+        // While it is set up, before any media.
+        assertEquals(ImsVoice.NR, access(14_000))
+        assertEquals(ImsVoice.NR, access(22_300))
+        // Over: kept while its sums show, then gone.
+        assertEquals(ImsVoice.NR, access(27_300))
+        assertNull(access(27_300, 48_000))
+        assertEquals(ImsVoice.LTE, access(50_400))
+        // Neither call had an RTCP round trip.
+        assertNull(JSONObject().put("ms", 1000).put("carriers", JSONArray()).also { call(27_300).put(it, 27_300) }.let(DiagStats::parse).callLink!!.roundTripMs)
+    }
+
+    @Test
+    fun theRoundTripDuringTheCallAndAtItsEnd() {
+        fun u32(vararg values: Int) = values.fold(ByteArray(0)) { all, v -> all + ByteArray(4) { (v shr (8 * it)).toByte() } }
+        val call = MtkCall()
+        fun link(now: Long) = JSONObject().put("ms", 1000).put("carriers", JSONArray()).also { call.put(it, now) }.let(DiagStats::parse).callLink
+        // The received stream (0x2222 v4), then a periodic report (0x222C v1): SSRC, 5 s in, 250 sent, 249 received and
+        // one lost, a round trip of 84 ms.
+        call.on(0x2222, u32(4, 0x11223344, 0, 0, 0, 0, 0, 160, 0, 0, 0, 0, 249), 5_000)
+        call.on(0x222C, u32(1, 0x11223344, 5_000, 250, 0, 249, 1, 84) + ByteArray(12), 5_100)
+        assertEquals(42, link(5_500)!!.latencyMs)
+        // Without its stream the periodic round trip goes.
+        assertNull(link(12_000))
+        // At the end, the call's statistics (0x2225 v3): addresses and ports, then 12.75 s, packets and bytes each way,
+        // jitter and a round trip of 120 ms.
+        call.on(0x2225, u32(3) + ByteArray(36) + u32(12_753, 251, 505, 11_610, 30_427, 16, 120, 0, 0), 13_000)
+        assertEquals(120, link(13_500)!!.roundTripMs)
+        assertNull(link(40_000))
+    }
+
+    /** The call's end as the modem told it (0x2200 v4: the record's first 8 bytes, its Call-ID left out), as the app logs it. */
+    @Test
+    fun theStateOfACallForItsEvents() {
+        val body = hexToBytes("040001010001e803") + ByteArray(232)
+        "User ends call".toByteArray().copyInto(body, 108)
+        val state = com.efira.app.modem.qc.QcDecode.log(MtkCall.stateLog(0x2200, body, 7, 27_106, 1)!!) as com.efira.app.modem.qc.ImsCallState
+        assertEquals("0 true NR 1 1000 null null User ends call", state.let { "${it.status} ${it.outgoing} ${it.access} ${it.cause} ${it.reason} ${it.sipError} ${it.endReason} ${it.text}" })
+        assertEquals("by the phone", state.side)
+        // Other records and unknown versions give no log.
+        assertNull(MtkCall.stateLog(0x2222, body, 7, 27_106, 1))
+        assertNull(MtkCall.stateLog(0x2200, byteArrayOf(9, 0, 1, 1, 0, 1), 7, 27_106, 1))
     }
 
     @Test

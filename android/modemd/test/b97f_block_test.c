@@ -31,6 +31,7 @@ static uint32_t level_q7(double db) { return (uint32_t)(int32_t)lround(db * 128)
 
 struct layer { uint32_t arfcn; int cc, pci; double rsrp, snr; };
 static int no_receiver_snr;                                   /* 3.3's entries say no SNR (0x8000 below zero) */
+static unsigned inactive_rx_mask;                             /* bit e set: entry e in 3.3 is unmeasured (0, -256 dB) */
 
 /* Builds a B97F of [version], one layer per [layers] entry (serving cell, one beam on SSB 2); returns its size.
  * Block entries hold level-like values so a misread shows; [fixed], [cell], [beam] are the part sizes. */
@@ -55,8 +56,9 @@ static int b97f_log(uint8_t *p, uint32_t version, const struct layer *layers, in
         for (int e = 0; e < entries; e++) {
             uint8_t *x = head + 12 + e * entry;
             if (entry == 12) {
-                put_word(x, 0, level_q7(layers[k].rsrp - 3 - e));
-                put_word(x, 4, no_receiver_snr ? 0xFFFF8000u : level_q7(7.5 + e));
+                int active = !(inactive_rx_mask >> e & 1);
+                put_word(x, 0, active ? level_q7(layers[k].rsrp - 3 - e) : 0);
+                put_word(x, 4, !active || no_receiver_snr ? 0xFFFF8000u : level_q7(7.5 + e));
                 put_word(x, 8, (uint32_t)(5 + e));
             } else {
                 for (int w = 0; w < entry; w += 4) put_word(x, w, level_q7(-60.25));
@@ -150,6 +152,43 @@ int main(void) {
     stats();
     check(!strcmp(carrier_value(0, "sinr", a, sizeof a), "11.25") && !strcmp(carrier_value(1, "sinr", b, sizeof b), "4.50"),
           "3.3, no receiver's SNR: the cell's SNR");
+
+    /* 6Rx (5G-A): all six receivers active in the block; RX5 has the strongest SNR (12.50 dB) and wins carrier sinr. */
+    reset();
+    n = b97f_log(p, 0x00030003, two, 2, 24, 6, 12, 20, 84);
+    S->last_log = now_ms();
+    b97f(p, n);
+    stats();
+    check(!strcmp(carrier_value(0, "sinr", a, sizeof a), "12.50") && !strcmp(carrier_value(1, "sinr", b, sizeof b), "12.50"),
+          "3.3, 6Rx: best receiver SNR picks RX5 (12.50 dB)");
+    check(strstr(out, "\"rsrp_rx\":[-106.50,-107.50,-108.50,-109.50,-110.50,-111.50]") &&
+          strstr(out, "\"sinr_rx\":[7.50,8.50,9.50,10.50,11.50,12.50]"),
+          "3.3, 6Rx: all six chains reported in rsrp_rx and sinr_rx");
+
+    /* Dropping from 6Rx to 4Rx on the same cell clears RX4/RX5 in both RSRP and SNR and returns to four-element arrays. */
+    inactive_rx_mask = (1u << 4) | (1u << 5);
+    n = b97f_log(p, 0x00030003, two, 2, 24, 6, 12, 20, 84);
+    inactive_rx_mask = 0;
+    S->last_log = now_ms();
+    b97f(p, n);
+    stats();
+    check(!strcmp(carrier_value(0, "sinr", a, sizeof a), "10.50"),
+          "3.3, 6Rx -> 4Rx: carrier sinr drops to RX3 (10.50 dB)");
+    check(strstr(out, "\"rsrp_rx\":[-106.50,-107.50,-108.50,-109.50]") &&
+          strstr(out, "\"sinr_rx\":[7.50,8.50,9.50,10.50]"),
+          "3.3, 6Rx -> 4Rx: RX4/RX5 cleared and arrays shrink back to four");
+
+    /* Sparse 6Rx (RX4 unmeasured, RX5 active): six-element array keeps null at index 4 and value at index 5. */
+    reset();
+    inactive_rx_mask = 1u << 4;
+    n = b97f_log(p, 0x00030003, two, 1, 24, 6, 12, 20, 84);
+    inactive_rx_mask = 0;
+    S->last_log = now_ms();
+    b97f(p, n);
+    stats();
+    check(strstr(out, "\"rsrp_rx\":[-106.50,-107.50,-108.50,-109.50,null,-111.50]") &&
+          strstr(out, "\"sinr_rx\":[7.50,8.50,9.50,10.50,null,12.50]"),
+          "3.3, sparse 6Rx: null at RX4 preserved beside RX5");
 
     /* A larger count shifts the next layer. */
     reset();

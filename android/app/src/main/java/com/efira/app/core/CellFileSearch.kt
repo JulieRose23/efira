@@ -2,6 +2,7 @@ package com.efira.app.core
 
 import com.efira.app.modem.Geo
 import com.efira.app.modem.LatLon
+import java.util.PriorityQueue
 
 /** A site from the imported cell files that matched a search: its file, its index there, and the matching cells. */
 class FileFound(
@@ -25,7 +26,8 @@ class FileSearchResult(val found: List<FileFound>, val total: Int) {
 
 /**
  * Searches sites of the enabled cell files. The query is split into words and a site must match all of them: in its
- * name, or the remaining words in one of its cells. A cell matches by name (substring), band or technology, node or
+ * name, its address or description (a number there only whole) or the beginning of its operator's name, or the remaining
+ * words in one of its cells. A cell matches by name (substring), band or technology, node or
  * full identity (prefix: "113931", "201134/13"), PCI/PSC/BSIC, channel, LAC/TAC or CI (whole numbers). "PCI 51",
  * "eNB 113931", "TAC 26768" restrict the number to that field, in the technologies that use the term. Closer matches
  * rank first (exact, then prefix, then substring), then nearer ones. An empty query lists the nearest sites.
@@ -35,32 +37,94 @@ object CellFileSearch {
     const val SHOWN = 60
 
     /**
-     * Matches [query] against enabled files and sites with any of [techs]; distances are measured from [from]. Call off
-     * the main thread: a country-wide plan has 150 000 cells. Returns early once [alive] turns false.
+     * Matches [query] against enabled files and sites with any of [techs], but for the networks [hidden] (by their keys);
+     * distances are measured from [from]. Call off the main thread: a country has a million cells. Returns early once
+     * [alive] turns false.
      */
-    fun find(files: List<CellFiles.Entry>, techs: Int, query: String, from: LatLon?, shown: Int = SHOWN, alive: () -> Boolean = { true }): FileSearchResult {
-        val phrase = query.trim().lowercase()
-        val words = words(phrase)
-        val hits = ArrayList<Hit>()
-        for (entry in files) {
-            if (!entry.enabled) continue
-            val sites = entry.data?.sites ?: continue
-            sites.forEachIndexed { index, site ->
-                if (index and 1023 == 0 && !alive()) return FileSearchResult.NONE
-                if (site.techs and techs == 0) return@forEachIndexed
-                match(entry, index, site, phrase, words)?.let { hits += it }
+    fun find(
+        files: List<CellFiles.Entry>, techs: Int, query: String, from: LatLon?, hidden: Set<String> = emptySet(), shown: Int = SHOWN, alive: () -> Boolean = { true },
+    ): FileSearchResult {
+        val asked = Query(query)
+        // The best so far, the worst of them first; the rest are only counted.
+        val best = PriorityQueue(shown + 1, CLOSEST.reversed())
+        var total = 0
+        files.forEachIndexed { file, entry ->
+            if (!entry.enabled) return@forEachIndexed
+            val table = entry.data?.table ?: return@forEachIndexed
+            val left = BooleanArray(table.networks.size) { table.networks[it].key in hidden }
+            for (site in 0 until table.siteCount) {
+                if (site and 1023 == 0 && !alive()) return FileSearchResult.NONE
+                if (table.techs(site) and techs == 0 || left[table.networkId(site)]) continue
+                val rank = match(table, site, asked)
+                if (rank < 0) continue
+                total++
+                val away = if (from == null) 0.0 else Geo.distance(from.lat, from.lon, table.lat(site), table.lon(site))
+                if (best.size == shown) {
+                    val worst = best.peek() ?: continue
+                    if (rank > worst.rank || rank == worst.rank && (away > worst.away || away == worst.away && table.name(site) >= worst.name)) continue
+                    best.poll()
+                }
+                best += Hit(entry, file, table, site, rank, away)
             }
         }
-        if (from != null) for (hit in hits) hit.away = Geo.distance(from.lat, from.lon, hit.site.lat, hit.site.lon)
-        hits.sortWith(compareBy<Hit> { it.rank }.thenBy { it.away }.thenBy { it.site.name })
-        return FileSearchResult(
-            hits.take(shown).map { FileFound(it.entry, it.index, it.site, it.cells, it.byNode, it.away.takeIf { from != null }) },
-            hits.size,
-        )
+        return FileSearchResult(best.sortedWith(CLOSEST).map { it.found(asked, from != null) }, total)
     }
 
-    private class Hit(val entry: CellFiles.Entry, val index: Int, val site: FileSite, val rank: Int, val cells: List<FileCell>, val byNode: Boolean) {
-        var away = 0.0
+    private class Hit(val entry: CellFiles.Entry, val file: Int, val table: CellTable, val site: Int, val rank: Int, val away: Double) {
+        val name: String get() = table.name(site)
+
+        fun found(asked: Query, measured: Boolean): FileFound {
+            val rows = ArrayList<Int>()
+            match(table, site, asked, rows)
+            val byNode = rows.isNotEmpty() && rows.all { row -> (0 until asked.left).all { nodeRank(table, row, asked.left(it)) >= 0 } }
+            return FileFound(entry, site, FileSite(table, site), rows.map { FileCell(table, site, it) }, byNode, away.takeIf { measured })
+        }
+    }
+
+    /** By rank, then distance, then name; equal ones in the files' order. */
+    private val CLOSEST: Comparator<Hit> =
+        compareBy<Hit> { it.rank }.thenBy { it.away }.thenBy { it.name }.thenBy { it.file }.thenBy { it.site }
+
+    /** A parsed query. [match] keeps its state here, so that a site that does not match costs no allocation. */
+    private class Query(text: String) {
+        private val lower = text.trim().lowercase()
+        val phrase = folded(lower)
+        val words: List<Word> = words(lower)
+
+        /** The only word is the phrase itself. */
+        val single = words.size == 1 && words[0].text == lower
+
+        private val rest = arrayOfNulls<Word>(words.size)
+
+        private var table: CellTable? = null
+        private var operators = emptyArray<BooleanArray>()
+
+        /** True if the operator of [site] begins with the word [at]; a single character or a number names no operator. */
+        fun namesOperator(of: CellTable, site: Int, at: Int): Boolean {
+            if (of !== table) {
+                table = of
+                operators = Array(words.size) { word ->
+                    val text = words[word].folded
+                    val telling = text.size > 1 && !text.all { it in '0'..'9' }
+                    BooleanArray(of.networks.size) { network -> telling && of.networks[network].title?.let { rankIn(it, text) in EXACT..BEGINS } == true }
+                }
+            }
+            return operators[at][of.networkId(site)]
+        }
+
+        /** How many words are not the site's own; one of its cells must match them all. */
+        var left = 0
+            private set
+
+        fun left(at: Int): Word = rest[at]!!
+
+        fun clear() {
+            left = 0
+        }
+
+        fun leave(word: Word) {
+            rest[left++] = word
+        }
     }
 
     /** The field a labelled number ("PCI 51") is matched against. */
@@ -69,6 +133,7 @@ object CellFileSearch {
     /** A lower-cased query word; numbers are parsed too, "201134/13" into node and local cell. */
     private class Word(val text: String, val label: Label?, val number: Long?, val digits: Int, val node: Long? = null, val local: String? = null) {
         val kind: Kind? get() = label?.kind
+        val folded = folded(text)
     }
 
     /** A label before a number: the field it names and the technologies that use the term. */
@@ -127,40 +192,41 @@ object CellFileSearch {
         return Word(text, label, whole, number.length, pair?.groupValues?.get(1)?.takeIf { it.length <= 12 }?.toLongOrNull(), pair?.groupValues?.get(2))
     }
 
-    private fun match(entry: CellFiles.Entry, index: Int, site: FileSite, phrase: String, words: List<Word>): Hit? {
-        if (words.isEmpty()) return Hit(entry, index, site, 0, emptyList(), false)
-        val whole = rankIn(site.name, phrase)
-        if (whole >= 0) return Hit(entry, index, site, whole, emptyList(), false)
-        // Words found in the name; one cell must match all the others.
+    /** A site's rank, −1 if it does not match; the cells that match go to [rows], none if the site's name does. */
+    private fun match(table: CellTable, site: Int, asked: Query, rows: MutableList<Int>? = null): Int {
+        asked.clear()
+        val words = asked.words
+        if (words.isEmpty()) return 0
+        val name = table.name(site)
+        val whole = rankIn(name, asked.phrase)
+        if (whole >= 0) return whole
+        val address = table.address(site)
+        val description = table.description(site)
+        if (address != null && hasIn(address, asked.phrase) || description != null && hasIn(description, asked.phrase)) return HOLDS
+        // Words of the site itself; one cell must match all the others.
         var rank = 0
-        var rest: ArrayList<Word>? = null
-        for (word in words) {
-            val found = if (word.text.isEmpty()) -1 else rankIn(site.name, word.text)
-            if (found >= 0) rank = maxOf(rank, found) else (rest ?: ArrayList<Word>(words.size).also { rest = it }) += word
+        for (at in words.indices) {
+            val word = words[at]
+            var found = if (asked.single || word.text.isEmpty()) -1 else rankIn(name, word.folded)
+            if (found < 0 && address != null && !asked.single && hasIn(address, word.folded)) found = HOLDS
+            if (found < 0 && description != null && !asked.single && hasIn(description, word.folded)) found = HOLDS
+            if (found < 0 && asked.namesOperator(table, site, at)) found = KIND
+            if (found >= 0) rank = maxOf(rank, found) else asked.leave(word)
         }
-        val left = rest ?: return Hit(entry, index, site, rank, emptyList(), false)
+        if (asked.left == 0) return rank
         var best = Int.MAX_VALUE
-        var byNode = true
-        var found: ArrayList<FileCell>? = null
-        for (cell in site.cells) {
+        for (row in table.firstCell(site) until table.firstCell(site + 1)) {
             var worst = 0
-            var node = true
-            for (word in left) {
-                val here = rankOf(cell, word)
-                if (here < 0) {
-                    worst = -1
-                    break
-                }
-                worst = maxOf(worst, here)
-                node = node && nodeRank(cell, word) >= 0
+            for (at in 0 until asked.left) {
+                val here = rankOf(table, row, asked.left(at))
+                worst = if (here < 0) -1 else maxOf(worst, here)
+                if (here < 0) break
             }
             if (worst < 0) continue
-            (found ?: ArrayList<FileCell>(4).also { found = it }) += cell
+            rows?.add(row)
             best = minOf(best, worst)
-            byNode = byNode && node
         }
-        val cells = found ?: return null
-        return Hit(entry, index, site, maxOf(rank, best), cells, byNode)
+        return if (best == Int.MAX_VALUE) -1 else maxOf(rank, best)
     }
 
     // Lower rank = closer match.
@@ -169,63 +235,87 @@ object CellFileSearch {
     private const val HOLDS = 2
     private const val KIND = 3
 
-    private fun rankIn(name: String, text: String): Int {
-        val at = name.indexOf(text, ignoreCase = true)
-        return when {
-            at < 0 -> -1
-            at > 0 -> HOLDS
-            name.length == text.length -> EXACT
-            else -> BEGINS
+    /** [text] is [folded]; the name's case is ignored. */
+    private fun rankIn(name: String, text: CharArray): Int {
+        val last = name.length - text.size
+        for (start in 0..last) {
+            var at = 0
+            while (at < text.size && fold(name[start + at]) == text[at]) at++
+            if (at == text.size) return if (start > 0) HOLDS else if (last == 0) EXACT else BEGINS
         }
+        return -1
+    }
+
+    /** True if [text], [folded], is in a site's address or description; a number only as a whole one, or «1» would be in most. */
+    private fun hasIn(address: String, text: CharArray): Boolean {
+        if (text.isEmpty()) return false
+        val number = text.all { it in '0'..'9' }
+        for (start in 0..address.length - text.size) {
+            var at = 0
+            while (at < text.size && fold(address[start + at]) == text[at]) at++
+            if (at < text.size) continue
+            if (!number || (address.getOrNull(start - 1)?.isLetterOrDigit() != true && address.getOrNull(start + at)?.isLetterOrDigit() != true)) return true
+        }
+        return false
+    }
+
+    private fun folded(text: String): CharArray = CharArray(text.length) { fold(text[it]) }
+
+    /** The same for a letter in either case, as [String.equals] ignoring case compares them. */
+    private fun fold(char: Char): Char = when {
+        char in 'A'..'Z' -> char + 32
+        char < '\u0080' -> char
+        else -> char.uppercaseChar().lowercaseChar()
     }
 
     /** Rank if [word] is the cell's node number or a prefix of it (at least two digits); else −1. */
-    private fun nodeRank(cell: FileCell, word: Word): Int {
+    private fun nodeRank(table: CellTable, row: Int, word: Word): Int {
         val number = word.number ?: return -1
-        if (cell.node < 0 || (word.kind != null && word.kind != Kind.NODE)) return -1
+        if (word.kind != null && word.kind != Kind.NODE) return -1
+        val node = table.node(row)
         return when {
-            cell.node == number -> EXACT
-            word.digits >= 2 && beginsWith(cell.node, number, word.digits) -> BEGINS
+            node < 0 -> -1
+            node == number -> EXACT
+            word.digits >= 2 && beginsWith(node, number, word.digits) -> BEGINS
             else -> -1
         }
     }
 
-    private fun rankOf(cell: FileCell, word: Word): Int {
+    private fun rankOf(table: CellTable, row: Int, word: Word): Int {
         val kind = word.kind
-        if (word.label != null && word.label.techs and cell.tech.bit == 0) return -1
+        val tech = table.tech(row)
+        if (word.label != null && word.label.techs and tech.bit == 0) return -1
         val pairNode = word.node
-        if (pairNode != null) {
+        if (pairNode != null && table.node(row) == pairNode) {
             // "201134/13", and "201134/" while the rest is being typed.
             val local = word.local.orEmpty()
-            if (cell.node == pairNode && cell.cell >= 0 && (local.isEmpty() || cell.cell.toString().startsWith(local))) {
-                return if (local.isEmpty() || cell.cell.toString() == local) EXACT else BEGINS
-            }
+            val cell = table.cell(row)
+            if (cell >= 0 && (local.isEmpty() || cell.toString().startsWith(local))) return if (local.isEmpty() || cell.toString() == local) EXACT else BEGINS
         }
         val number = word.number
         if (number != null) {
-            var rank = -1
-            fun found(at: Int) {
-                if (rank < 0 || at < rank) rank = at
-            }
-            nodeRank(cell, word).let { if (it >= 0) found(it) }
+            var rank = nodeRank(table, row, word)
             if (kind == null || kind == Kind.CELL) {
-                val id = cell.id
-                if (id == number) found(EXACT)
-                else if (word.digits >= 4 && beginsWith(id, number, word.digits)) found(HOLDS)
+                val id = table.id(row)
+                if (id == number) rank = closer(rank, EXACT)
+                else if (word.digits >= 4 && beginsWith(id, number, word.digits)) rank = closer(rank, HOLDS)
                 // GSM CI and UMTS C-Id stand alone; an eNB or gNB local cell ID matches alone only when labelled.
-                if (cell.cell == number && (kind != null || cell.tech == CellTech.GSM || cell.tech == CellTech.UMTS)) found(BEGINS)
+                if ((kind != null || tech == CellTech.GSM || tech == CellTech.UMTS) && table.cell(row) == number) rank = closer(rank, BEGINS)
             }
-            if ((kind == null || kind == Kind.CODE) && cell.code.toLong() == number) found(HOLDS)
-            if ((kind == null || kind == Kind.CHANNEL) && cell.channel.toLong() == number) found(HOLDS)
-            if ((kind == null || kind == Kind.AREA) && cell.area.toLong() == number) found(HOLDS)
+            if ((kind == null || kind == Kind.CODE) && table.code(row).toLong() == number) rank = closer(rank, HOLDS)
+            if ((kind == null || kind == Kind.CHANNEL) && table.channel(row).toLong() == number) rank = closer(rank, HOLDS)
+            if ((kind == null || kind == Kind.AREA) && table.area(row).toLong() == number) rank = closer(rank, HOLDS)
             if (rank >= 0 || kind != null) return rank
         }
         if (kind != null) return -1
-        if (cell.name.isNotEmpty()) rankIn(cell.name, word.text).let { if (it >= 0) return it }
-        if (cell.band?.let { bandIs(it, word.text) } == true) return KIND
-        if (word.text == cell.tech.generation.lowercase() || word.text == cell.tech.title.lowercase()) return KIND
+        val name = table.cellName(row)
+        if (name.isNotEmpty()) rankIn(name, word.folded).let { if (it >= 0) return it }
+        if (table.band(row)?.let { bandIs(it, word.text) } == true) return KIND
+        if (word.text == tech.generation.lowercase() || word.text == tech.title.lowercase()) return KIND
         return -1
     }
+
+    private fun closer(rank: Int, other: Int): Int = if (rank < 0) other else minOf(rank, other)
 
     /** "b3" matches B3, "gsm900" matches "GSM 900". */
     private fun bandIs(band: String, text: String): Boolean {

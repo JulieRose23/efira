@@ -74,8 +74,8 @@ class UeCapPrefsTest {
 
     private fun counts(bytes: ByteArray): Pair<Int, Int> = UeCapConfig.nr(bytes)!!.let { it.nrca.size to it.endc.size }
 
-    /** The preferences an EN-DC / NR CA file has. */
-    private val nrRows = Pref.entries.filter { !it.lte }.toSet()
+    /** The preferences the sample EN-DC / NR CA file has (it contains EN-DC B3+n78 = TDD + FDD). */
+    private val nrRows = setOf(Pref.NR_CA, Pref.NR_UL_MIMO, Pref.NR_DL_MIMO, Pref.NR_UL_CA, Pref.ENDC_TDD_FDD)
 
     /** Every NR band's own uplink layers (field 5), through groups and combinations. */
     private fun bandLayers(bytes: ByteArray): List<Long> = UeCapWire.fields(bytes).filter { it.field == 3 && it.wire == 2 }.flatMap { group ->
@@ -137,7 +137,7 @@ class UeCapPrefsTest {
         assertEquals(listOf(listOf(78), listOf(1)), UeCapConfig.nr(changed)!!.nrca.map { combo -> combo.bands.map { it.band } })
         // Groups left without a combination go.
         assertEquals(3, UeCapWire.fields(changed).count { it.field == 3 && it.wire == 2 })
-        assertEquals(setOf(Pref.NR_UL_MIMO, Pref.NR_DL_MIMO), UeCapPrefs.present(changed))
+        assertEquals(setOf(Pref.NR_UL_MIMO, Pref.NR_DL_MIMO, Pref.ENDC_TDD_FDD), UeCapPrefs.present(changed))
     }
 
     @Test
@@ -220,5 +220,94 @@ class UeCapPrefsTest {
         val off = setOf(Pref.NR_UL_MIMO, Pref.NR_CA, Pref.LTE_UL_CA)
         assertEquals("lte_ul_ca\nnr_ca\nnr_ul_mimo", UeCapPrefs.keys(off))
         assertEquals(off, UeCapPrefs.parse(UeCapPrefs.keys(off) + "\nsomething_else\n"))
+    }
+
+    @Test
+    fun endcDuplexAndIntraFiltersWork() {
+        val endcFdd = group(combo(band(3, 1, 1, listOf(0), listOf(0)), band(10001, 1, 1, listOf(1), listOf(1))))
+        val endcMixed = group(combo(band(3, 1, 1, listOf(0), listOf(0)), band(10078, 1, 1, listOf(1), listOf(1))))
+        val endcTdd = group(combo(band(41, 1, 1, listOf(0), listOf(0)), band(10078, 1, 1, listOf(1), listOf(1))))
+        val intra = message(3, message(1, number(1, 7), number(5, 1)), combo(band(3, 1, 1, listOf(0), listOf(0)), band(10003, 1, 1, listOf(1), listOf(1))))
+        val sample = number(1, 42) + number(2, 0) + endcFdd + endcMixed + endcTdd + intra + tables + number(9, 777)
+
+        val present = UeCapPrefs.present(sample)
+        assertTrue(Pref.ENDC_FDD_FDD in present)
+        assertTrue(Pref.ENDC_TDD_FDD in present)
+        assertTrue(Pref.ENDC_TDD_TDD in present)
+        assertTrue(Pref.INTRA_ENDC in present)
+
+        val noMixed = UeCapPrefs.apply(sample, setOf(Pref.ENDC_TDD_FDD))
+        assertEquals(3, UeCapConfig.nr(noMixed)!!.endc.size)
+        val noIntra = UeCapPrefs.apply(sample, setOf(Pref.INTRA_ENDC))
+        assertEquals(3, UeCapConfig.nr(noIntra)!!.endc.size)
+        val onlyNrCa = UeCapPrefs.apply(sample, setOf(Pref.ENDC_FDD_FDD, Pref.ENDC_TDD_FDD, Pref.ENDC_TDD_TDD, Pref.INTRA_ENDC))
+        assertEquals(0, UeCapConfig.nr(onlyNrCa)!!.endc.size)
+    }
+
+    @Test
+    fun perBandLimitsRemapAndAppendWhilePreservingIntegrityField() {
+        val sample = number(1, 42) + number(2, 0) +
+            // n78 uses DL[1] (4L, 100 MHz) and UL[2] (2L, 100 MHz); n1 uses DL[1] too so we verify isolation.
+            group(combo(band(10078, 1, 1, listOf(1), listOf(2), layers = 2))) +
+            group(combo(band(10001, 1, 1, listOf(1), listOf(2), layers = 2))) +
+            tables + number(9, 123456)
+        val capped = UeCapPrefs.apply(
+            sample,
+            emptySet(),
+            lte = false,
+            bandLimits = listOf(UeCapPrefs.BandLimit(78, dlMimo = 2, ulMimo = 1, maxBw = 40)),
+        )
+        // Integrity field (9) stays byte-for-byte at the end.
+        assertTrue(capped.copyOfRange(capped.size - 4, capped.size).contentEquals(number(9, 123456)))
+        val dlSets = sets(capped, 6)
+        val ulSets = sets(capped, 7)
+        // Appended new DL (2L, 40 MHz) and UL (1L, 40 MHz) sets; original tables untouched.
+        assertEquals(3, dlSets.size)
+        assertEquals(1L, dlSets[2][2])
+        assertEquals(40L, dlSets[2][3])
+        assertEquals(3, ulSets.size)
+        assertEquals(1L, ulSets[2][2])
+        assertEquals(40L, ulSets[2][3])
+        // n78 capped to 2L/1L; n1 still 4L/2L.
+        val parsed = UeCapConfig.nr(capped)!!
+        val n78 = parsed.nrca.first { it.bands.first().band == 78 }.bands.first()
+        val n1 = parsed.nrca.first { it.bands.first().band == 1 }.bands.first()
+        assertEquals(listOf(2), n78.dlLayers)
+        assertEquals(listOf(1), n78.ulLayers)
+        assertEquals(listOf(4), n1.dlLayers)
+        assertEquals(listOf(2), n1.ulLayers)
+        assertEquals(listOf(1, 78), UeCapPrefs.nrBands(sample))
+
+        val formatted = UeCapPrefs.format(setOf(Pref.INTRA_ENDC), listOf(UeCapPrefs.BandLimit(78, 2, 1, 40)))
+        assertEquals("intra_endc\nband:78:2:1:40", formatted)
+        assertEquals(setOf(Pref.INTRA_ENDC), UeCapPrefs.parse(formatted))
+        assertEquals(listOf(UeCapPrefs.BandLimit(78, 2, 1, 40)), UeCapPrefs.parseBandLimits(formatted))
+    }
+
+    @Test
+    fun fr2MmWaveCountsAsTddAndSnapsBandwidthToValidFr2Steps() {
+        val fr2Dl = message(6, number(1, 4), number(2, 1), number(3, 100), number(4, 1), number(5, 0))
+        val fr2Ul = message(7, number(1, 4), number(2, 2), number(3, 100), number(4, 1), number(5, 0), number(6, 2))
+        val b2n260 = group(combo(band(2, 1, 1, listOf(0), listOf(0)), band(10260, 1, 1, listOf(1), listOf(1), layers = 2)))
+        val b41n260 = group(combo(band(41, 1, 1, listOf(0), listOf(0)), band(10260, 1, 1, listOf(1), listOf(1), layers = 2)))
+        val sample = number(1, 42) + number(2, 0) + b2n260 + b41n260 + fr2Dl + fr2Ul + number(9, 999)
+
+        val present = UeCapPrefs.present(sample)
+        assertTrue(Pref.ENDC_TDD_FDD in present)
+        assertTrue(Pref.ENDC_TDD_TDD in present)
+        assertTrue(Pref.ENDC_FDD_FDD !in present)
+
+        // FR2 (120 kHz SCS) must clamp 40/80 MHz requests to 50 MHz (smallest valid 3GPP FR2 channel BW).
+        val capped = UeCapPrefs.apply(sample, emptySet(), lte = false, bandLimits = listOf(UeCapPrefs.BandLimit(260, maxBw = 40)))
+        val dlSets = sets(capped, 6)
+        val ulSets = sets(capped, 7)
+        assertEquals(2, dlSets.size)
+        assertEquals(50L, dlSets[1][3])
+        assertEquals(2, ulSets.size)
+        assertEquals(50L, ulSets[1][3])
+
+        // Hardware variant -> carrier filename derivation matches Pixel 9 files.
+        val variant = UeCapConfig.variant("PLATFORM_11376227466629817631.binarypb")!!
+        assertEquals("EU_COMMON_10089209455661602852.binarypb", UeCapConfig.fileName("EU_COMMON", variant))
     }
 }

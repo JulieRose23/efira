@@ -242,12 +242,12 @@ internal fun ColumnScope.EfsSnapshotsView(modem: ModemMonitor) {
 }
 
 /**
- * Backup of the modem partitions modemst1/2, fsg and fsc, copied whole into a zip (everything the modem keeps about
+ * Backup of the [kind] modem's partitions (PartitionBackups), copied whole into a zip (everything the modem keeps about
  * itself, IMEI and calibration included) under `backups` in the logs folder. Restore is manual and only on this phone
  * (README.txt in the zip explains how).
  */
 @Composable
-internal fun PartitionBackupsSection(modem: ModemMonitor, shannon: Boolean = false) {
+internal fun PartitionBackupsSection(modem: ModemMonitor, kind: com.efira.app.modem.qc.BackupKind = com.efira.app.modem.qc.BackupKind.QUALCOMM) {
     val colors = appColors
     val context = LocalContext.current
     val state by modem.partitionBackups.state.collectAsStateWithLifecycle()
@@ -255,10 +255,10 @@ internal fun PartitionBackupsSection(modem: ModemMonitor, shannon: Boolean = fal
     LaunchedEffect(Unit) { modem.partitionBackups.refresh() }
     Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
     Text(stringResource(R.string.backup_title), style = AppType.smMedium, color = colors.foreground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp))
-    Text(stringResource(if (shannon) R.string.backup_note_shannon else R.string.backup_note), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp))
+    Text(stringResource(when (kind) { com.efira.app.modem.qc.BackupKind.SHANNON -> R.string.backup_note_shannon; com.efira.app.modem.qc.BackupKind.MEDIATEK -> R.string.backup_note_mediatek; else -> R.string.backup_note }), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp))
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(state.part?.let { stringResource(R.string.backup_reading, it) }.orEmpty(), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.weight(1f))
-        AppButton(stringResource(R.string.backup_take), { modem.partitionBackups.make(shannon) }, height = 34.dp, enabled = !state.making, loading = state.making)
+        AppButton(stringResource(R.string.backup_take), { modem.partitionBackups.make(kind) }, height = 34.dp, enabled = !state.making, loading = state.making)
     }
     state.error?.let { Problem(stringResource(R.string.modem_forcing_failed, it)) }
     for (backup in state.found.orEmpty()) {

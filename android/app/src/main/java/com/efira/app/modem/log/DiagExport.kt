@@ -25,14 +25,16 @@ object DiagExport {
     const val QMDL = "qmdl"
     const val SDMRAW = "sdmraw"
     const val MUXRAW = "muxraw"
+    const val SMPRAW = "smpraw"
 
-    /** The export extension for [channel]'s raw DIAG ([QMDL], [SDMRAW], [MUXRAW]); null if it has none. */
+    /** The export extension for [channel]'s raw DIAG ([QMDL], [SDMRAW], [MUXRAW], [SMPRAW]); null if none. */
     fun extension(channel: FileChannel, opened: OpenedLog = LogFormat.open(channel)): String? {
         val first = opened.diag.firstOrNull() ?: return null
         val record = LogFormat.records(channel, first).firstOrNull { it is DiagRecord } as DiagRecord? ?: return null
         return when (record.source) {
             DiagRecord.SHANNON -> SDMRAW
             DiagRecord.MEDIATEK -> MUXRAW
+            DiagRecord.UNISOC -> SMPRAW
             else -> QMDL
         }
     }
@@ -58,7 +60,7 @@ object DiagExport {
                     when (kind) {
                         KIND_LOG -> frame.packet(sim, byteArrayOf(0x10, 0, length.toByte(), (length shr 8).toByte()), b, data, length)
                         KIND_EVENT -> frame.packet(sim, byteArrayOf(0x60, length.toByte(), (length shr 8).toByte()), b, data, length)
-                        KIND_SDM, KIND_MTK_BYTES, KIND_MTK_CLASSIC -> sink.write(b, data, length)
+                        KIND_SDM, KIND_MTK_BYTES, KIND_MTK_CLASSIC, KIND_UNISOC_SMP, KIND_UNISOC_BYTES -> sink.write(b, data, length)
                         KIND_MTK_RECORD -> records.add(b, data, length)
                         KIND_MTK_TRAP -> {
                             val head = ByteArray(10)
@@ -154,6 +156,8 @@ object DiagExport {
     private const val KIND_MTK_BYTES = 0x71
     private const val KIND_MTK_TRAP = 0x72
     private const val KIND_MTK_CLASSIC = 0x73
+    private const val KIND_UNISOC_SMP = 0x74
+    private const val KIND_UNISOC_BYTES = 0x75
 
     /** Frame magics: the MediaTek logger port's, and md_monitor's. */
     private const val FRAME_MAGIC = 0x10EFCAAC

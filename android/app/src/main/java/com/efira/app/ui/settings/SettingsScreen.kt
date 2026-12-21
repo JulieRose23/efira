@@ -1,6 +1,15 @@
 package com.efira.app.ui.settings
 
 import androidx.activity.compose.LocalActivity
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +41,7 @@ import com.efira.app.EfiraApp
 import com.efira.app.R
 import com.efira.app.core.CellFiles
 import com.efira.app.core.ThemeMode
+import com.efira.app.ui.components.clearOfSides
 import com.efira.app.ui.modem.readingWidth
 import com.efira.app.ui.files.FilesSettingsGroup
 import com.efira.app.ui.glass.GlassState
@@ -39,9 +49,12 @@ import com.efira.app.ui.glass.glassPage
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 
-/** App-wide settings page, with SettingsFooter at the bottom; [onShowFile] shows a cell file on the map. */
+/**
+ * App-wide settings page, with SettingsFooter at the bottom; [onShowFile] shows a cell file on the map,
+ * [onCollected] a collected cell's site.
+ */
 @Composable
-fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) -> Unit, modifier: Modifier = Modifier) {
+fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) -> Unit, onCollected: (com.efira.app.core.CollectedCell) -> Unit, modifier: Modifier = Modifier) {
     val colors = appColors
     val settings = services.settings
     val theme by settings.theme.collectAsStateWithLifecycle()
@@ -59,17 +72,22 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
     val menuOverPort by settings.shannonMenuOverPort.state.collectAsStateWithLifecycle()
     // Phones without the vendor's engineering interface; on a Pixel only in a debug build.
     val menuPortOffered = remember { com.efira.app.modem.sec.ShannonForcing.portOffered }
-    // Modem family as ModemMonitor picks it: Shannon, MediaTek, or else Qualcomm.
-    val shannon = remember { com.efira.app.modem.sec.ShannonSource.likely() }
-    val mediatekModem = remember { !shannon && com.efira.app.modem.mtk.MediatekSource.likely() }
-    val qualcomm = !shannon && !mediatekModem
+    // Modem family as ModemMonitor reads it; it changes once if UNISOC is ruled out.
+    val family by services.modem.family.collectAsStateWithLifecycle()
+    val shannon = family == com.efira.app.modem.SourceKind.SHANNON
+    val unisoc = family == com.efira.app.modem.SourceKind.UNISOC
+    val qualcomm = family == com.efira.app.modem.SourceKind.QUALCOMM
     // A Pixel's MediaTek modem has no log the helper can read, so there is nothing to record.
-    val mediatek = remember { mediatekModem && !com.efira.app.modem.mtk.MediatekSource.onTensor() }
+    val mediatekModem = family == com.efira.app.modem.SourceKind.MEDIATEK
+    val mediatek = remember(mediatekModem) { mediatekModem && !com.efira.app.modem.mtk.MediatekSource.onTensor() }
+    val modemState by services.modem.state.collectAsStateWithLifecycle()
+    val samsungWindowOffered = remember { services.modem.samsungWindow.available() } && modemState.source?.rooted != true
     val lines by settings.modemOnMap.state.collectAsStateWithLifecycle()
-    val keptFiles by services.cellFiles.files.collectAsStateWithLifecycle()
+    val keptFiles by services.cellFiles.layers.collectAsStateWithLifecycle()
     val themeFade = LocalThemeFade.current
     val activity = LocalActivity.current
-    val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    // Room for the floating bar.
+    val barRoom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 90.dp
 
     Box(
         modifier
@@ -83,6 +101,7 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .verticalScroll(rememberScrollState())
+                .clearOfSides()
                 .readingWidth()
                 .padding(horizontal = 12.dp),
         ) {
@@ -119,13 +138,17 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                         SwitchRow(stringResource(R.string.modem_on_map), null, lines) { settings.modemOnMap.set(it) }
                     }
                 }
-                FilesSettingsGroup(services.cellFiles, onShowFile)
+                FilesSettingsGroup(services.cellFiles, services.logSweep, onShowFile, onCollected, barRoom)
 
                 // Qualcomm with root: DIAG over DCI (coexists with other diagnostic apps) or memory-device mode; a
                 // change restarts the helper. Raw diagnostics in logs are off by default: logs grow many times larger.
-                if (qualcomm || shannon || mediatek) {
+                if (qualcomm || shannon || mediatek || unisoc) {
                     SettingsGroup(stringResource(R.string.nav_section_modem)) {
-                        if (qualcomm) {
+                        AnimatedVisibility(
+                            qualcomm,
+                            enter = expandVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeIn(tween(FAMILY_MS - 60)),
+                            exit = shrinkVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeOut(tween(FAMILY_MS - 60)),
+                        ) {
                             StackedRow(stringResource(R.string.set_diag_mode), plain(stringResource(R.string.set_diag_mode_hint))) {
                                 Segmented(
                                     listOf(
@@ -137,36 +160,48 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                                 )
                             }
                         }
-                        if (qualcomm || mediatek) {
-                            var askAll by rememberSaveable { mutableStateOf(false) }
-                            val hint = if (mediatek) R.string.set_raw_diag_hint_mtk else R.string.set_raw_diag_hint
-                            StackedRow(stringResource(R.string.set_raw_diag), plain(stringResource(hint))) {
-                                Segmented(
-                                    listOf(
-                                        Segment(com.efira.app.core.RawDiag.OFF, stringResource(R.string.set_raw_diag_off)),
-                                        Segment(com.efira.app.core.RawDiag.STANDARD, stringResource(R.string.set_raw_diag_standard)),
-                                        Segment(com.efira.app.core.RawDiag.ALL, stringResource(R.string.set_raw_diag_all)),
-                                    ),
-                                    rawDiag,
-                                    { if (it == com.efira.app.core.RawDiag.ALL && rawDiag != it) askAll = true else settings.modemRawDiag.set(it) },
-                                )
-                                RawDiagNote(rawDiag, mediatek)
-                            }
-                            if (askAll) {
-                                RawDiagAllDialog(
-                                    onRecord = { settings.modemRawDiag.set(com.efira.app.core.RawDiag.ALL); askAll = false },
-                                    onDismiss = { askAll = false },
-                                    mediatek = mediatek,
-                                )
-                            }
-                        } else {
-                            // Shannon gives everything at the first level already: on or off only.
-                            SwitchRow(stringResource(R.string.set_raw_diag), stringResource(R.string.set_raw_diag_hint_shannon), rawDiag != com.efira.app.core.RawDiag.OFF) {
-                                settings.modemRawDiag.set(if (it) com.efira.app.core.RawDiag.STANDARD else com.efira.app.core.RawDiag.OFF)
+                        // Qualcomm's and MediaTek's three levels (0), or Shannon's and UNISOC's on / off with its hint: keyed on
+                        // the hint, so a row that fades out keeps its own text.
+                        val switchHint = when {
+                            qualcomm || mediatek -> 0
+                            unisoc -> R.string.set_raw_diag_hint_unisoc
+                            else -> R.string.set_raw_diag_hint_shannon
+                        }
+                        AnimatedContent(switchHint, transitionSpec = { fadeIn(tween(FAMILY_MS)) togetherWith fadeOut(tween(FAMILY_MS - 60)) }, label = "rawDiag") { hintRes ->
+                            if (hintRes == 0) {
+                                var askAll by rememberSaveable { mutableStateOf(false) }
+                                val hint = if (mediatek) R.string.set_raw_diag_hint_mtk else R.string.set_raw_diag_hint
+                                StackedRow(stringResource(R.string.set_raw_diag), plain(stringResource(hint))) {
+                                    Segmented(
+                                        listOf(
+                                            Segment(com.efira.app.core.RawDiag.OFF, stringResource(R.string.set_raw_diag_off)),
+                                            Segment(com.efira.app.core.RawDiag.STANDARD, stringResource(R.string.set_raw_diag_standard)),
+                                            Segment(com.efira.app.core.RawDiag.ALL, stringResource(R.string.set_raw_diag_all)),
+                                        ),
+                                        rawDiag,
+                                        { if (it == com.efira.app.core.RawDiag.ALL && rawDiag != it) askAll = true else settings.modemRawDiag.set(it) },
+                                    )
+                                    RawDiagNote(rawDiag, mediatek)
+                                }
+                                if (askAll) {
+                                    RawDiagAllDialog(
+                                        onRecord = { settings.modemRawDiag.set(com.efira.app.core.RawDiag.ALL); askAll = false },
+                                        onDismiss = { askAll = false },
+                                        mediatek = mediatek,
+                                    )
+                                }
+                            } else {
+                                // Shannon gives everything at the first level already, UNISOC its one log stream: on or off only.
+                                SwitchRow(stringResource(R.string.set_raw_diag), stringResource(hintRes), rawDiag != com.efira.app.core.RawDiag.OFF) {
+                                    settings.modemRawDiag.set(if (it) com.efira.app.core.RawDiag.STANDARD else com.efira.app.core.RawDiag.OFF)
+                                }
                             }
                         }
                         if (shannon && menuPortOffered) {
                             SwitchRow(stringResource(R.string.set_menu_over_port), stringResource(R.string.set_menu_over_port_hint), menuOverPort) { settings.shannonMenuOverPort.set(it) }
+                        }
+                        if (samsungWindowOffered) {
+                            com.efira.app.ui.modem.SamsungServiceModeRow(services.modem)
                         }
                     }
                 }
@@ -188,10 +223,16 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                 // The caption setting is the same one the screenshot preview toggles.
                 SettingsGroup(stringResource(R.string.set_group_screenshots)) {
                     SwitchRow(stringResource(R.string.set_shot_button), stringResource(R.string.set_shot_button_hint), shotButton) { settings.screenshotButton.set(it) }
-                    SwitchRow(stringResource(R.string.set_shot_full_page), stringResource(R.string.set_shot_full_page_hint), shotFullPage) { settings.screenshotFullPage.set(it) }
-                    SwitchRow(stringResource(R.string.set_shot_trim), stringResource(R.string.set_shot_trim_hint), shotTrim) { settings.screenshotTrim.set(it) }
-                    SwitchRow(stringResource(R.string.set_shot_caption), stringResource(R.string.set_shot_caption_hint), shotCaption) { settings.screenshotCaption.set(it) }
-                    ShotPopupRows(settings)
+                    // The rest shapes only the button's shots.
+                    ShotButtonRows(shotButton) {
+                        SwitchRow(stringResource(R.string.set_shot_full_page), stringResource(R.string.set_shot_full_page_hint), shotFullPage) { settings.screenshotFullPage.set(it) }
+                        InsetLine()
+                        SwitchRow(stringResource(R.string.set_shot_trim), stringResource(R.string.set_shot_trim_hint), shotTrim) { settings.screenshotTrim.set(it) }
+                        InsetLine()
+                        SwitchRow(stringResource(R.string.set_shot_caption), stringResource(R.string.set_shot_caption_hint), shotCaption) { settings.screenshotCaption.set(it) }
+                        InsetLine()
+                        ShotPopupRows(settings)
+                    }
                 }
 
                 BackupGroup(services)
@@ -202,8 +243,6 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                 }
 
                 Column {
-                    // Room for the floating bar.
-                    val barRoom = bottomInset + 90.dp
                     SettingsFooter(services, barRoom)
                     Spacer(Modifier.height(barRoom))
                 }
@@ -211,3 +250,6 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
         }
     }
 }
+
+/** Rows that change with the modem family, on its one change at run time (UNISOC ruled out). */
+private const val FAMILY_MS = 220

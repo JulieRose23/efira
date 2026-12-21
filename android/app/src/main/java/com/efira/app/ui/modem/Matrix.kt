@@ -401,13 +401,14 @@ internal fun Share(percent: Double?) {
     AmountBar(percent, 100.0, percent?.let { "${trim(it)} %" })
 }
 
+/** A throughput figure; a dash where nothing was measured ([mbps] null), with the unit kept in place. */
 @Composable
-internal fun Total(label: String, mbps: Double, modifier: Modifier = Modifier) {
+internal fun Total(label: String, mbps: Double?, modifier: Modifier = Modifier) {
     val colors = appColors
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Text(label, style = AppType.px11, color = colors.mutedForeground)
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(rate(mbps), style = AppType.xl.copy(fontFeatureSettings = "tnum", fontWeight = FontWeight(600)), color = ModemInk.value)
+            Text(mbps?.let(::rate) ?: "–", style = AppType.xl.copy(fontFeatureSettings = "tnum", fontWeight = FontWeight(600)), color = ModemInk.value)
             Text("Mbps", style = AppType.px11, color = colors.mutedForeground, modifier = Modifier.padding(bottom = 4.dp))
         }
     }

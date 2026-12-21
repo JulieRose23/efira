@@ -32,18 +32,17 @@ class PlmnNames private constructor(private val countries: Map<String, String>, 
             loaded ?: read(context).also { loaded = it }
         }
 
-        private fun read(context: Context): PlmnNames {
+        private fun read(context: Context): PlmnNames =
+            runCatching { context.assets.open("plmn.tsv").bufferedReader().useLines(::parse) }.getOrElse { parse(emptySequence()) }
+
+        internal fun parse(lines: Sequence<String>): PlmnNames {
             val countries = HashMap<String, String>(256)
             val networks = HashMap<String, String>(4096)
-            runCatching {
-                context.assets.open("plmn.tsv").bufferedReader().useLines { lines ->
-                    for (line in lines) {
-                        if (line.startsWith('#')) continue
-                        val tab = line.indexOf('\t').takeIf { it > 0 } ?: continue
-                        val code = line.substring(0, tab)
-                        if (code.length == 3) countries[code] = line.substring(tab + 1) else networks[code] = line.substring(tab + 1)
-                    }
-                }
+            for (line in lines) {
+                if (line.startsWith('#')) continue
+                val tab = line.indexOf('\t').takeIf { it > 0 } ?: continue
+                val code = line.substring(0, tab)
+                if (code.length == 3) countries[code] = line.substring(tab + 1) else networks[code] = line.substring(tab + 1)
             }
             return PlmnNames(countries, networks)
         }

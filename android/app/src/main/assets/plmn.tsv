@@ -1,4 +1,4 @@
-# MCC → ISO 3166 country; MCC+MNC → network. Android Open Source Project data (Apache 2.0), carrier list version 134217771; 413 names replaced by tools/plmn_fixes.tsv; 479 networks added from the English Wikipedia lists of mobile network codes (CC BY-SA 4.0), tools/plmn_wikipedia.tsv.
+# MCC → ISO 3166 country; MCC+MNC → network. Android Open Source Project data (Apache 2.0), carrier list version 134217771; 414 names replaced by tools/plmn_fixes.tsv; 479 networks added from the English Wikipedia lists of mobile network codes (CC BY-SA 4.0), tools/plmn_wikipedia.tsv; 10 satellite networks named by tools/plmn_satellite.tsv.
 202	gr
 204	nl
 206	be
@@ -240,7 +240,7 @@
 746	sr
 748	uy
 750	fk
-00101	Test Network, Used by GSM test equipment
+00101	Test network
 001001	Test network
 20200	Inter Telecom
 20201	COSMOTE
@@ -339,7 +339,7 @@
 21408	Euskaltel
 21409	Orange
 21414	Avatel
-21416	Telecable
+21416	Orange SpaceX
 21417	mobilR
 21418	ONO
 21419	Simyo
@@ -453,7 +453,7 @@
 23292	ArgoNET
 23400	BT
 23401	Vectone Mobile
-23402	O2
+23402	O2 Satellite
 23403	Airtel-Vodafone
 23404	Wave Mobile
 23405	Spitfire Network Services Ltd
@@ -661,6 +661,7 @@
 25506	lifecell
 25507	3Mob
 25521	PEOPLEnet
+255707	Kyivstar-SpaceX
 25701	A1 BY
 25702	MTS
 25704	life:)
@@ -864,7 +865,7 @@
 302710	Globalstar
 302720	Rogers
 302721	Rogers
-302723	Rogers
+302723	Rogers Satellite
 302760	Public Mobile
 302780	Sask Tel Mobility
 302781	Sask Tel Mobility
@@ -983,7 +984,7 @@
 310800	T-Mobile
 310810	Pacific Lightwave
 310820	Verizon
-310830	T-Mobile
+310830	T-Mobile SpaceX
 310840	telna Mobile
 310850	Aeris Communications, Inc.
 310860	TX RSA 15B2, LP dba Five Star Wireless
@@ -1133,7 +1134,7 @@
 312150	NorthwestCell
 312160	Chat Mobility
 312180	Limitless Mobile
-312190	T-Mobile
+312190	T-Mobile TXT911
 312210	Aspenta
 312250	T-Mobile
 312290	strata
@@ -1775,7 +1776,7 @@
 44052	au
 44053	au
 44054	au
-44055	au
+44055	au Starlink Direct
 44100	Wireless City Planning
 441200	Soracom
 441205	Katch Network
@@ -1909,7 +1910,7 @@
 50508	One.Tel GSM 1800 Pty. Ltd.
 50509	Airnet Commercial Australia Ltd.
 50510	Norfolk Telecom
-50511	Telstra
+50511	Telstra SpaceX
 50512	Hutchison Telecommunications (Australia) Pty. Ltd.
 50513	RailCorp
 50514	AAPT Ltd.
@@ -1983,7 +1984,7 @@
 53003	Woosh Wireless - CDMA Network
 53005	Spark
 53011	Tū Ātea
-53013	One NZ
+53013	One NZ SpaceX
 53024	2degrees
 53602	Digicel
 53701	bmobile
@@ -2374,7 +2375,7 @@
 72432	Algar Telecom
 72433	Algar Telecom
 72434	Algar Telecom
-72435	Telcom
+72435	Vivo Starlink
 72437	Telergipe Cel
 72438	Claro BR
 72439	Nextel

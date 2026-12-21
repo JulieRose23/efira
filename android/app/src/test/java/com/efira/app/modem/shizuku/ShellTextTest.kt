@@ -229,6 +229,29 @@ class ShellTextTest {
     }
 
     @Test
+    fun aCarrierOfZerosIsTheNrLegAndroidHasAlready() {
+        // SM8550, Android 15, NSA (real line): the radio lists the NR leg as zeros, Android's cell list names it.
+        val carriers = RegistryDump.carriers(
+            "[{mConnectionStatus=PrimaryServing,mCellBandwidthDownlinkKhz=10000,mCellBandwidthUplinkKhz=0,mNetworkType=LTE_CA,mFrequencyRange=UNKNOWN,mDownlinkChannelNumber=0,mUplinkChannelNumber=0,mContextIds=[0, 1],mPhysicalCellId=273,mBand=0,mDownlinkFrequency=0,mUplinkFrequency=0}, " +
+                "{mConnectionStatus=SecondaryServing,mCellBandwidthDownlinkKhz=0,mCellBandwidthUplinkKhz=0,mNetworkType=NR,mFrequencyRange=UNKNOWN,mDownlinkChannelNumber=0,mUplinkChannelNumber=0,mContextIds=[1],mPhysicalCellId=0,mBand=0,mDownlinkFrequency=0,mUplinkFrequency=0}]",
+        )
+        assertEquals(listOf(ShellCarrier(true, Rat.LTE, 273, null, null, 10_000), ShellCarrier(false, Rat.NR, null, null, null, null)), carriers)
+        val serving = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 273, arfcn = 1602, band = 3, rsrp = -80.0)
+        val leg = RadioCell(Rat.NR, CellRole.SECONDARY, pci = 983, arfcn = 474_250, band = 40, rsrp = -96.0)
+        val merged = sim(serving, leg, mode = NetworkMode.NR_NSA).withCarriers(carriers)
+        assertEquals(listOf(leg), merged.secondary)
+        // Without the leg in Android's list the blank still marks one: a cell with nothing known, not cell 0.
+        val alone = sim(serving).withCarriers(carriers)
+        assertEquals(NetworkMode.NR_NSA, alone.mode)
+        assertEquals(listOf(RadioCell(Rat.NR, CellRole.SECONDARY)), alone.secondary)
+        // With a width, PCI 0 is cell 0.
+        assertEquals(
+            listOf(ShellCarrier(false, Rat.NR, 0, null, null, 20_000)),
+            RegistryDump.carriers("[{mConnectionStatus=SecondaryServing,mCellBandwidthDownlinkKhz=20000,mNetworkType=NR,mDownlinkChannelNumber=0,mPhysicalCellId=0,mBand=0}]"),
+        )
+    }
+
+    @Test
     fun shannonsNrCarrierByItsCentreIsTheCellAndroidHasBySsb() {
         // Pixel 9, Telekom NSA: the registry names n78 by the carrier centre (643666), Android's cell list names the NR
         // leg's primary by its SSB (641760).
@@ -686,5 +709,30 @@ class ShellTextTest {
         assertEquals(links, tracker.of(0)!!.links)
         assertTrue(tracker.on(QcDecode.log(ShellLogs.links(10, 7_000, 1, emptyList())) as ShellLinks))
         assertEquals(emptyList<Any>(), tracker.of(0)!!.links)
+    }
+
+    @Test
+    fun phoneDumpCarriersFallbackAndLocalLogsStop() {
+        val dump = """
+            Phone 0:
+              mPhoneId=0
+              mPhysicalChannelConfigs=[{connectionStatus=1, networkType=13, earfcn=1300, pci=123, band=3, bandwidth=20}, {connectionStatus=2, networkType=20, nrArfcn=641760, pci=42, band=78, cellBandwidthDownlinkKhz=100000}]
+            Phone 1:
+              mPhoneId=1
+              mPhysicalChannelConfigs=[]
+            Local Logs:
+              Phone 0:
+              mPhysicalChannelConfigs=[{connectionStatus=1, networkType=13, earfcn=9999, pci=99, band=1, bandwidth=5}]
+        """.trimIndent()
+        val parsed = PhoneDump.parseCarriers(dump)
+        assertEquals(setOf(0, 1), parsed.keys)
+        assertEquals(
+            listOf(
+                ShellCarrier(primary = true, rat = Rat.LTE, pci = 123, arfcn = 1300, band = 3, bandwidthKhz = 20_000),
+                ShellCarrier(primary = false, rat = Rat.NR, pci = 42, arfcn = 641760, band = 78, bandwidthKhz = 100_000),
+            ),
+            parsed[0],
+        )
+        assertEquals(emptyList<ShellCarrier>(), parsed[1])
     }
 }

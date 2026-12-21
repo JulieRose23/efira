@@ -9,6 +9,17 @@ class NrGuti(val mcc: String, val mnc: String, val amfRegion: Int, val amfSet: I
     val tmsiHex: String get() = "%08X".format(tmsi)
 }
 
+/** One 5G QoS flow inside a PDU session (TS 24.501 §9.11.4.12, IE 0x79). */
+data class NrQosFlow(
+    val qfi: Int,
+    val fiveQi: Int? = null,
+    val gfbrDown: String? = null,
+    val gfbrUp: String? = null,
+    val mfbrDown: String? = null,
+    val mfbrUp: String? = null,
+    val default: Boolean = false,
+)
+
 /** A 5G PDU session as set up by the network. */
 class PduSession(
     val identity: Int,
@@ -25,6 +36,8 @@ class PduSession(
     val sd: String?,
     /** P-CSCF addresses from the session's extended PCO. */
     val pcscf: List<String> = emptyList(),
+    /** All authorized QoS flows of this PDU session (TS 24.501 §9.11.4.12), ordered by QFI. */
+    val qosFlows: List<NrQosFlow> = emptyList(),
 )
 
 /**
@@ -116,13 +129,13 @@ internal object Nas5g {
         val ambr = m.copyOfRange(ambrAt + 1, ambrAt + 1 + ambrLength)
         val ies = ies(m, ambrAt + 1 + ambrLength, tv2 = setOf(0x59, 0x56))
         val defaultFlow = defaultQfi(m.copyOfRange(7, ambrAt))
-        val flows = flows(ies[0x79])
+        val qosFlows = applyFlowOps(emptyList(), flowOps(ies[0x79]), defaultFlow)
         val address = ies[0x29]
         val type = address?.firstOrNull()?.toInt()?.and(0x07)
         val slice = ies[0x22]
         return PduSession(
             identity = m[1].toInt() and 0xFF,
-            fiveQi = (defaultFlow?.let(flows::get) ?: flows.values.firstOrNull()),
+            fiveQi = (defaultFlow?.let { q -> qosFlows.firstOrNull { it.qfi == q }?.fiveQi } ?: qosFlows.firstOrNull()?.fiveQi),
             dnn = ies[0x25]?.let(::labels),
             ipv4 = when (type) {
                 1 -> address.takeIf { it.size >= 5 }?.let { ipv4(it, 1) }
@@ -135,14 +148,57 @@ internal object Nas5g {
             sst = slice?.firstOrNull()?.toInt()?.and(0xFF),
             sd = slice?.takeIf { it.size >= 4 }?.copyOfRange(1, 4)?.joinToString("") { "%02X".format(it) },
             pcscf = Pco.pcscf(ies[0x7B]),
+            qosFlows = qosFlows,
         )
     }
 
-    /** The session AMBR a PDU Session Modification Command changes (IE 0x2A), down and up; null without one. */
-    fun modifiedAmbr(m: ByteArray): Pair<String?, String?>? {
+    /** Changes carried by a PDU Session Modification Command (0xCB): session AMBR (0x2A), QoS flow ops (0x79), default QFI (0x7A). */
+    internal data class Modification(
+        val ambrDown: String?,
+        val ambrUp: String?,
+        val flowOps: List<FlowOp>,
+        val defaultQfi: Int?,
+    )
+
+    internal data class FlowOp(val op: Int, val flow: NrQosFlow)
+
+    /** Parses a PDU Session Modification Command (0xCB); null if it carries neither AMBR nor QoS flow updates. */
+    fun modified(m: ByteArray): Modification? {
         if (m.size < 4 || m[0].toInt() and 0xFF != SM || m[3].toInt() and 0xFF != 0xCB) return null
-        val ambr = ies(m, 4, tv2 = setOf(0x59, 0x56))[0x2A]?.takeIf { it.size >= 6 } ?: return null
-        return rate(ambr[0].toInt() and 0xFF, u16(ambr, 1)) to rate(ambr[3].toInt() and 0xFF, u16(ambr, 4))
+        val ies = ies(m, 4, tv2 = setOf(0x59, 0x56))
+        val ambr = ies[0x2A]?.takeIf { it.size >= 6 }
+        val down = ambr?.let { rate(it[0].toInt() and 0xFF, u16(it, 1)) }
+        val up = ambr?.let { rate(it[3].toInt() and 0xFF, u16(it, 4)) }
+        val ops = flowOps(ies[0x79])
+        val defQfi = ies[0x7A]?.let(::defaultQfi)
+        if (down == null && up == null && ops.isEmpty()) return null
+        return Modification(down, up, ops, defQfi)
+    }
+
+    /** Applies create (1), delete (2), and modify (3) QoS flow operations to [existing], returning flows ordered by QFI. */
+    internal fun applyFlowOps(existing: List<NrQosFlow>, ops: List<FlowOp>, defaultQfi: Int? = null): List<NrQosFlow> {
+        val map = LinkedHashMap<Int, NrQosFlow>()
+        for (f in existing) map[f.qfi] = if (defaultQfi != null) f.copy(default = f.qfi == defaultQfi) else f
+        for ((op, incoming) in ops) {
+            val isDefault = defaultQfi?.let { it == incoming.qfi } ?: map[incoming.qfi]?.default ?: false
+            when (op) {
+                2 -> map.remove(incoming.qfi)
+                3 -> {
+                    val prev = map[incoming.qfi]
+                    map[incoming.qfi] = if (prev == null) incoming.copy(default = isDefault) else NrQosFlow(
+                        qfi = incoming.qfi,
+                        fiveQi = incoming.fiveQi ?: prev.fiveQi,
+                        gfbrDown = incoming.gfbrDown ?: prev.gfbrDown,
+                        gfbrUp = incoming.gfbrUp ?: prev.gfbrUp,
+                        mfbrDown = incoming.mfbrDown ?: prev.mfbrDown,
+                        mfbrUp = incoming.mfbrUp ?: prev.mfbrUp,
+                        default = isDefault,
+                    )
+                }
+                else -> map[incoming.qfi] = incoming.copy(default = isDefault)
+            }
+        }
+        return map.values.sortedBy { it.qfi }
     }
 
     /**
@@ -167,20 +223,37 @@ internal object Nas5g {
         return null
     }
 
-    /** QoS flow descriptions (QFI, operation, parameters; 0x01 is the 5QI) as QFI to 5QI. */
-    private fun flows(ie: ByteArray?): Map<Int, Int> {
-        val out = LinkedHashMap<Int, Int>()
-        if (ie == null) return out
+    /** QoS flow descriptions (TS 24.501 §9.11.4.12): QFI, operation code (1 create, 2 delete, 3 modify) and parameters. */
+    private fun flowOps(ie: ByteArray?): List<FlowOp> {
+        if (ie == null) return emptyList()
+        val out = ArrayList<FlowOp>()
         var at = 0
         while (at + 3 <= ie.size) {
             val qfi = ie[at].toInt() and 0x3F
+            val op = (ie[at + 1].toInt() ushr 5) and 0x07
+            val nParams = ie[at + 2].toInt() and 0x3F
             var cursor = at + 3
-            repeat(ie[at + 2].toInt() and 0x3F) {
+            var fiveQi: Int? = null
+            var gfbrUp: String? = null
+            var gfbrDown: String? = null
+            var mfbrUp: String? = null
+            var mfbrDown: String? = null
+            for (i in 0 until nParams) {
                 if (cursor + 2 > ie.size) return out
+                val id = ie[cursor].toInt() and 0xFF
                 val length = ie[cursor + 1].toInt() and 0xFF
-                if (ie[cursor].toInt() and 0xFF == 0x01 && length >= 1 && cursor + 2 < ie.size) out[qfi] = ie[cursor + 2].toInt() and 0xFF
-                cursor += 2 + length
+                val start = cursor + 2
+                if (start + length > ie.size) return out
+                when (id) {
+                    0x01 -> if (length >= 1) fiveQi = ie[start].toInt() and 0xFF
+                    0x02 -> if (length >= 3) gfbrUp = rate(ie[start].toInt() and 0xFF, u16(ie, start + 1))
+                    0x03 -> if (length >= 3) gfbrDown = rate(ie[start].toInt() and 0xFF, u16(ie, start + 1))
+                    0x04 -> if (length >= 3) mfbrUp = rate(ie[start].toInt() and 0xFF, u16(ie, start + 1))
+                    0x05 -> if (length >= 3) mfbrDown = rate(ie[start].toInt() and 0xFF, u16(ie, start + 1))
+                }
+                cursor = start + length
             }
+            out += FlowOp(op, NrQosFlow(qfi, fiveQi, gfbrDown, gfbrUp, mfbrDown, mfbrUp))
             at = cursor
         }
         return out

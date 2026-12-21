@@ -195,5 +195,33 @@ class MtkHoldTest {
         sim = MediatekSource.withRecords(android(NetworkMode.LTE, androidLeg.copy(role = CellRole.NEIGHBOUR)), lte + measured(nrPrimary, 600, 400)).snapshot.sims.single()
         assertEquals(NetworkMode.LTE, sim.mode)
         assertEquals("", sim.nr())
+        // PSCell change on carrier 0 (PCI 239 -> 237, real Dimensity 800U 0x9001 v2): the old cell still within its
+        // hold window is replaced on carrier 0 rather than shown as a second empty NR leg beside the new one.
+        val nr239 = "11400100180a0190294a0290dc899c6e8201019802ef2000c0968913060000006022000004010000bbffbbffb9ff0080008000000303038080000000b8ffb8ffb6ff0080008000001d1d1c8080000000" +
+            "6022000005000000afffafffadff008000800000f7f7f78080000000b8ffb8ffb6ff0080008000001210128080000000" +
+            "6022000001000000a6ffa6ffa3ff008000800000eeeeee8080000000b8ffb8ffb6ff0080008000000707068080000000" +
+            "6022000000000000aaffaaffa7ff008000800000f2f2f18080000000b8ffb8ffb6ff0080008000000707068080000000" +
+            "6022000003000000a4ffa4ffa3ff008000800000edeced8080000000b8ffb8ffb6ff0080008000000807088080000000" +
+            "6022000002000000a2ffa2ffa0ff008000800000ebebea8080000000b8ffb8ffb6ff0080008000000807088080000000"
+        val nr237 = "11600200180a0190296a0390fb8f9e6e82013a8c02ed2000c09689130c0000002822000001000000b0ffb0ffa8ff0080008000000101008080000000aeffaeffa8ff00800080000011110e8080000000" +
+            "2822000000000000a4ffa4ffa2ff008000800000faf6fa8080000000aeffaeffa8ff0080008000000303038080000000" +
+            "2822000002010000a0ffa0ff9eff008000800000f6f3f68080000000aeffaeffa8ff0080008000000302038080000000" +
+            "2822000005000000a3ffa3ff99ff008000800000f6f6f18080000000aeffaeffa8ff0080008000000000f68080000000" +
+            "2822000004000000a1ffa1ff9dff008000800000f5f3f58080000000aeffaeffa8ff0080008000000000ff8080000000" +
+            "2822000003000000a2ffa2ffa2ff008000800000f6f5f68080000000aeffaeffa8ff0080008000000300038080000000" +
+            "3022000001000000b0ffb0ffa8ff0080008000000000ff8080000000afffafffa9ff0080008000000f0f0e8080000000" +
+            "3022000000000000a4ffa4ffa3ff008000800000faf5fa8080000000afffafffa9ff0080008000000402048080000000" +
+            "3022000002010000a4ffa4ff9dff008000800000f5f5f48080000000afffafffa9ff0080008000000505008080000000" +
+            "3022000005000000a7ffa7ff9eff008000800000f8f8f58080000000afffafffa9ff0080008000000101f98080000000" +
+            "3022000004000000a3ffa3ffa0ff008000800000f7f4f78080000000afffafffa9ff0080008000000303018080000000" +
+            "3022000003000000a3ffa3ffa1ff008000800000f8f5f88080000000afffafffa9ff0080008000000500058080000000"
+        val handover = MtkNr.Measurings()
+        val hoRecords = measured(ltePrimary, 50, 100, count = 12) + measured(nr239, 500, 200, count = 3) + measured(nr237, 100, 200, count = 2)
+        handover.on(hoRecords, 60_000)
+        assertEquals(listOf(237), handover.leg().map { it.pci })
+        // Distinct carriers (carrier 0 and carrier 1) both stay in the leg.
+        val twoCarriers = MtkNr.Measurings()
+        twoCarriers.on(measured(ltePrimary, 50, 100, count = 12) + measured(nrPrimary, 100, 400, count = 3) + measured(nrSecondary, 200, 400, count = 3), 70_000)
+        assertEquals(setOf(598, 625), twoCarriers.leg().map { it.pci }.toSet())
     }
 }

@@ -1,6 +1,7 @@
 package com.efira.app.ui.modem
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -16,6 +17,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.PageInfo
+import androidx.compose.foundation.pager.PagerLayoutInfo
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
@@ -24,6 +27,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -41,9 +45,11 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
 import com.efira.app.ui.components.AppIcon
-import com.efira.app.ui.components.longScreenshotTaken
+import com.efira.app.ui.components.hiddenInLongScreenshot
 import com.efira.app.ui.components.pressTint
 import com.efira.app.ui.theme.appColors
+import kotlin.math.floor
+import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
 /**
@@ -105,28 +111,49 @@ internal fun ShareList(at: ListAt, arrow: (ListAt, Boolean) -> Unit) {
     }
 }
 
+/** A list page's key in [NewestArrow]'s lists: its page, and whether it is in the column at the left (WideColumns). */
+internal fun arrowKey(page: ModemPage, beside: Boolean): Int = if (beside) -1 - page.ordinal else page.ordinal
+
 /**
  * Back to the newest rows once the list in view has left them, pointing where they are. It stands over the pages
- * beside their dots, for the page in view. [lists]: the list pages' scroll states by page index (ShareList). With [span]
- * pages on screen (WideColumns) it serves the rightmost list among them and stands at that page's end, [fromEnd] px
- * in from the pager's end for a page that many columns left of the last.
+ * beside their dots, for the page in view. [lists]: the list pages' scroll states by [arrowKey] (ShareList). With [span]
+ * pages on screen (WideColumns) it serves the rightmost list among them, else the one in the column at their left
+ * ([beside]), and stands at that page's end, [fromEnd] px in from the pager's end for a page that many columns left
+ * of the last (the column at the left is [span] columns left); [rise] px higher there, for the dots.
  */
 @Composable
-internal fun NewestArrow(lists: Map<Int, ListAt>, pager: PagerState, modifier: Modifier, span: Int = 1, fromEnd: Density.(columns: Int) -> Int = { 0 }) {
+internal fun NewestArrow(
+    lists: Map<Int, ListAt>, pager: PagerState, modifier: Modifier, span: Int = 1, beside: PagerState? = null,
+    rise: Density.(fromEnd: Int) -> Int = { 0 }, fromEnd: Density.(columns: Int) -> Int = { 0 },
+) {
     val colors = appColors
     val scope = rememberCoroutineScope()
-    val first = pager.currentPage
-    val page = (first + span - 1 downTo first).firstOrNull { lists[it] != null }
-    val at = page?.let { lists[it] }
-    val left = remember { intArrayOf(0) }
-    if (page != null) left[0] = first + span - 1 - page
+    val served by remember(lists, pager, span, beside) { derivedStateOf { servedList(lists, pager, span, beside) } }
+    val at = served?.first
     // The last list in view, for the arrow's way out once its page has gone.
     val kept = remember { arrayOfNulls<ListAt>(1) }
     if (at != null) kept[0] = at
     val shown = kept[0]
+    // Columns from the end: it moves to another page's end rather than leaping there; out of sight it is put there.
+    val place = remember { Animatable(0f) }
+    val visible = at?.away?.value == true
+    served?.second?.let { column ->
+        LaunchedEffect(column) {
+            if (visible) place.animateTo(column.toFloat(), tween(ARROW_MS, easing = ArrowEase)) else place.snapTo(column.toFloat())
+        }
+    }
     AnimatedVisibility(
-        at?.away?.value == true && !longScreenshotTaken(),
-        modifier.offset { IntOffset(-fromEnd(left[0]), 0) },
+        visible,
+        // Hidden at draw time rather than AnimatedVisibility exit so it vanishes before the first captured frame.
+        modifier.hiddenInLongScreenshot().offset {
+            val column = place.value
+            val low = floor(column).toInt()
+            val part = column - low
+            val near = fromEnd(low)
+            val far = if (part > 0f) fromEnd(low + 1) else near
+            val lift = rise(near)
+            IntOffset(-near - ((far - near) * part).roundToInt(), -lift - ((rise(far) - lift) * part).roundToInt())
+        },
         enter = fadeIn(tween(ARROW_MS, easing = ArrowEase)) + slideInHorizontally(tween(ARROW_MS, easing = ArrowEase)) { it / 2 },
         exit = fadeOut(tween(150, easing = ArrowEase)) + slideOutHorizontally(tween(150, easing = ArrowEase)) { it / 2 },
     ) {
@@ -152,8 +179,38 @@ internal fun NewestArrow(lists: Map<Int, ListAt>, pager: PagerState, modifier: M
 
 private val ARROW = 40.dp
 
+/**
+ * The list [NewestArrow] serves and its columns from the pager's end: the rightmost mostly in view. Read off the pages
+ * as laid out, by key: a page's index moves when the set changes, before the composition here knows.
+ */
+private fun servedList(lists: Map<Int, ListAt>, pager: PagerState, span: Int, beside: PagerState?): Pair<ListAt, Int>? {
+    val info = pager.layoutInfo
+    val step = info.pageSize + info.pageSpacing
+    if (step > 0) for (page in info.visiblePagesInfo.sortedByDescending { it.offset }) {
+        val list = (page.key as? ModemPage)?.takeIf { mostlyInView(page, info) }?.let { lists[arrowKey(it, false)] } ?: continue
+        return list to ((info.viewportEndOffset - page.offset - info.pageSize) / step.toFloat()).roundToInt().coerceIn(0, span - 1)
+    }
+    val other = beside?.layoutInfo ?: return null
+    val page = other.visiblePagesInfo.firstOrNull { mostlyInView(it, other) }?.key as? ModemPage ?: return null
+    return lists[arrowKey(page, true)]?.let { it to span }
+}
+
+private fun mostlyInView(page: PageInfo, info: PagerLayoutInfo): Boolean =
+    minOf(page.offset + info.pageSize, info.viewportEndOffset) - maxOf(page.offset, info.viewportStartOffset) > info.pageSize / 2
+
+/** Px the arrow, [fromEnd] px in from the end of a row [width] px wide, rises to stand clear of the dots in its middle. */
+internal fun Density.clearOfDots(fromEnd: Int, width: Int, dots: Int): Int {
+    val end = width - ARROW_END.roundToPx() - fromEnd
+    val half = dotsWidthPx(dots) / 2
+    val over = end > width / 2 - half && end - ARROW.roundToPx() < width / 2 + half
+    return if (over) (DOTS_HEIGHT + ARROW_CLEAR - ARROW_RISE).roundToPx() else 0
+}
+
 /** The arrow's place: in from the screen's end (the rows' end, 12 dp, and 8 dp more), and its bottom over the dots'. */
 internal val ARROW_END = 20.dp
 internal val ARROW_RISE = 12.dp
+
+/** Room between the arrow and the dots under it, the capsule grown while scrubbing included. */
+private val ARROW_CLEAR = 8.dp
 private const val ARROW_MS = 200
 private val ArrowEase = CubicBezierEasing(0f, 0f, 0.2f, 1f)

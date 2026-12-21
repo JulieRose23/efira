@@ -1,5 +1,6 @@
 package com.efira.app.modem.mtk
 
+import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
@@ -105,7 +106,10 @@ object MtkSignal {
         "NR_RRC_BCCH_DL_SCH" to 1310, "NR_RRC_PCCH" to 1311, "NR_RRC_DL_CCCH" to 1312, "NR_RRC_UL_CCCH" to 1313, "NR_RRC_UL_CCCH1" to 1314, "NR_RRC_FREQ_BAND_LIST_IE" to 1316,
         "NR_SIB1" to 1317, "NR_SystemInformation" to 1318, "NR_RRC_UE_CAPABILITY_REQUEST_FILTER_NR_IE" to 1390,
         "NR_RRC_CAPABILITY_REQUEST_FILTER_COMMON_IE" to 1391, "NR_RRC_CAPABILITY_ENQUIRY_EXT_IE" to 1392,
+        "LTE_RRC_SBCCH_SL_BCH" to 710, "LTE_RRC_SBCCH_SL_BCH_V2X" to 711,
+        "NR_RRC_SBCCH_SL_BCH" to 1319, "NR_RRC_SCCH" to 1320,
         "NAS_EPS" to 800, "NAS_EPS_PLAIN" to 801, "NAS_5GS" to 802, "NAS_5GSM" to 803, "NAS_5GS_PLAIN" to 804,
+        "LPP" to 810, "SUPL_ULP" to 811,
     )
 
     /**
@@ -120,8 +124,8 @@ object MtkSignal {
     // ── GSM: RR (TS 44.018) and GPRS RLC/MAC control (TS 44.060), as a Dimensity 8400 sends them ──
 
     /**
-     * RR ids: plain (from the protocol discriminator); with L2 pseudo length (BCCH, SACCH SI 5/6, downlink CCCH); short
-     * PD (SACCH); access burst.
+     * RR ids: plain (from the protocol discriminator); with L2 pseudo length (BCCH, SACCH SI 5/6, CCCH), of which an uplink one
+     * is an access request, its 8 or 11 bits as a u16; short PD (SACCH); access burst.
      */
     private const val RR = 500
     private const val RR_PSEUDO = 501
@@ -132,6 +136,12 @@ object MtkSignal {
     private const val RLC_MAC_DOWN = 200
     private const val RLC_MAC_UP = 201
     private val GSM_OTA = setOf(RR, RR_PSEUDO, RR_SHORT, RR_DOWN, RR_ACCESS, RLC_MAC_DOWN, RLC_MAC_UP)
+
+    /** A Packet Control Acknowledgement as an 8-bit access burst: 0111 11, then CTRL_ACK (TS 44.060 §11.2.2). */
+    private const val ACK_BURST = 0b011111
+
+    /** Whether channel [id] is one of 2G's: RR, RLC/MAC control, or the NAS it shares with 3G. */
+    fun gsm(id: Int): Boolean = id in GSM_OTA || id in CS_OTA
 
     /** SACCH system information (5, 5bis, 5ter, 6); the rest are BCCH. */
     private val SACCH_SI = setOf(0x05, 0x06, 0x1D, 0x1E)
@@ -144,7 +154,15 @@ object MtkSignal {
      * length on BCCH and CCCH and with the protocol discriminator elsewhere.
      */
     private fun gsmRr(n: Long, at: Long, sim: Int, id: Int, pdu: ByteArray): L3Message? {
-        if (id == RR_ACCESS) return pdu.takeIf { it.size == 1 }?.let { L3Message(n, at, sim, L3Layer.GSM_RR, true, "RACH", "Channel Request", null, null, null, it) }
+        fun request(name: String, bits: ByteArray) = L3Message(n, at, sim, L3Layer.GSM_RR, true, "RACH", name, null, null, null, bits)
+        if (id == RR_ACCESS) return when {
+            pdu.size != 1 -> null
+            u8(pdu, 0) shr 2 == ACK_BURST -> L3Message(n, at, sim, L3Layer.GSM_RMAC, true, null, L3.PACKET_ACK, null, null, null, pdu)
+            else -> request(L3.CHANNEL_REQUEST, pdu)
+        }
+        if (id == RR_DOWN && pdu.size == 2) {
+            return if (u8(pdu, 1) == 0) request(L3.CHANNEL_REQUEST, pdu.copyOf(1)) else request(L3.PACKET_CHANNEL_REQUEST, pdu.reversedArray())
+        }
         if (id == RR_SHORT) {
             // Short header: 0, the discriminator bit, type (5 bits), 2 bits of L2 header.
             val type = u8(pdu, 0).takeIf { it >= 0 && it and 0x80 == 0 }?.let { (it shr 2) and 0x1F } ?: return null
@@ -302,6 +320,12 @@ object MtkSignal {
         if (id == RLC_MAC_DOWN || id == RLC_MAC_UP) return rlcMac(n, at, sim, id == RLC_MAC_UP, pdu)
         if (id in GSM_OTA) return gsmRr(n, at, sim, id, pdu)
         return when (id) {
+            710 -> L3.pc5RrcMessage(n, at, sim, "SBCCH-SL-BCH", pdu, uplink = null, pci = pci, arfcn = arfcn)
+            711 -> L3.pc5RrcMessage(n, at, sim, "SBCCH-SL-BCH-V2X", pdu, uplink = null, pci = pci, arfcn = arfcn)
+            1319 -> L3.pc5RrcMessage(n, at, sim, "SBCCH-SL-BCH-NR", pdu, uplink = null, pci = pci, arfcn = arfcn)
+            1320 -> L3.pc5RrcMessage(n, at, sim, "SCCH-NR", pdu, uplink = null, pci = pci, arfcn = arfcn)
+            810 -> L3.lppMessage(n, at, sim, pdu, uplink = null)
+            811 -> L3.ulpMessage(n, at, sim, pdu, uplink = null)
             EPS_PLAIN -> {
                 val esm = u8(pdu, 0) and 0x0F == 2
                 val type = if (esm) u8(pdu, 2) else u8(pdu, 1)
@@ -377,6 +401,58 @@ object MtkSignal {
         return L3Message(raw.number, raw.at, raw.sim, L3Layer.SIP, u8(raw.payload, 1) == 0, null, sip.name, detail, null, null, bytes)
     }
 
+    // ── NR paging (the modem passes the event on, not the message) ──
+
+    /** Log code for it: the event's body, from its version byte. */
+    const val NR_PAGING = 0x9133
+
+    /** What such a message's bytes are, in place of an ASN.1 type. */
+    const val PAGING_EVENT = "NR Paging Event"
+
+    /** The value of [pagingFields]' "pagingRecordMatch" when a record named this phone. */
+    const val PAGING_MATCHED = "matched"
+    private val PAGED_BY = listOf("ng-5G-S-TMSI", "i-RNTI")
+
+    private fun paging(raw: QcLogRaw): L3Message? {
+        if (MtkNr.read(MtkIcdLayouts.NR_PAGING, raw.payload) == null) return null
+        return L3Message(raw.number, raw.at, raw.sim, L3Layer.NR_RRC, false, "PCCH", "Paging", null, null, null, raw.payload, PAGING_EVENT)
+    }
+
+    /**
+     * The event as fields: whether a paging record named this phone, by which kind of identity each that did (the
+     * identities themselves are not in it), and from version 2 when the paging came.
+     */
+    fun pagingFields(body: ByteArray): AsnNode? {
+        val r = MtkNr.read(MtkIcdLayouts.NR_PAGING, body) ?: return null
+        fun number(name: String, field: String, most: Int) = r.once[field]?.takeIf { it <= most }?.let { AsnNode(name, "$it", emptyList()) }
+        val matches = r.records.mapNotNull { one -> one["Paging UE Identity"]?.toInt()?.let(PAGED_BY::getOrNull) }
+        return AsnNode(
+            PAGING_EVENT, null,
+            listOfNotNull(
+                r.once["Paging Record Match"]?.let { AsnNode("pagingRecordMatch", if (it == 1L) PAGING_MATCHED else "not matched", emptyList()) },
+                matches.takeIf { it.isNotEmpty() }?.let { list -> AsnNode("matchedRecords", null, list.map { AsnNode("ue-Identity", it, emptyList()) }) },
+                number("systemFrameNumber", "sfn", 1023), number("subframe", "sf", 9), number("slot", "slot", 15),
+            ),
+        )
+    }
+
+    /**
+     * The event's body with the bytes [pagingFields] reads and no other: of a paging record only its first byte is laid
+     * out, so the rest of it and of the head is zeroed and what follows the records is dropped. Null for a body that is
+     * not the event's.
+     */
+    internal fun barePaging(body: ByteArray): ByteArray? {
+        val two = when (body.firstOrNull()?.toInt()) { 1 -> false; 2 -> true; else -> return null }
+        val head = if (two) 8 else 4
+        if (body.size < head) return null
+        val size = minOf(body.size, head + 4 * (body[if (two) 7 else 2].toInt() and 0xFF))
+        val out = ByteArray(size)
+        body.copyInto(out, 0, 0, head)
+        out[if (two) 1 else 3] = 0
+        for (at in head until size step 4) out[at] = body[at]
+        return out
+    }
+
     /** Bytes a log keeps before the message itself (the OTA header). */
     fun head(raw: QcLogRaw): ByteArray = if (raw.code == OTA && raw.payload.size > OTA_HEAD) raw.payload.copyOf(OTA_HEAD) else ByteArray(0)
 
@@ -399,6 +475,7 @@ object MtkSignal {
     fun log(raw: QcLogRaw): L3Message? = when (raw.code) {
         OTA -> ota(raw)
         SIP -> sip(raw)
+        NR_PAGING -> paging(raw)
         in BASE until BASE + CHANNELS.size -> L3.lteRrcMessage(raw.number, raw.at, raw.sim, CHANNELS[raw.code - BASE], raw.payload, null, null)
         EMM_DOWN, EMM_UP -> L3.lteNasMessage(raw.number, raw.at, raw.sim, raw.payload, uplink = raw.code == EMM_UP, esm = false)
         ESM_DOWN, ESM_UP -> L3.lteNasMessage(raw.number, raw.at, raw.sim, raw.payload, uplink = raw.code == ESM_UP, esm = true)

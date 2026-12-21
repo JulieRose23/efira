@@ -7,7 +7,8 @@ enum class UsageSetting(val label: String) { VOICE("Voice-centric"), DATA("Data-
 
 /** A band list the modem keeps. For NR some modems keep NSA and SA lists apart; others (X52) keep one for both. */
 enum class BandFamily(val title: String, val prefix: String) {
-    LTE("LTE", "B"), NR("NR", "n"), NR_NSA("NR NSA", "n"), NR_SA("NR SA", "n"), WCDMA("WCDMA", "B"), GSM("GSM", "")
+    LTE("LTE", "B"), NR("NR", "n"), NR_NSA("NR NSA", "n"), NR_SA("NR SA", "n"), WCDMA("WCDMA", "B"), GSM("GSM", ""),
+    CDMA("CDMA", "BC"),
 }
 
 /** A cell lock on channel [earfcn]; [pci] (BSIC for GSM, scrambling code for 3G) −1 locks the whole channel. */
@@ -146,12 +147,16 @@ data class Forcing(
 
     val modeLabel: String get() = nrModeText ?: nrMode.label
 
-    /** Band lists of this modem: one NR list unless it is known to keep two. */
+    /**
+     * Band lists of this modem: one NR list unless it is known to keep two; CDMA's only while CDMA or 1xEV can be
+     * chosen ([available]).
+     */
     val families: List<BandFamily>
         get() = BandFamily.entries.filter { family ->
             !hardware[family].isNullOrEmpty() && when (family) {
                 BandFamily.NR -> nrSeparate != true
                 BandFamily.NR_NSA, BandFamily.NR_SA -> nrSeparate == true
+                BandFamily.CDMA -> Rat.CDMA in available || Rat.EVDO in available
                 else -> true
             }
         }
@@ -162,7 +167,12 @@ data class Forcing(
             if (!hardware[BandFamily.WCDMA].isNullOrEmpty()) add(Rat.WCDMA)
             if (!hardware[BandFamily.LTE].isNullOrEmpty()) add(Rat.LTE)
             if (!hardware[BandFamily.NR].isNullOrEmpty()) add(Rat.NR)
+            if (Rat.CDMA in technologies && !hardware[BandFamily.CDMA].isNullOrEmpty()) add(Rat.CDMA)
+            if (Rat.EVDO in technologies && !hardware[BandFamily.CDMA].isNullOrEmpty()) add(Rat.EVDO)
         }
+
+    /** [technologies] as listed for the user: CDMA and 1xEV only where they can be chosen ([available]). */
+    val shownTechnologies: Set<Rat> get() = technologies.filterTo(LinkedHashSet()) { (it != Rat.CDMA && it != Rat.EVDO) || it in available }
 
     val openTechnologies: Set<Rat> get() = (available - androidOff).ifEmpty { available }
 
@@ -184,6 +194,7 @@ data class Forcing(
         Rat.WCDMA -> wcdmaCells
         Rat.LTE -> lteCells
         Rat.NR -> nrCells
+        Rat.CDMA, Rat.EVDO -> null
     }
 
     val plmnForced: Boolean get() = plmn?.manual == true
@@ -195,7 +206,7 @@ data class Forcing(
 
     /** One-line summary of what is forced ("LTE, NR · LTE B3, B7 · cell 1300/429"); empty when nothing is. */
     fun summary(): String = buildList {
-        if (technologiesForced) add(technologies.sortedBy { it.ordinal }.joinToString(", ") { it.label })
+        if (technologiesForced) add(shownTechnologies.sortedBy { it.ordinal }.joinToString(", ") { it.label })
         for (family in families) {
             if (forced(family)) add("${family.title} " + allowed(family).sorted().joinToString(", ") { family.prefix + it })
         }

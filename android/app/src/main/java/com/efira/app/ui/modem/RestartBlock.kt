@@ -20,6 +20,13 @@ internal fun restartBlock(modem: ModemMonitor): String? {
     return modem.restartBlock.collectAsStateWithLifecycle().value
 }
 
+/** Kernel recovery mode label ([ModemMonitor.restartMode]), read when first shown. */
+@Composable
+internal fun restartMode(modem: ModemMonitor): String? {
+    LaunchedEffect(modem) { modem.checkRestart() }
+    return modem.restartMode.collectAsStateWithLifecycle().value
+}
+
 /** The reason beside a modem restart it disables; slides in once known. */
 @Composable
 internal fun RestartBlockedLine(reason: String?, modifier: Modifier = Modifier) {

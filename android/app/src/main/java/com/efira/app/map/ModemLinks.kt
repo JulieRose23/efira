@@ -26,17 +26,18 @@ object ModemLinks {
 
     fun build(state: ModemState?, slots: List<Int>? = null): String {
         val from = state?.location ?: return MapEngine.EMPTY
-        // One line per site, of its closest tie: serving cell, then carrier, then neighbour.
+        // One line per mast, of its closest tie: serving cell, then carrier, then neighbour.
         val kinds = LinkedHashMap<String, Int>()
         val places = HashMap<String, Target>()
         // Guessed names draw no line (except the serving cell's): it could point at a site the phone doesn't hear.
         fun add(cell: ResolvedCell?, kind: Int) {
             val file = cell?.file ?: return
             if (kind != SERVING && file.ambiguous) return
-            val key = "${file.fileId}:${file.siteIndex}"
+            val mast = file.site.mast
+            val key = "${file.fileId}:${mast.index}"
             val known = kinds[key]
             if (known == null || kind < known) kinds[key] = kind
-            places[key] = Target(file.site.lat, file.site.lon, FileSites.colorHex(file.site.operator))
+            places[key] = Target(mast.lat, mast.lon, mast.network.look.hex)
         }
         for (sim in shownSims(state, slots)) {
             add(sim.primary, SERVING)
@@ -79,6 +80,7 @@ object ModemLinks {
      */
     suspend fun follow(engine: MapEngine, services: EfiraApp.Services, lines: Boolean, slots: Flow<List<Int>?> = flowOf(null)) {
         var shownLinks: String? = null
+        var shownSectors: String? = null
         var shownLat = Double.NaN
         var shownLon = Double.NaN
         val player = services.modemPlayer
@@ -92,6 +94,11 @@ object ModemLinks {
             if (links != shownLinks) {
                 shownLinks = links
                 engine.setModemLinks(links)
+            }
+            val sectors = if (lines) Sectors.lit(state, picked) else MapEngine.EMPTY
+            if (sectors != shownSectors) {
+                shownSectors = sectors
+                engine.setModemSectors(sectors)
             }
             // Lines start at the phone, whose dot is drawn whether or not the camera follows it. Compared by value:
             // every reading brings a new object for the same place.

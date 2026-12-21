@@ -22,6 +22,10 @@ done
 "$bin/aarch64-linux-android29-clang" -O1 -Wall -DNR_MODEM=1 -DTENSOR=1 -DRIL_ATCI="\"$d/atci\"" -DGS_PORT="\"$d/none\"" -DEMD_SOCKET='"efira.test.none"' \
   -DLOCK_FILE="\"$d/lock\"" -DMDM_SOCKET='"efira.test.nomonitor"' -o "$out/efira-mtkd-tensor" "$here/../../efira-mtkd.c" -ldl
 "$bin/aarch64-linux-android29-clang" -O1 -Wall -o "$out/ask" "$here/ask.c"
+# An NVRAM read request as the app composes it (MtkNvramProtocol): LID 0xEF1D record 1 tagged 0x5A, and LID 0x0B48.
+nvread=02100018000700070004004f1e00001000000000001000000000000000000000000000000000010010005a0000001def000001000100
+nvother=02100018000700070004004f1e00001000000000001000000000000000000000000000000000010010005b000000480b000001000100
+nvwrite=0210001800070007000400511e00001000000000001000000017000000170000000100000000010010005c0000001def000001000000000000000000001000000000000000000000000000000000
 cat > "$out/test.sh" <<EOF
 cd $d
 clean() { pkill -9 -f '^$d/' ; pkill -9 -f '^./(efira-mtkd|fake_logger|fake_monitor|fake_atci)' ; sleep 0.3; rm -f port port.bak lock md1_mdmlayout.app.txt; echo > port; }
@@ -56,7 +60,7 @@ MSG_ID_EM_IMC_SIP_INFO_IND(17468), PEER_OFFSET, 999
 L
 setsid ./fake_logger efira.test.logger $d/port 1 1 </dev/null >/dev/null 2>log1 &
 sleep 0.3; mtkd
-sleep 0.3; check 'answers at once' "ask '{\"cmd\":\"version\"}' | grep -q '\"29\"'"
+sleep 0.3; check 'answers at once' "ask '{\"cmd\":\"version\"}' | grep -q '\"34\"'"
 wait_for '"agent":true' 'the agent answers' 20
 sleep 2.5; ask '{"cmd":"state"}'
 check 'records kept' "ask '{\"cmd\":\"records\",\"codes\":[36865]}' | grep -q '\"c\":36865'"
@@ -79,6 +83,15 @@ check 'the raw stream: the records' "ask '{\"cmd\":\"diag\",\"since\":0}' | head
 ask '{"cmd":"diag","since":0,"all":true}' >/dev/null; sleep 2.5
 check 'and every byte' "ask '{\"cmd\":\"diag\",\"since\":0,\"all\":true}' | head -c 300 | grep -aq '\"level\":2,.*\"bytes\":[1-9]'"
 check 'and off again' "ask '{\"cmd\":\"diag\",\"on\":false}' | grep -q '\"level\":0'"
+check 'an NVRAM record read through the modem' "ask '{\"cmd\":\"nvram\",\"dhl\":14,\"hex\":\"$nvread\",\"cnf\":7760,\"module\":7,\"access\":90,\"modfilter\":41,\"sapfilter\":42,\"sap\":4}' | grep -q '\"ok\":true,\"hex\":\"15.*0000000000000800000000000000000000000000000000\"'"
+check 'the NVRAM module let into the log once, before it' "grep -c 'dhl 41' log1 | grep -qx 1 && grep -c 'dhl 42' log1 | grep -qx 1 && grep -q 'dhl 14' log1"
+check 'a refused read comes back with its code' "ask '{\"cmd\":\"nvram\",\"dhl\":14,\"hex\":\"$nvother\",\"cnf\":7760,\"module\":7,\"access\":91,\"modfilter\":41,\"sapfilter\":42,\"sap\":4}' | grep -q '\"ok\":true,\"hex\":\"15'"
+check 'no confirm in 6 s said so' "./ask efira_test '{\"cmd\":\"nvram\",\"dhl\":14,\"hex\":\"$nvread\",\"cnf\":7762,\"module\":7,\"access\":92}' 9 | grep -q 'no answer from the modem'"
+check 'an NVRAM record written through the modem' "ask '{\"cmd\":\"nvram\",\"dhl\":14,\"hex\":\"$nvwrite\",\"cnf\":7762,\"module\":7,\"access\":92}' | grep -q '\"ok\":true,\"hex\":\"15.*521e.*5c0000001def000001000000\"'"
+check 'and read back as written' "ask '{\"cmd\":\"nvram\",\"dhl\":14,\"hex\":\"$nvread\",\"cnf\":7760,\"module\":7,\"access\":90}' | grep -q '\"ok\":true,\"hex\":\"15.*0000000000001000000000000000000000000000000000\"'"
+check 'the fake modem kept the write' "grep -q 'nvram write ef1d.1 23 bytes: kept' log1"
+# A request longer than the helper's line (160 KB) is refused whole, not cut short and carried out.
+check 'a request too long refused whole' "{ printf '{\"cmd\":\"nvram\",\"dhl\":14,\"cnf\":7762,\"module\":7,\"access\":93,\"hex\":\"$nvwrite'; printf '%0170000d' 0; printf '\"}'; } | ./ask efira_test - 9 | grep -q 'request too long' && grep -c 'nvram write' log1 | grep -qx 1"
 a=\$(now); pkill -TERM -f '^./efira-mtkd'; while pgrep -f '^./efira-mtkd' >/dev/null; do sleep 0.1; done; b=\$(now)
 echo "left in \$((b-a)) ms"; check 'the port is back' '[ -f port ] && [ ! -L port ] && [ ! -e port.bak ]'
 
@@ -86,7 +99,7 @@ echo '== told to leave while the logger is slow to start, the next one right aft
 setsid ./fake_logger efira.test.logger $d/port 25 1 </dev/null >/dev/null 2>log2 &
 sleep 0.3; mtkd
 sleep 4; pkill -TERM -f '^./efira-mtkd'; a=\$(now); mtkd
-i=0; while [ \$i -lt 80 ]; do ask '{"cmd":"version"}' 2>/dev/null | grep -q '"29"' && break; sleep 0.25; i=\$((i+1)); done; b=\$(now)
+i=0; while [ \$i -lt 80 ]; do ask '{"cmd":"version"}' 2>/dev/null | grep -q '"34"' && break; sleep 0.25; i=\$((i+1)); done; b=\$(now)
 echo "the next answers after \$((b-a)) ms"; check 'within 3 s' "[ \$((b-a)) -lt 3000 ]"
 wait_for '"agent":true' 'the agent answers the second helper' 140
 ask '{"cmd":"state"}'; cat err

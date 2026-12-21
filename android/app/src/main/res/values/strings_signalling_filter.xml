@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Signalling filter: untick every message kind. -->
+    <string name="modem_filter_clear_all">Clear all</string>
+    <string name="modem_filter_find">Search message types</string>
+    <!-- Heads the found kinds: its tick shows or hides them all. -->
+    <string name="modem_filter_found_all">All found</string>
+    <!-- Shows the found kinds and hides every other. -->
+    <string name="modem_filter_only">Only these</string>
+    <string name="modem_filter_no_match">No matching message types.</string>
+</resources>

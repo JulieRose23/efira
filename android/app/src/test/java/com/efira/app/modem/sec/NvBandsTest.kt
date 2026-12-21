@@ -103,10 +103,13 @@ class NvBandsTest {
     /** NR bands off a band page that lists NR, then LTE ("[SIM1] NR/LTE" on an Exynos 5300). */
     @Test
     fun nrLinesOfABandPageAreToldFromLteOnes() {
+        assertEquals(78, NvBands.nrBand("NR_SA_78"))
+        assertEquals(257, NvBands.nrBand("NR_SA_257"))
         assertEquals(78, NvBands.nrBand("NR_78"))
         assertEquals(28, NvBands.nrBand("N28"))
         assertEquals(1, NvBands.nrBand("NR 1"))
         assertNull(NvBands.nrBand("LTE_18"))
+        assertNull(NvBands.nrBand("LTE_ALL"))
         assertNull(NvBands.nrBand("NR SA"))
         assertNull(NvBands.nrBand("RESET"))
     }

@@ -77,10 +77,10 @@ internal class ModemHead {
     /** What the card blurs on the map: the floor plan's glass while it is up, else the map's. */
     var mapGlass by mutableStateOf<GlassState?>(null)
 
-    /** Opacity of the map's panels, which fade out on a map tap; the card fades with them. */
+    /** Opacity of the map's card: it fades out with the panels on a map tap and comes back alone for a tapped dot or site. */
     var mapChrome by mutableStateOf<() -> Float>({ 1f })
 
-    /** True while the map's panels are shown or still fading, so the card takes taps. */
+    /** True while the map's card is shown or still fading, so it takes taps. */
     var mapDressed by mutableStateOf(true)
 
     /** Drawn under the head in place of the map: the indoor floor plan. */

@@ -1,6 +1,22 @@
 package com.efira.app.ui.modem
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import com.efira.app.ui.components.GlassBox
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlin.math.PI
+import kotlin.math.sin
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animate
@@ -174,14 +190,32 @@ private val CHIP_FLAG = 14.dp
 private val CHIP_TEXT = AppType.xsSemibold.copy(fontSize = 13.sp)
 private const val MARK_FADE_MS = 180
 
-/** The marks of [session]; they can be added and removed only in the log being recorded ([live]). */
+/**
+ * The marks of [session]; they can be added and removed only in the log being recorded ([live]). [at] is the held
+ * moment, or null when live (a new mark takes now, and choosing a mark holds the live session there).
+ */
 @Composable
-internal fun MarksSheet(visible: Boolean, session: ModemSession, at: Long, live: Boolean, services: EfiraApp.Services, onDismiss: () -> Unit) {
+internal fun MarksSheet(visible: Boolean, session: ModemSession, at: Long?, live: Boolean, services: EfiraApp.Services, onDismiss: () -> Unit) {
     val colors = appColors
     val player = services.modemPlayer
     val revision by services.modem.revision.collectAsStateWithLifecycle()
     val marks = remember(session, revision) { session.marks() }
     val onHold by services.settings.modemMarkOnHold.state.collectAsStateWithLifecycle()
+    // Live (at == null): re-check once the latest mark ages past MARK_NEAR_MS.
+    val canMark by produceState(markable(marks, at ?: System.currentTimeMillis()), visible, marks, at) {
+        if (at != null) {
+            value = markable(marks, at)
+            return@produceState
+        }
+        while (true) {
+            val now = System.currentTimeMillis()
+            val ok = markable(marks, now)
+            value = ok
+            if (ok || !visible) break
+            val wait = marks.maxOfOrNull { it + ModemSession.MARK_NEAR_MS - now } ?: break
+            delay(wait.coerceAtLeast(16L))
+        }
+    }
     GlassModalSheet(visible, onDismiss, cornerRadius = 14.dp) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.modem_marks), style = AppType.base.copy(fontWeight = FontWeight(500)), color = colors.foreground)
@@ -193,23 +227,29 @@ internal fun MarksSheet(visible: Boolean, session: ModemSession, at: Long, live:
                 AppButton(
                     stringResource(R.string.modem_mark_add),
                     {
-                        services.modem.mark(session, at)
+                        services.modem.mark(session, at ?: System.currentTimeMillis())
                         onDismiss()
                     },
-                    kind = ButtonKind.OUTLINE, icon = R.drawable.ic_flag, enabled = markable(marks, at), height = 34.dp, iconGap = 8.dp, contentPadding = PaddingValues(horizontal = 12.dp),
+                    kind = ButtonKind.OUTLINE, icon = R.drawable.ic_flag, enabled = canMark, height = 34.dp, iconGap = 8.dp, contentPadding = PaddingValues(horizontal = 12.dp),
                 )
             }
         }
         Hairline(colors.border)
         val start = session.firstReadingAt ?: session.firstAt
         val list = rememberLazyListState()
+        LaunchedEffect(list) {
+            val target = if (at != null) markAt(marks, at) else marks.lastIndex
+            if (target < 0) return@LaunchedEffect
+            snapshotFlow { list.layoutInfo.visibleItemsInfo }.first { it.isNotEmpty() }
+            if (list.layoutInfo.visibleItemsInfo.none { it.index == target }) list.scrollToItem(target)
+        }
         LazyColumn(Modifier.weight(1f, fill = false).easedListHeight(list), state = list) {
             items(marks.size, key = { marks[it] }) { index ->
                 val mark = marks[index]
                 MarkRow(
-                    index + 1, mark, start, markAt(marks, at) == index, session, services,
+                    index + 1, mark, start, at != null && markAt(marks, at) == index, session, services,
                     onGo = {
-                        player.seek(mark)
+                        if (player.cursor.value == null) player.hold(mark) else player.seek(mark)
                         onDismiss()
                     },
                     onRemove = if (live) ({ services.modem.unmark(session, mark) }) else null,
@@ -368,6 +408,125 @@ internal fun rememberFlagMotion(flags: List<Long>): FlagMotion {
     SideEffect { motion.update(flags) }
     return motion
 }
+
+/**
+ * The map's mark button, over the zoom buttons, while [shown]: marks the log being recorded, live at the press, held at
+ * the moment on screen; a log opened from a file is only read. Too close to another mark ([ModemSession.MARK_NEAR_MS])
+ * it shakes instead. The new mark's number shows beside it for [MARK_TOLD_MS] and invokes [onMarks].
+ */
+@Composable
+internal fun MapMarkButton(shown: Boolean, services: EfiraApp.Services, onMarks: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = appColors
+    val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val shape = RoundedCornerShape(8.dp)
+    val pop = remember { Animatable(1f) }
+    val lit = remember { Animatable(0f) }
+    val shake = remember { Animatable(1f) }
+    // A new object per mark, so the same number twice (a mark taken back and put again) shows again.
+    var told by remember { mutableStateOf<MarkTold?>(null) }
+    val lastTold = remember { arrayOfNulls<MarkTold>(1) }
+    told?.let { lastTold[0] = it }
+    val pillPress = remember { MutableInteractionSource() }
+    val pillHeld by pillPress.collectIsPressedAsState()
+    LaunchedEffect(shown) { if (!shown) told = null }
+    LaunchedEffect(told, pillHeld) {
+        if (told == null || pillHeld) return@LaunchedEffect
+        delay(MARK_TOLD_MS)
+        told = null
+    }
+    fun press() {
+        val cursor = services.modemPlayer.cursor.value
+        val session = if (cursor == null) services.modem.session.value else cursor.session.takeIf { cursor.log == null }
+        val at = cursor?.at ?: System.currentTimeMillis()
+        if (session != null && services.modem.mark(session, at)) {
+            haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+            val marks = session.marks()
+            told = MarkTold(marks.indexOf(at).takeIf { it >= 0 }?.plus(1) ?: marks.size)
+            scope.launch {
+                pop.snapTo(0.7f)
+                pop.animateTo(1f, spring(dampingRatio = 0.45f, stiffness = 420f))
+            }
+            scope.launch {
+                lit.animateTo(1f, tween(120))
+                delay(700)
+                lit.animateTo(0f, tween(500))
+            }
+        } else {
+            haptics.performHapticFeedback(HapticFeedbackType.Reject)
+            scope.launch {
+                shake.snapTo(0f)
+                shake.animateTo(1f, tween(320, easing = LinearEasing))
+            }
+        }
+    }
+    AnimatedVisibility(
+        shown, modifier,
+        enter = fadeIn(tween(MARK_FADE_MS)) + expandVertically(tween(MARK_FADE_MS), expandFrom = Alignment.Bottom),
+        exit = fadeOut(tween(MARK_FADE_MS)) + shrinkVertically(tween(MARK_FADE_MS), shrinkTowards = Alignment.Bottom),
+    ) {
+        Column(horizontalAlignment = Alignment.End) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                // Plain AnimatedVisibility: RowScope's own animates width every frame.
+                androidx.compose.animation.AnimatedVisibility(
+                    told != null,
+                    enter = fadeIn(tween(160)) + slideInHorizontally(tween(220)) { it / 3 },
+                    exit = fadeOut(tween(220)),
+                ) {
+                    GlassBox(colors.glassControl, shape, Modifier.padding(end = 6.dp), shadow = 2.dp) {
+                        Box(
+                            Modifier
+                                .height(MAP_BUTTON)
+                                .pressable(
+                                    {
+                                        told = null
+                                        onMarks()
+                                    },
+                                    shape = shape,
+                                    pressedScale = 0.95f,
+                                    interaction = pillPress,
+                                )
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AnimatedContent(
+                                lastTold[0]?.number ?: 0,
+                                transitionSpec = { fadeIn(tween(MARK_FADE_MS)) togetherWith fadeOut(tween(MARK_FADE_MS)) using SizeTransform(clip = false) },
+                                label = "mark-told",
+                            ) { number ->
+                                Text(stringResource(R.string.modem_mark_number, number), style = AppType.xsSemibold, color = colors.foreground, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+                GlassBox(colors.glassControl, shape, shadow = 2.dp) {
+                    Box(Modifier.size(MAP_BUTTON).pressable(::press, shape = shape, pressedScale = 0.92f), contentAlignment = Alignment.Center) {
+                        AppIcon(
+                            R.drawable.ic_flag,
+                            Modifier.graphicsLayer {
+                                scaleX = pop.value
+                                scaleY = pop.value
+                                // Three swings, dying out.
+                                val swing = shake.value
+                                translationX = if (swing < 1f) sin(swing * 3 * PI).toFloat() * (1 - swing) * SHAKE.toPx() else 0f
+                            },
+                            tint = lerp(colors.foreground, colors.primary, lit.value), size = 16.dp,
+                            description = stringResource(R.string.modem_mark_now),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+    }
+}
+
+private class MarkTold(val number: Int)
+
+/** The map's control buttons' side (MapControls). */
+private val MAP_BUTTON = 34.dp
+private val SHAKE = 3.dp
+private const val MARK_TOLD_MS = 3_000L
 
 /**
  * [session]'s marks as flags on the map, each where the track draws its moment ([ModemTrack.placeAt]; none without a

@@ -39,7 +39,15 @@ internal class RrcMask(private val decoder: MessageDecoder) {
             else -> return false
         }
         val bits = message.pdu.size * 8
-        val type = if (side == Side.UMTS) decoder.umtsType(message) ?: return false else message.asnType
+        val type = if (side == Side.UMTS) {
+            if (message.name == com.efira.app.modem.qc.L3.UMTS_EXTENSION_SIB || message.name.startsWith("SysInfoType (")) {
+                decoder.umtsExtensionSibType(message.pdu) ?: return false
+            } else {
+                decoder.umtsType(message) ?: return false
+            }
+        } else {
+            message.asnType
+        }
         if (type != null) return go(side, type, work, 0, bits, message.uplink)
         // NR configuration of unnamed type: the first usual type that decodes the bytes exactly.
         return side == Side.NR && listOf("RadioBearerConfig", "CellGroupConfig", "RRCReconfiguration").any { nr.decodeExactly(it, message.pdu) != null && go(side, it, work, 0, bits, message.uplink) }
@@ -143,6 +151,8 @@ internal class RrcMask(private val decoder: MessageDecoder) {
             !nrSide && whole.startsWith("requestedCapabilityCommon") -> nr("UE-CapabilityRequestFilterCommon")
             // Later-added parts of an LTE capability (v9a0 onwards): bands and features.
             !nrSide && name == "lateNonCriticalExtension" && type == "UE-EUTRA-Capability" -> lte("UE-EUTRA-Capability-v9a0-IEs")
+            // UTRA system information container carried in LTE redirection.
+            !nrSide && name.startsWith("utra-BCCH-Container") -> go(Side.UMTS, "System-Information-Container", work, at, field.bits, uplink)
             else -> false
         }
     }

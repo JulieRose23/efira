@@ -21,8 +21,10 @@ import java.util.zip.Inflater
 /**
  * A modem log on disk (`*.mlog`): "UKMLOG", the format version, a JSON header (when and on what device it was
  * written), then chunks. A chunk is a few minutes of records packed on its own (LZMA2 by default) behind a 44-byte
- * header: codec, kind, dictionary, raw and packed length, record count, first and last record time, CRC. Any chunk
- * reads without the ones before it, so browsing a log unpacks only the chunks the cursor is in.
+ * header: codec, kind, dictionary, raw and packed length, record count, the earliest and the latest record's time, CRC
+ * of the packed bytes. Older versions wrote the first record's time for the earliest, and the next chunk may begin
+ * before this one ends: what must be exact goes by the records' own times ([StoredChunk]). Any chunk reads without the
+ * ones before it, so browsing a log unpacks only the chunks the cursor is in.
  *
  * While a log is being written its end is an open chunk: an 8-byte mark, then the records unpacked, one write each.
  * When the chunk is full it is packed in place of the open one and a new open one begins. A log the app couldn't close
@@ -59,8 +61,10 @@ object LogFormat {
     }.toByteArray()
 
     /** The file's start: magic, version, a spare byte, the JSON header's length and the header. */
-    fun header(meta: LogMeta): ByteArray {
-        val json = meta.toJson().toString().toByteArray(Charsets.UTF_8)
+    fun header(meta: LogMeta): ByteArray = header(meta.toJson())
+
+    private fun header(about: JSONObject): ByteArray {
+        val json = about.toString().toByteArray(Charsets.UTF_8)
         val sink = ByteSink(MAGIC.size + 6 + json.size)
         sink.bytes(MAGIC)
         sink.byte(VERSION)
@@ -68,6 +72,12 @@ object LogFormat {
         sink.u32(json.size)
         sink.bytes(json)
         return sink.toByteArray()
+    }
+
+    /** The header of the log in [channel] for a part of it starting at [from]: what a later version says there stays. */
+    internal fun headerFrom(channel: FileChannel, from: Long): ByteArray {
+        val about = JSONObject(String(description(ChannelInput(channel)), Charsets.UTF_8))
+        return header(if (from > about.optLong("startedAt")) about.put("startedAt", from) else about)
     }
 
     fun chunkHeader(chunk: PackedChunk): ByteArray {
@@ -104,23 +114,17 @@ object LogFormat {
 
     /**
      * Reads [file]'s header and the location of each whole chunk; throws if it is not a modem log. Without [openEnd]
-     * the open end is left out unread: a log being written rewrites it at any moment.
+     * the open end is left out unread: a log being written rewrites it at any moment. The overloads are for the viewers'
+     * Java readers.
      */
+    @JvmOverloads
     fun open(file: File, openEnd: Boolean = true): OpenedLog = RandomAccessFile(file, "r").use { open(it.channel, openEnd) }
 
     /** [open] through [channel], for a log in a folder the app reaches only through the provider. */
+    @JvmOverloads
     fun open(channel: FileChannel, openEnd: Boolean = true): OpenedLog {
         val input = ChannelInput(channel)
-        val start = ByteArray(MAGIC.size + 6)
-        input.readFully(start)
-        check(start)
-        val head = ByteSource(start, MAGIC.size)
-        head.byte()
-        head.byte()
-        val metaLength = head.u32()
-        if (metaLength < 0 || metaLength > 1 shl 20) throw IOException("bad header")
-        val json = ByteArray(metaLength).also(input::readFully)
-        val meta = LogMeta.fromJson(JSONObject(String(json, Charsets.UTF_8)))
+        val meta = LogMeta.fromJson(JSONObject(String(description(input), Charsets.UTF_8)))
         val chunks = ArrayList<ChunkInfo>()
         val diag = ArrayList<ChunkInfo>()
         val length = input.length()
@@ -128,7 +132,13 @@ object LogFormat {
         val header = ByteArray(CHUNK_HEADER)
         while (at + OPEN_HEADER <= length) {
             input.seek(at)
-            input.readFully(header, 0, minOf(CHUNK_HEADER.toLong(), length - at).toInt())
+            try {
+                input.readFully(header, 0, minOf(CHUNK_HEADER.toLong(), length - at).toInt())
+            } catch (gone: EOFException) {
+                // A log being written: its end was taken away a moment ago to be written anew.
+                if (openEnd) throw gone
+                break
+            }
             val source = ByteSource(header)
             val magic = source.u32()
             if (magic == OPEN_MAGIC) {
@@ -137,7 +147,8 @@ object LogFormat {
                 val data = at + OPEN_HEADER
                 val raw = ByteArray((length - data).toInt()).also { input.seek(data); input.readFully(it) }
                 val records = decode(raw)
-                if (records.isNotEmpty()) chunks += ChunkInfo(data, OPEN, 0, raw.size, raw.size, records.size, records.first().at, records.maxOf { it.at }, 0)
+                if (records.isNotEmpty()) chunks += ChunkInfo(data, OPEN, 0, raw.size, raw.size, records.size, records.minOf { it.at }, records.maxOf { it.at }, 0)
+                if (records.isNotEmpty() || raw.size < HALF_RECORD) at = length
                 break
             }
             if (magic != CHUNK_MAGIC || at + CHUNK_HEADER > length) break
@@ -155,10 +166,23 @@ object LogFormat {
             // An unfinished chunk ends the log.
             if (packed < 0 || data + packed > length) break
             if (kind == DIAG) diag += ChunkInfo(data, codec, dictionary, raw, packed, records, first, last, crc, kind)
-            else chunks += ChunkInfo(data, codec, dictionary, raw, packed, records, first, last, crc)
+            else chunks += ChunkInfo(data, codec, dictionary, raw, packed, records, first, last, crc, kind)
             at = data + packed
         }
-        return OpenedLog(meta, chunks, length, diag)
+        return OpenedLog(meta, chunks, length, diag).also { if (openEnd) it.readTo = at }
+    }
+
+    /** The JSON after the file's magic and version; [input] is then at the first chunk. */
+    private fun description(input: ChannelInput): ByteArray {
+        val start = ByteArray(MAGIC.size + 6)
+        input.readFully(start)
+        check(start)
+        val head = ByteSource(start, MAGIC.size)
+        head.byte()
+        head.byte()
+        val length = head.u32()
+        if (length < 0 || length > 1 shl 20) throw IOException("bad header")
+        return ByteArray(length).also(input::readFully)
     }
 
     /** Reads at its own position, like RandomAccessFile. */
@@ -192,17 +216,20 @@ object LogFormat {
     }
 
     /** [records] through [channel], for a log in a folder the app reaches only through the provider. */
-    fun records(channel: FileChannel, chunk: ChunkInfo): List<LogRecord> {
-        val packed = ByteArray(chunk.packedLength)
-        ChannelInput(channel).apply { seek(chunk.offset) }.readFully(packed)
-        return records(packed, chunk)
-    }
+    fun records(channel: FileChannel, chunk: ChunkInfo): List<LogRecord> = records(packed(channel, chunk), chunk)
 
-    private fun records(packed: ByteArray, chunk: ChunkInfo): List<LogRecord> {
-        if (chunk.codec == OPEN) return decode(packed, chunk.records)
+    private fun records(packed: ByteArray, chunk: ChunkInfo): List<LogRecord> = decode(unpacked(packed, chunk), chunk.records)
+
+    /** A chunk's bytes as they are in the file. */
+    internal fun packed(channel: FileChannel, chunk: ChunkInfo): ByteArray =
+        ByteArray(chunk.packedLength).also { ChannelInput(channel).apply { seek(chunk.offset) }.readFully(it) }
+
+    /** [packed]'s records as stored; throws if the chunk is damaged. The open end is stored unpacked, without a CRC. */
+    internal fun unpacked(packed: ByteArray, chunk: ChunkInfo): ByteArray {
+        if (chunk.codec == OPEN) return packed
         val crc = CRC32().apply { update(packed) }.value.toInt()
         if (crc != chunk.crc) throw IOException("chunk damaged")
-        return decode(unpack(packed, chunk.codec, chunk.dictionary, chunk.rawLength), chunk.records)
+        return unpack(packed, chunk.codec, chunk.dictionary, chunk.rawLength)
     }
 
     /**
@@ -233,7 +260,7 @@ object LogFormat {
             }
             // File.renameTo does not replace an existing file on Windows (the desktop viewer's copy of a live log).
             Files.move(aside.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            // Keep the mtime: unsaved sessions are pruned by age.
+            // Keep the mtime: the last unsaved sessions are told by it.
             file.setLastModified(modified)
         } finally {
             aside.delete()
@@ -356,6 +383,9 @@ object LogFormat {
     }
 
     private const val MAX_DICTIONARY = 4 shl 20
+
+    /** A record cut short as it was written leaves less than this on the open end (but for a floor plan's picture). */
+    internal const val HALF_RECORD = 64 * 1024
 }
 
 /**
@@ -425,6 +455,12 @@ class ChunkInfo(
 
 /** A log's header and chunks: [chunks] holds the records' (open end last, if any), [diag] the raw DIAG ones. */
 class OpenedLog(val meta: LogMeta, val chunks: List<ChunkInfo>, val size: Long, val diag: List<ChunkInfo> = emptyList()) {
+    /**
+     * Where the chunks end: before [size] if what follows is none (a damaged header, a file cut short). Not told of a
+     * log opened without its open end: what follows is being written.
+     */
+    internal var readTo: Long = size
+
     val firstAt: Long? get() = chunks.firstOrNull()?.firstAt
     val lastAt: Long? get() = chunks.lastOrNull()?.lastAt
 }
@@ -438,6 +474,12 @@ internal class ChunkBuilder {
     private var codec = RecordCodec()
     var records = 0
         private set
+
+    /** Time of the first record: the chunk's age counts from it. */
+    var startedAt = 0L
+        private set
+
+    /** The earliest and the latest record's time; the earliest is often not the first's. */
     var firstAt = 0L
         private set
     var lastAt = 0L
@@ -446,17 +488,18 @@ internal class ChunkBuilder {
 
     /** Encodes [record] into the chunk and returns its bytes, for the log's open end. */
     fun add(record: LogRecord): ByteArray {
-        if (records == 0) firstAt = record.at
         val from = sink.size
-        codec.write(sink, record)
-        records++
-        lastAt = maxOf(lastAt, record.at)
+        put(record)
         return sink.copyFrom(from)
     }
 
     /** Encodes [record] without returning its bytes (raw DIAG chunks never go on the open end). */
     fun put(record: LogRecord) {
-        if (records == 0) firstAt = record.at
+        if (records == 0) {
+            startedAt = record.at
+            firstAt = record.at
+        }
+        firstAt = minOf(firstAt, record.at)
         codec.write(sink, record)
         records++
         lastAt = maxOf(lastAt, record.at)
@@ -472,6 +515,7 @@ internal class ChunkBuilder {
         sink.reset()
         codec = RecordCodec()
         records = 0
+        startedAt = 0
         firstAt = 0
         lastAt = 0
         return sealed

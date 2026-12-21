@@ -11,12 +11,14 @@ import com.efira.app.modem.qc.L3Message
  */
 enum class RanVendor(val title: String) {
     HUAWEI("Huawei"), ERICSSON("Ericsson"), NOKIA("Nokia"), SAMSUNG("Samsung"), ZTE("ZTE"), RAKUTEN("Rakuten"),
+    BULAT("Bulat"),
 }
 
 /**
  * LTE broadcast values set by vendor defaults (P. Clarke, "LTE Vendor Recognition from Layer 3 Signalling information",
  * pedroc.co.uk): SIB1 p-Max, SIB2 deltaFList-PUCCH and
  * preamble power ramping, SIB3 intra-frequency presenceAntennaPort1 and neighCellConfig. Null until the SIB is seen.
+ * The Release 10 PUCCH offsets are not in that source, see [VendorGuess].
  */
 data class VendorClues(
     /** SIB1 has p-Max (any value); null until SIB1. */
@@ -28,6 +30,8 @@ data class VendorClues(
     val antennaPort1: Boolean? = null,
     /** neighCellConfig's two bits, e.g. "01". */
     val neighCellConfig: String? = null,
+    /** deltaF-PUCCH-Format3-r10 and Format1bCS-r10 in dB (SIB2 uplinkPowerControlCommon-v1020); null where SIB2 omits them. */
+    val deltaFR10: List<Int>? = null,
 ) {
     val broadcastSeen: Boolean get() = deltaF != null || rampingStep != null || antennaPort1 != null
 }
@@ -38,28 +42,44 @@ data class VendorClues(
  * values, so this is a likelihood. On German networks Telekom and Vodafone cells read as Huawei (deltaF, -104 dBm and
  * no p-Max match, SIB3 doesn't), an O2 cell as Nokia (deltaF, p-Max 23, neighCellConfig 00, antenna port 1).
  *
+ * Nokia's deltaFList-PUCCH is 0/1/0/0/0 on some networks and Ericsson's 0/3/0/0/0 on others. The Release 10 offsets
+ * tell them apart: Format1bCS is 1 dB on Nokia and 2 dB on every Ericsson eNB seen. Huawei mostly omits both, or sends
+ * 1 / 2 dB.
+ *
  * Rakuten is in neither source: its values are those of 1&1's LTE cells (14 eNBs on B1 and B7, all identical), built
  * by the same Rakuten Symphony software as its NR ([NrVendorGuess]). Its deltaF matches no other vendor's.
+ *
+ * Nor is Bulat: its values are one eNB's (three cells on B3, all identical), on a site built with Bulat's LTE-1800
+ * stations. Its deltaF, too, matches no other vendor's.
  */
 object VendorGuess {
     private class Defaults(
         val vendor: RanVendor, val deltaF: List<Int>, val rampingStep: Int, val targetPower: Int, val pMax: Boolean,
-        val antennaPort1: Boolean, val neighCellConfig: String,
+        val antennaPort1: Boolean, val neighCellConfig: String, val deltaFR10: List<Int>? = null,
     )
 
+    private val ERICSSON_DELTA_F = listOf(0, 3, 0, 0, 0)
+    private val NOKIA_R10 = listOf(0, 1)
+
     private val DEFAULTS = listOf(
-        Defaults(RanVendor.HUAWEI, listOf(0, 3, 1, 2, 2), 2, -104, pMax = false, antennaPort1 = false, neighCellConfig = "01"),
-        Defaults(RanVendor.ERICSSON, listOf(0, 3, 0, 0, 0), 4, -110, pMax = false, antennaPort1 = false, neighCellConfig = "10"),
-        Defaults(RanVendor.NOKIA, listOf(0, 1, 0, 0, 0), 2, -96, pMax = true, antennaPort1 = true, neighCellConfig = "00"),
+        Defaults(RanVendor.HUAWEI, listOf(0, 3, 1, 2, 2), 2, -104, pMax = false, antennaPort1 = false, neighCellConfig = "01", deltaFR10 = listOf(1, 2)),
+        Defaults(RanVendor.ERICSSON, ERICSSON_DELTA_F, 4, -110, pMax = false, antennaPort1 = false, neighCellConfig = "10", deltaFR10 = listOf(0, 2)),
+        Defaults(RanVendor.NOKIA, listOf(0, 1, 0, 0, 0), 2, -96, pMax = true, antennaPort1 = true, neighCellConfig = "00", deltaFR10 = NOKIA_R10),
         Defaults(RanVendor.SAMSUNG, listOf(0, 3, 2, 2, 2), 2, -108, pMax = false, antennaPort1 = true, neighCellConfig = "01"),
         Defaults(RanVendor.ZTE, listOf(2, 3, 1, 2, 2), 2, -100, pMax = true, antennaPort1 = true, neighCellConfig = "01"),
         Defaults(RanVendor.RAKUTEN, listOf(2, 1, 0, 0, 2), 2, -104, pMax = true, antennaPort1 = true, neighCellConfig = "01"),
+        Defaults(RanVendor.BULAT, listOf(2, 3, 0, 0, 0), 2, -108, pMax = false, antennaPort1 = false, neighCellConfig = "01"),
     )
+
+    /** The vendor's deltaFList-PUCCH; Ericsson's list with Nokia's Release 10 offsets is Nokia's. */
+    private fun Defaults.sameDeltaF(clues: VendorClues): Boolean =
+        if (clues.deltaF == ERICSSON_DELTA_F && clues.deltaFR10 == NOKIA_R10) vendor == RanVendor.NOKIA else clues.deltaF == deltaF
 
     /** Each vendor's score for [clues]. */
     fun scores(clues: VendorClues): Map<RanVendor, Int> = DEFAULTS.associate { d ->
         d.vendor to listOf(
-            (if (clues.deltaF == d.deltaF) 3 else 0),
+            (if (d.sameDeltaF(clues)) 3 else 0),
+            (if (clues.deltaFR10 != null && clues.deltaFR10 == d.deltaFR10) 1 else 0),
             (if (clues.rampingStep == d.rampingStep) 1 else 0),
             (if (clues.targetPower == d.targetPower) 1 else 0),
             (if (clues.pMax == d.pMax) 1 else 0),
@@ -204,10 +224,13 @@ class VendorTracker(private val decode: (L3Message) -> AsnNode?) {
                     var clues = known
                     if (sib2 != null) {
                         val ramping = sib2.find("powerRampingParameters")
+                        val r10 = sib2.find("uplinkPowerControlCommon-v1020")
+                        fun offset(of: AsnNode?, format: String) = of?.child("deltaF-PUCCH-Format$format")?.value?.removePrefix("deltaF")?.toIntOrNull()
                         clues = clues.copy(
                             deltaF = sib2.find("deltaFList-PUCCH")?.let { list ->
-                                listOf("1", "1b", "2", "2a", "2b").map { f -> list.child("deltaF-PUCCH-Format$f")?.value?.removePrefix("deltaF")?.toIntOrNull() ?: return@let null }
+                                listOf("1", "1b", "2", "2a", "2b").map { f -> offset(list, f) ?: return@let null }
                             } ?: clues.deltaF,
+                            deltaFR10 = listOfNotNull(offset(r10, "3-r10"), offset(r10, "1bCS-r10")).takeIf { it.size == 2 } ?: clues.deltaFR10,
                             rampingStep = ramping?.child("powerRampingStep")?.value?.removePrefix("dB")?.toIntOrNull() ?: clues.rampingStep,
                             targetPower = ramping?.child("preambleInitialReceivedTargetPower")?.value?.removePrefix("dBm")?.toIntOrNull() ?: clues.targetPower,
                         )

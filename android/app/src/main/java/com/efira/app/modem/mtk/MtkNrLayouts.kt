@@ -7,7 +7,8 @@ package com.efira.app.modem.mtk
  * 0x9028 "NL1 DCI Stats". Checked on a Dimensity 8400 log: 0x9001 v6, 0x9003 v14, 0x9007 v12, 0x9015 v6, 0x9028 v5;
  * other versions are unverified. A version without a layout here yields nothing rather than a wrong value.
  *
- * CSI Report v1 is left out: its report layout is unknown. MtkNr reads a CSI value only when its "Valid" flag is set.
+ * CSI Report v1 (seen on a Dimensity 800U) has no carrier index field and applies to carrier 0; MtkNr reads a CSI
+ * value only when its "Valid" flag is set.
  *
  * [Layout.records] are the fields of a repeated record (the first at the given bit, the k-th [Layout.stride] bits
  * later); [Layout.count] is how many there are. Other fields are read once.
@@ -57,6 +58,7 @@ internal object MtkNrLayouts {
             13 to Layout(mapOf("Carrier Index" to f(53, 4), "DL BLER" to f(25, 7), "MIMO PDSCH Throughput0" to f(64, 32), "MIMO PDSCH Throughput1" to f(96, 32), "Total DL Assign Num" to f(320, 16), "Avg DL Num Rb" to f(384, 22), "Avg DL Mcs" to f(406, 5), "DL TB0 Size" to f(192, 32), "DL TB1 Size" to f(224, 32), "DL iBLER" to f(32, 7), "DL rBLER" to f(39, 7))),
         ),
         CSI to mapOf(
+            1 to Layout(mapOf("WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 256, records = setOf("WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),
             2 to Layout(mapOf("Carrier Index" to f(118, 3), "WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 256, records = setOf("Carrier Index", "WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),
             3 to Layout(mapOf("Carrier Index" to f(119, 4), "WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 288, records = setOf("Carrier Index", "WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),
             4 to Layout(mapOf("Carrier Index" to f(119, 4), "WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 288, records = setOf("Carrier Index", "WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),

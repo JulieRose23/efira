@@ -8,9 +8,16 @@ import com.efira.app.modem.RadioSnapshot
 import com.efira.app.modem.Rat
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.SourceKind
+import com.efira.app.modem.asn1.NestedNas
 import com.efira.app.modem.qc.DiagCarrier
 import com.efira.app.modem.qc.DiagGprs
 import com.efira.app.modem.qc.DiagGsm
+import com.efira.app.modem.qc.GprsTbf
+import com.efira.app.modem.qc.GsmDedicatedChannel
+import com.efira.app.modem.qc.GsmFrequency
+import com.efira.app.modem.qc.GsmReselection
+import com.efira.app.modem.qc.GsmSpeech
+import com.efira.app.modem.qc.GsmTimeslotChannel
 import com.efira.app.modem.qc.DiagLteNeighbour
 import com.efira.app.modem.qc.DiagNrCarrier
 import com.efira.app.modem.qc.DiagNrNeighbour
@@ -144,6 +151,59 @@ class AnonymousLogTest {
         for (byte in 0x71..0x78) assertFalse(byte.toByte() in payload)
     }
 
+    /** A modem's own events carry no identity: a paging it passed on without the message, an access's delay. */
+    @Test
+    fun aModemsWordOfAPagingAndADelayIsCopied() {
+        val events = listOf(0x9133 to byteArrayOf(2, 0, 0xC4.toByte(), 3, 7, 0, 1, 1, 0, 0, 0, 0), 0x9128 to """{"ms":20,"nr":true}""".toByteArray())
+        val source = log(reading(at, lte(105005, 2, 429)), *events.map { (code, bytes) -> SignalRecord(QcLogRaw(6, at + 100, 1, code, bytes)) }.toTypedArray())
+        val copied = copy(source).second.filterIsInstance<SignalRecord>().map { it.raw }
+        assertEquals(events.map { it.first }, copied.map { it.code })
+        assertTrue(copied[0].payload.contentEquals(events[0].second))
+        assertEquals("Paging", (QcDecode.log(copied[0]) as L3Message).name)
+    }
+
+    @Test
+    fun aPagingEventKeepsOnlyTheBytesLaidOut() {
+        // Version 2 with one record; version 1 with two. Bytes no layout names are 0x5A, and two follow the records.
+        val two = byteArrayOf(2, 0x5A, 0xC4.toByte(), 3, 7, 0, 1, 1, 1, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A)
+        val one = byteArrayOf(1, 1, 2, 0x5A, 0, 0x5A, 0x5A, 0x5A, 1, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A)
+        val source = log(reading(at, lte(105005, 2, 429)), *listOf(two, one).map { SignalRecord(QcLogRaw(6, at + 100, 1, 0x9133, it)) }.toTypedArray())
+        val copied = copy(source).second.filterIsInstance<SignalRecord>().map { it.raw.payload }
+        assertTrue(copied[0].contentEquals(byteArrayOf(2, 0, 0xC4.toByte(), 3, 7, 0, 1, 1, 1, 0, 0, 0)))
+        assertTrue(copied[1].contentEquals(byteArrayOf(1, 1, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0)))
+        assertEquals(com.efira.app.modem.mtk.MtkSignal.pagingFields(two)?.text(), com.efira.app.modem.mtk.MtkSignal.pagingFields(copied[0])?.text())
+        assertEquals(com.efira.app.modem.mtk.MtkSignal.pagingFields(one)?.text(), com.efira.app.modem.mtk.MtkSignal.pagingFields(copied[1])?.text())
+    }
+
+    @Test
+    fun aMessageLoggedProtectedAndPlainIsCopiedOnce() {
+        fun bytes(hex: String) = hex.replace(" ", "").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        // Identity Response with a test IMSI (001010123456789), logged after security header 2 (MAC 11223344, sequence 5)
+        // and plain: by a Snapdragon's protected and plain logs, and by a Shannon's NAS items.
+        val response = bytes("07 56 08 09 10 10 10 32 54 76 98")
+        val secured = bytes("27 11 22 33 44 05") + response
+        fun item(number: Long, after: Long, nas: ByteArray) = SignalRecord(QcLogRaw(number, at + after, 1, 0x625A, byteArrayOf(1, nas.size.toByte(), 0, 0) + nas))
+        val source = log(
+            reading(at, lte(105005, 2, 429)),
+            SignalRecord(QcLogRaw(5, at + 100, 1, L3.LTE_EMM_OUT, byteArrayOf(1, 9, 5, 0) + response)),
+            SignalRecord(QcLogRaw(6, at + 101, 1, L3.LTE_EMM_PROT_OUT, byteArrayOf(1, 9, 5, 0) + secured)),
+            item(7, 2_000, secured),
+            item(8, 2_001, response),
+        )
+        val raws = copy(source).second.drop(1).map { (it as SignalRecord).raw }
+        assertEquals(listOf(L3.LTE_EMM_OUT, 0x625A), raws.map { it.code })
+        val digits = bytes("32 54 76 98").toList()
+        for (raw in raws) assertFalse(raw.payload.toList().windowed(digits.size).any { it == digits })
+        val (plain, item) = raws.map { QcDecode.log(it) as L3Message }
+        assertEquals("Identity Response", plain.name)
+        assertNull(plain.security)
+        // The Shannon item kept its security header, MAC and sequence number zeroed, and reads back as the same row.
+        assertEquals("Identity Response", item.name)
+        assertEquals(listOf(0x27, 0, 0, 0, 0, 0), item.security!!.map { it.toInt() and 0xFF })
+        assertEquals(response.size, item.pdu.size)
+        assertEquals("integrity protected and ciphered", RrcMaskTest.decoder.decode(item)!!.children.first { it.name == "securityHeaderType" }.value)
+    }
+
     @Test
     fun aSnapdragons5gNasReadsAndNamesNobody() {
         fun nas(after: Long, code: Int, hex: String) = hex.replace(" ", "").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -187,6 +247,23 @@ class AnonymousLogTest {
             assertEquals(serving.tac.toString(), decoder.decode(messages[1])!!.find("cn-CommonGSM-MAP-NAS-SysInfo")!!.find("lac")!!.value)
         }
         assertEquals(listOf(serving.pci, 10652), listOf(messages[0].pci, messages[0].arfcn))
+        // A 0x412F channel 0x8A System Information Container masks its contained MIB/SIB1/SIB3 identities and keeps the 0x44 byte.
+        val containerRaw = "8a288900bf29d700440041c4240192b86e03d0d858449c464604004f92468427802440c0420fc66ce0068953610f004a0a1b2c310b6b4023030020cafffffab088012a80d03a00ff03fffc1210f0290c0a8018000c8df2b15e6107f000003f5bca67032024789016640802008800c0445cac401ac2409b202018022198007886016db1a004308940b23085e8000c050000"
+            .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val maskedContainer = copy(log(
+            reading(at, RadioCell(rat = Rat.WCDMA, role = CellRole.PRIMARY, mcc = "424", mnc = "03", tac = 0x2468, cellId = 0x0A1B2C3L, pci = 215, arfcn = 10687)),
+            SignalRecord(QcLogRaw(9, at + 100, 1, L3.WCDMA_RRC_LOG, containerRaw)),
+        )).second
+        val maskedCell = (maskedContainer[0] as CellsRecord).snapshot.sims.single().cells.single()
+        val maskedMsg = QcDecode.log((maskedContainer[1] as SignalRecord).raw) as L3Message
+        assertEquals("System Information Container", maskedMsg.name)
+        assertEquals(maskedCell.pci, maskedMsg.pci)
+        with(RrcMaskTest) {
+            val tree = decoder.decode(maskedMsg)!!
+            fun part(name: String) = tree.children.first { it.name == name }
+            assertEquals(maskedCell.cellId, part("sysInfoType3").find("cellIdentity")!!.number())
+            assertEquals(maskedCell.tac.toString(), part("sysInfoType1").find("cn-CommonGSM-MAP-NAS-SysInfo")!!.find("lac")!!.value)
+        }
     }
 
     @Test
@@ -219,6 +296,45 @@ class AnonymousLogTest {
     /** A Snapdragon 5G NAS message ([hex]) [after] ms after the start. */
     private fun nas(after: Long, code: Int, hex: String) = hex.replace(" ", "").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         .let { SignalRecord(QcLogRaw(after, at + after, 1, code, byteArrayOf(1, 0, 0, 0, 15, 4, 0) + it)) }
+
+    @Test
+    fun aMessageNestedWithoutEndLeavesTheCopyWhole() {
+        fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
+        val source = log(
+            reading(at, lte(105005, 2, 429)),
+            nas(100, L3.NR_MM_IN, hex(NestedNas.payloads(2000))),
+            nas(200, L3.NR_MM_IN, hex(NestedNas.sessionTransports(2000))),
+            nas(300, L3.NR_MM_OUT, hex(NestedNas.containers(2000))),
+        )
+        var records = emptyList<LogRecord>()
+        NestedNas.onSmallStack { records = copy(source).second }
+        assertEquals(listOf("CellsRecord", "SignalRecord", "SignalRecord", "SignalRecord"), records.map { it.javaClass.simpleName })
+        val raws = records.drop(1).map { (it as SignalRecord).raw }
+        assertEquals(listOf("DL NAS Transport", "DL NAS Transport", "Registration Request"), raws.map { (QcDecode.log(it) as L3Message).name })
+        // After the header, every octet of what the decoder leaves as bytes is zero: the multiple payloads, the 5GMM
+        // message given as N1 SM information, the NAS message container of the contained registration request.
+        for ((raw, from) in raws.zip(listOf(6, 6, 20))) assertTrue(raw.payload.drop(7 + from).all { it == 0.toByte() })
+        for (raw in raws) assertNull(SignalMask(RrcMaskTest.decoder, KnownIds()).leak(raw, BitScan(emptyMap())))
+    }
+
+    @Test
+    fun aDataNetworksNameForThePhoneLeavesNoTrace() {
+        val nai = "alice.smith@corp-vpn.example".toByteArray()
+        val request = "2e 05 01 c1 ffff 91 a1 39 %02x %s".format(nai.size, nai.joinToString("") { "%02x".format(it) })
+        val transport = "7e 00 67 01 %04x %s 12 05 81".format(request.replace(" ", "").length / 2, request)
+        val messages = listOf(nas(100, L3.NR_SM_OUT, request), nas(200, L3.NR_MM_OUT, transport))
+        val source = log(reading(at, lte(105005, 2, 429)), *messages.toTypedArray())
+        val raws = copy(source).second.drop(1).map { (it as SignalRecord).raw }
+        assertEquals(2, raws.size)
+        fun holds(payload: ByteArray) = (0..payload.size - nai.size).any { at -> nai.indices.all { payload[at + it] == nai[it] } }
+        for (raw in raws) {
+            assertFalse(holds(raw.payload))
+            val tree = RrcMaskTest.decoder.decode(QcDecode.log(raw) as L3Message)!!
+            with(RrcMaskTest) { assertEquals("0".repeat(2 * nai.size), tree.find("dnSpecificIdentity")!!.value) }
+        }
+        // The copy's own check finds the identity in the messages as they were.
+        for (message in messages) assertEquals("bytes that were to be empty", SignalMask(RrcMaskTest.decoder, KnownIds()).leak(message.raw, BitScan(emptyMap())))
+    }
 
     @Test
     fun aMessageWithThePhonesOwnNumbersAnywhereInItStaysOut() {
@@ -342,37 +458,74 @@ class AnonymousLogTest {
         assertEquals("arfcn band bandwidthKhz beam cellId cqi csiRsrp csiRsrq csiSinr mcc mnc pci rat role rsrp rsrq rssi sinr sinrReported tac timingAdvance timingAdvanceUs", fields(RadioCell::class.java))
         assertEquals("carrier carriers cells diag egprs limited mode packet slot subscriptionId", fields(SimRadio::class.java))
         assertEquals(
-            "callLink carriers debug gprs gsm lteDownCounted lteDownModsCounted lteLayers lteNeighbours lteTimingAdvance lteUpCounted lteUpModsCounted nr nrDownByCarrier nrLayers nrNeighbours nrPrachPower nrRatesByCarrier nrRrcState nrTimingAdvance nrUpByCarrier rtpDown rtpUp speech subscriptions wcdma windowMs",
+            "callLink carriers cdma debug esmBearer evdo gprs gsm lteDownCounted lteDownModsCounted lteLayers lteNeighbours lteRrcState lteTimingAdvance lteUpCounted lteUpModsCounted nas nbiot nr nrDownByCarrier nrLayers nrNeighbours nrPrachPower nrRatesByCarrier nrRrcState nrTimingAdvance nrUnnamed nrUpByCarrier ratesMeasured rtpDown rtpLoss rtpUp speech subscriptions vocoder wcdma windowMs",
             fields(DiagStats::class.java),
         )
+        // lteRrcState (LTE RRC state text, Shannon 0x02:0x51) identifies nothing: written as is ("lte_rrc").
+        // RTP loss, vocoder headers, non-identifying NAS states and the LTE ESM bearer context carry no SSRC/VSID/TMSI/GUTI.
+        assertEquals("codec frames lost totalLost totalPkts type", fields(com.efira.app.modem.qc.DiagRtpLoss::class.java))
+        assertEquals("dir dropCnt drops frameHdr frames mediaId netId rate umtsBfi umtsFrames", fields(com.efira.app.modem.qc.DiagVocoder::class.java))
+        assertEquals("cmDom cmSrv emm emmSub", fields(com.efira.app.modem.qc.DiagNasState::class.java))
+        assertEquals("bearerId contextType qci rbId state", fields(com.efira.app.modem.qc.DiagEsmBearer::class.java))
         // callLink (RTCP round trip and RoHC rates of a call, efira-71; the RAT of its RTP, efira-81) identifies nothing:
         // written as is.
         assertEquals("access rohcDown rohcUp roundTripMs", fields(com.efira.app.modem.CallLink::class.java))
         // nrPrachPower (last preamble power, Qualcomm B884) identifies nothing: written as is.
         // subscriptions (helper logs by subscription and log code, efira-70) identify nothing: written as is.
         // nrUpByCarrier (Shannon uplink by carrier, helper v31) only says how the modem counted: written as is.
+        // ratesMeasured (false where a text screen gives no rates: Samsung's service mode) only says whether the
+        // source counts rates: written as is.
+        // nrUnnamed (Shannon: MAC rates of cells no record names) serves only with the SCG's RRC, which the copy zeroes:
+        // not written.
         // lteDownCounted, lteDownModsCounted, lteUpCounted, lteUpModsCounted (Shannon: was the LTE scheduler read) are
         // derived again from the raw items, not written.
-        // 3G: UE transmit power, SIR, BLER, TPC commands and the last random access identify nothing: written as is.
-        assertEquals("bler rachMaxPreambles rachMaxTxPower rachPowerOffset rachTxPower rrcState sir tpcDown txPower", fields(com.efira.app.modem.qc.DiagWcdma::class.java))
+        // 3G: cell (0x4127 cellId/LAC/RAC) is not written by toJson (RadioCell carries masked identity); speechFrameDown
+        // and speechFrameUp (TS 26.093 frame type indices) are not written either; cells' PSCs are mapped through
+        // code(Rat.WCDMA, psc); the remaining RF/RACH/HSPA/RLC figures identify nothing.
         assertEquals(
-            "band bandwidthMhz bler cqi0 cqi1 cwMbps cwMcs cwModulation earfcn frameTiming layers mbps mcs mods modulation pathloss pci pmi prefixes rank ranks rbs reportedRank " +
+            "bler cell cells hsdpa hsupa powerControlAlgorithm rachAichStatus rachMaxPreambles rachMaxTxPower rachMessageLength rachPowerOffset rachPreambles rachTxPower rlcDownError rlcDownMbps rlcUpMbps rlcUpRetx rrcState rssi rssiRx rssiSecondary sir speechFrameDown speechFrameUp tpcDown tpcStepDb tpcUp txPower",
+            fields(com.efira.app.modem.qc.DiagWcdma::class.java),
+        )
+        assertEquals("ecio psc rscp set uarfcn", fields(com.efira.app.modem.qc.WcdmaCellMeas::class.java))
+        assertEquals("ack bler carriers category codes cqi dtx dualCarrier initialBler mbps mbpsScheduled mods modulation nack qam64", fields(com.efira.app.modem.qc.WcdmaHsdpa::class.java))
+        assertEquals("bler codes cqi index mbps mbpsScheduled mods modulation transportBlocks", fields(com.efira.app.modem.qc.WcdmaHsdpaCarrier::class.java))
+        assertEquals("ack dpcchPower dtx etfci happy mbps mbpsPhy modulation nack retx servingGrant spreadingFactor ttiMs", fields(com.efira.app.modem.qc.WcdmaHsupa::class.java))
+        // NB-IoT: serving pci and neighbour cells' pci are mapped through code(Rat.LTE, pci); RF/DCI/RACH/data figures identify nothing.
+        assertEquals(
+            "accessBarring bandwidthMhz cells dci downlink earfcn operationMode pci rach rank rsrp rsrpRx rsrq rsrqRx rssi rssiRx scsKhz snr snrRx srxlev timingAdvance txAntennas ulEarfcn uplink",
+            fields(com.efira.app.modem.qc.DiagNbiot::class.java),
+        )
+        assertEquals("earfcn pci rank rsrp rsrq rssi", fields(com.efira.app.modem.qc.NbiotCellMeas::class.java))
+        assertEquals("bler initialBler kbps kbpsScheduled mcs transportBlocks", fields(com.efira.app.modem.qc.NbiotDownlink::class.java))
+        assertEquals("ack bler kbps kbpsPhy mcs nack phr repetitions resourceUnits tones transportBlocks txPower", fields(com.efira.app.modem.qc.NbiotUplink::class.java))
+        assertEquals("dciRepN0 dciRepN1 dlGrants dlRepetitions ulGrants ulRepetitions", fields(com.efira.app.modem.qc.NbiotDci::class.java))
+        assertEquals("actualTxPower cpLength ecl msg3Delay msg3Mcs msg3Tones passed raRnti repetitions txPower", fields(com.efira.app.modem.qc.NbiotRach::class.java))
+        // CDMA2000 1xRTT / 1xEV-DO: pn and pilot PNs are mapped through code(Rat.CDMA/EVDO, pn); RF/DRC/state figures identify nothing.
+        assertEquals("band channel ecio fer pilots pn radioConfig rssi rssiRx state txPower", fields(com.efira.app.modem.qc.DiagCdma::class.java))
+        assertEquals(
+            "band channel colorCode dlKbps drc ecio hybrid per pilots pn rssi rssiRx sessionState sinr state txClosedLoop txOpenLoop txPilotPower txPower",
+            fields(com.efira.app.modem.qc.DiagEvdo::class.java),
+        )
+        assertEquals("band channel ecio pn set", fields(com.efira.app.modem.qc.CdmaPilot::class.java))
+        assertEquals(
+            "band bandwidthMhz bler ceMode cqi0 cqi1 cwMbps cwMcs cwModulation dlRepetitions earfcn frameTiming layers mbps mcs mods modulation narrowband pathloss pci pmi prefixes rank ranks rbs reportedRank " +
                 "rsPower rsrp rsrpRx rsrq rsrqRx rxAntennas sinr sinrRx slot state transmissionMode transportBlocks txAntennas ulAntennas ulBler ulConfigured ulEarfcn ulExtendedPrefix ulHopping " +
                 "ulMbps ulMcs ulMods ulModulation ulPower ulPucch ulRbs",
             fields(DiagCarrier::class.java),
         )
+        // bandwidthMhz includes the serving DL width from 0xB823 and is kept as a radio measurement.
         // bwp (a BWP id, 0–4) is written; bwps is not: the BWPs are derived again from the RRC, which the copy keeps
         // (RrcMask).
         assertEquals(
             "arfcn band bandwidthMhz beamSinr bler bwp bwps cc cqi csiPorts csiRsrp csiSinr csiSinrRx dlArfcn dlGrants dlMacMbps dlPhyMbps heldDlTpPrb heldUlTpPrb layers maxLayers mbps mcs mods modulation pcell pci pscell rbs ri " +
-                "rsrp rsrpRx rsrq rxAntennas scg scsKhz sinr sinrRx ssb transportBlocks ulArfcn ulBler ulConfigured ulGrants ulHeadroom ulLayers ulMacMbps ulMaxPower ulMbps ulMcs ulMods ulModulation " +
+                "rsrp rsrpRx rsrq rssi rssiRx rxAntennas scg scsKhz sinr sinrRx ssb transportBlocks ulArfcn ulBler ulConfigured ulGrants ulHeadroom ulLayers ulMacMbps ulMaxPower ulMbps ulMcs ulMods ulModulation " +
                 "ulPhyMbps ulPower ulPowerLimit ulPucch ulRbs ulSrs ulTxMode",
             fields(DiagNrCarrier::class.java),
         )
-        // scg (an NR-DC secondary group carrier, efira-70) is written as is. pscell is not: it is derived from the RRC
-        // (withPscell), which the copy keeps as RrcMask leaves it; ulConfigured too (withNrUplinks), ulMaxPower
-        // (withNrMaxPower) and ulPowerLimit (withNrPowerLimit). heldDlTpPrb / heldUlTpPrb (withHeld) are not written
-        // either: they are derived again from the log's readings.
+        // scg and pscell (an NR-DC secondary group carrier, its PSCell where the modem names it) are written as is, and
+        // so is ulConfigured (a flag: the SCell has an uplink). ulMaxPower (withNrMaxPower) and ulPowerLimit
+        // (withNrPowerLimit) are not written: they are derived from the RRC, which the copy keeps as RrcMask leaves
+        // it. heldDlTpPrb / heldUlTpPrb (withHeld) are not written either: they are derived again from the readings.
         assertEquals("carriers drx ims paMode rfTemperature upBuffer", fields(ModemDebug::class.java))
         assertEquals(
             "antennas cc formats frequencyError levels snr timingError timingOffset",
@@ -383,10 +536,30 @@ class AnonymousLogTest {
         assertEquals("leftSeconds proxy state", fields(DebugIms::class.java))
         assertEquals("earfcn pci rsrp rsrq sinr", fields(DiagLteNeighbour::class.java))
         assertEquals("arfcn beam pci rsrp rsrq sinr", fields(DiagNrNeighbour::class.java))
-        assertEquals("channels ci dedicated reselection speech timingAdvance txDbm", fields(DiagGsm::class.java))
+        // frequencies (a hopping channel's frequencies with their timeslots, level and C/I, efira-97) are channels and
+        // levels, as channels and their hopping lists are: written as is. cell (the cell the modem selected, with its CI,
+        // LAC and network, efira-119), around (the cells measured with their BSIC), and flat bsic/cellId/lac (0x5134) are
+        // not written by toJson; dsc, bcchArfcn, baCount and surroundCount identify nothing.
+        assertEquals("around baCount bcchArfcn bsic cell cellId channels ci dedicated dsc frequencies lac reselection selection speech surroundCount timingAdvance txDbm", fields(DiagGsm::class.java))
+        // selection (hysteresis, RXLEV_ACCESS_MIN, NECI, link timeout as the cell broadcasts them, MediaTek) and the
+        // dedicated channel's radioLinkMax identify nothing: written as is.
+        // gmskCvBep and psk8CvBep (EGPRS CV BEP 0..7, Qualcomm 0x5211 or Shannon 0x03:0x03) identify nothing: written as is.
         assertEquals(
-            "dlBlocks dlCodingScheme dlKbps dlRlcKbps dlTbf dlTimeslots llcBler llcRetx rlcRetx rxDbm timingAdvance txDbm ulBlocks ulCodingScheme ulKbps ulRlcKbps ulTbf ulTimeslots",
+            "dlBlocks dlCodingScheme dlKbps dlRlcKbps dlTbf dlTimeslots egprsCValue gmskCvBep gmskMeanBep llcBler llcRetx psk8CvBep psk8MeanBep rlcRetx rxDbm timingAdvance txDbm ulBlocks ulCodingScheme ulKbps ulRlcKbps ulTbf ulTimeslots",
             fields(DiagGprs::class.java),
         )
+        // tsc (the cell's colour code, the last digit of its BSIC) is not written, as GsmMask zeroes it in signalling;
+        // the rest of the dedicated channel (hopping with MAIO and HSN, cipher, mode, levels) is written as is.
+        assertEquals(
+            "arfcn cipher dtx frequencies hopping hsn maio mode radioLinkCounter radioLinkMax rxLevFull rxLevSub rxQualFull rxQualSub subchannel timeslot timingAdvance tsc txLevel type",
+            fields(GsmDedicatedChannel::class.java),
+        )
+        // Timeslots, frequencies, reselection values and speech codecs are channels and levels: written as is.
+        assertEquals("arfcn ci hopping rxDbm timeslot", fields(GsmTimeslotChannel::class.java))
+        assertEquals("arfcn ci rxDbm timeslots", fields(GsmFrequency::class.java))
+        assertEquals("arfcn c1 c2 rxLev", fields(GsmReselection::class.java))
+        assertEquals("acsDl acsUl channel dlMode quality ulIndex", fields(GsmSpeech::class.java))
+        // tfi (a TBF's flow number on its timeslots, 0–31, kept in signalling too) identifies nothing: written as is.
+        assertEquals("egprs tfi timeslots window", fields(GprsTbf::class.java))
     }
 }

@@ -87,9 +87,9 @@ class SimSessions(
 
 /**
  * Bearers and sessions built from NAS messages as they pass (root). LTE: attach and TAU give the GUTI, ESM messages set
- * up, modify and release bearers. 5G: registration and configuration updates give the 5G-GUTI, 5GSM does the rest.
- * Anything agreed before the app started listening stays unknown until the phone registers again (e.g. airplane mode
- * on and off).
+ * up, modify and release bearers. 5G: registration and configuration updates give the 5G-GUTI, 5GSM does the rest,
+ * per-flow QoS descriptions included. Anything agreed before the app started listening stays unknown until the phone
+ * registers again (e.g. airplane mode on and off).
  */
 class SessionTracker {
     private class State {
@@ -157,12 +157,22 @@ class SessionTracker {
             0xC2 -> state.pdu[identity] = Nas5g.accepted(m) ?: return false
             0xCB -> {
                 val known = state.pdu[identity]
-                val (down, up) = Nas5g.modifiedAmbr(m) ?: return false
-                // A session set up before the app listened: only its rates are known.
-                state.pdu[identity] = if (known == null) {
-                    PduSession(identity, null, null, null, null, down, up, null, null)
+                val mod = Nas5g.modified(m) ?: return false
+                val flows = if (mod.flowOps.isNotEmpty() || mod.defaultQfi != null) {
+                    Nas5g.applyFlowOps(known?.qosFlows.orEmpty(), mod.flowOps, mod.defaultQfi)
                 } else {
-                    PduSession(identity, known.fiveQi, known.dnn, known.ipv4, known.ipv6, down ?: known.ambrDown, up ?: known.ambrUp, known.sst, known.sd, known.pcscf)
+                    known?.qosFlows.orEmpty()
+                }
+                val fiveQi = flows.firstOrNull { it.default }?.fiveQi ?: known?.fiveQi
+                // A session set up before the app listened: only its rates and/or QoS flows are known.
+                state.pdu[identity] = if (known == null) {
+                    PduSession(identity, fiveQi, null, null, null, mod.ambrDown, mod.ambrUp, null, null, emptyList(), flows)
+                } else {
+                    PduSession(
+                        identity, fiveQi, known.dnn, known.ipv4, known.ipv6,
+                        mod.ambrDown ?: known.ambrDown, mod.ambrUp ?: known.ambrUp,
+                        known.sst, known.sd, known.pcscf, flows,
+                    )
                 }
             }
             0xD3 -> if (state.pdu.remove(identity) == null) return false

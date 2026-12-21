@@ -22,6 +22,7 @@ class RanVendorTest {
             RanVendor.SAMSUNG to VendorClues(false, listOf(0, 3, 2, 2, 2), 2, -108, true, "01"),
             RanVendor.ZTE to VendorClues(true, listOf(2, 3, 1, 2, 2), 2, -100, true, "01"),
             RanVendor.RAKUTEN to VendorClues(true, listOf(2, 1, 0, 0, 2), 2, -104, true, "01"),
+            RanVendor.BULAT to VendorClues(false, listOf(2, 3, 0, 0, 0), 2, -108, false, "01"),
         )
         for ((vendor, clues) in defaults) assertEquals(vendor, VendorGuess.of(clues))
     }
@@ -36,6 +37,41 @@ class RanVendorTest {
         assertEquals(RanVendor.RAKUTEN, VendorGuess.of(VendorClues(true, listOf(2, 1, 0, 0, 2), 2, -104, true, "01")))
         // Telekom, eNB 102933: shares -104 dBm and antenna port 1 with it, ramping 4 dB matches neither; stays Huawei.
         assertEquals(RanVendor.HUAWEI, VendorGuess.of(VendorClues(false, listOf(0, 3, 1, 2, 2), 4, -104, true, "00")))
+    }
+
+    @Test
+    fun bulatIsToldByItsDeltaFAlone() {
+        // All but deltaF and the target power are Huawei's too: those three decide, with a lead of four either way.
+        val bulat = VendorClues(false, listOf(2, 3, 0, 0, 0), 2, -108, false, "01")
+        assertEquals(8, VendorGuess.scores(bulat)[RanVendor.BULAT])
+        assertEquals(4, VendorGuess.scores(bulat)[RanVendor.HUAWEI])
+        // Two operators on one vendor.
+        assertEquals(RanVendor.HUAWEI, VendorGuess.of(VendorClues(false, listOf(0, 3, 1, 2, 2), 2, -104, false, "01", listOf(1, 2))))
+        // A third operator, on Nokia, beside them.
+        assertEquals(RanVendor.NOKIA, VendorGuess.of(VendorClues(true, listOf(0, 1, 0, 0, 0), 4, -110, true, "00")))
+        // No deltaF read: no name.
+        assertEquals(null, VendorGuess.of(bulat.copy(deltaF = null)))
+    }
+
+    @Test
+    fun thePortugueseNetworksByTheirPucchOffsetsAlone() {
+        fun of(deltaF: List<Int>, r10: List<Int>?) = VendorGuess.of(VendorClues(deltaF = deltaF, deltaFR10 = r10))
+        // NOS, then MEO on Nokia: MEO has Ericsson's five values, only Format1bCS differs from Digi and Vodafone.
+        assertEquals(RanVendor.NOKIA, of(listOf(0, 1, 0, 0, 0), listOf(0, 1)))
+        assertEquals(RanVendor.NOKIA, of(listOf(0, 3, 0, 0, 0), listOf(0, 1)))
+        assertEquals(RanVendor.ERICSSON, of(listOf(0, 3, 0, 0, 0), listOf(0, 2)))
+        // MEO on Huawei sends no Release 10 offsets; the random access values complete the score.
+        assertEquals(RanVendor.HUAWEI, VendorGuess.of(VendorClues(deltaF = listOf(0, 3, 1, 2, 2), rampingStep = 2, targetPower = -104)))
+    }
+
+    @Test
+    fun nokiaWithEricssonsDeltaFIsNokiaWhateverElseIsRead() {
+        val nokia = VendorClues(true, listOf(0, 3, 0, 0, 0), 2, -96, true, "00", listOf(0, 1))
+        assertEquals(RanVendor.NOKIA, VendorGuess.of(nokia))
+        // An operator's Ericsson-like random access values don't turn it into Ericsson.
+        assertEquals(RanVendor.NOKIA, VendorGuess.of(nokia.copy(rampingStep = 4, targetPower = -110)))
+        // Without the Release 10 offsets the five values are Ericsson's.
+        assertEquals(RanVendor.ERICSSON, VendorGuess.of(VendorClues(false, listOf(0, 3, 0, 0, 0), 4, -110, true, "10")))
     }
 
     @Test
@@ -90,6 +126,34 @@ class RanVendorTest {
             n("[2]", n("sib5", n("interFreqCarrierFreqList", n("[0]", n("presenceAntennaPort1", "false"), n("neighCellConfig", "'10'B"))))),
         ),
     )
+
+    /** SIB2 alone: Ericsson's deltaFList-PUCCH and the given Release 10 offsets, as the decoder names them. */
+    private fun sib2(format3: String, format1bCs: String) = n(
+        "BCCH-DL-SCH-Message",
+        n(
+            "sib2",
+            n(
+                "deltaFList-PUCCH",
+                n("deltaF-PUCCH-Format1", "deltaF0"), n("deltaF-PUCCH-Format1b", "deltaF3"), n("deltaF-PUCCH-Format2", "deltaF0"),
+                n("deltaF-PUCCH-Format2a", "deltaF0"), n("deltaF-PUCCH-Format2b", "deltaF0"),
+            ),
+            n("uplinkPowerControlCommon-v1020", n("deltaF-PUCCH-Format3-r10", format3), n("deltaF-PUCCH-Format1bCS-r10", format1bCs)),
+        ),
+    )
+
+    @Test
+    fun releaseTenPucchOffsetsAreReadFromSib2() {
+        fun read(format3: String, format1bCs: String) = tracker(
+            message("System Information Block Type 1", 1_000, sib1(20176, 26, pMax = true)),
+            message("System Information", 1_300, sib2(format3, format1bCs)),
+        ).snapshot().getValue(VendorTracker.key(262, 3, 20176))
+        assertEquals(listOf(0, 1), read("deltaF0", "deltaF1").clues.deltaFR10)
+        assertEquals(RanVendor.NOKIA, read("deltaF0", "deltaF1").vendor)
+        assertEquals(RanVendor.ERICSSON, read("deltaF0", "deltaF2").vendor)
+        assertEquals(listOf(-1, 2), read("deltaF-1", "deltaF2").clues.deltaFR10)
+        // A spare value leaves the pair unread.
+        assertNull(read("deltaF0", "spare1").clues.deltaFR10)
+    }
 
     private fun message(name: String, at: Long, tree: AsnNode, arfcn: Int? = null, pci: Int? = null) =
         L3Message(at, at, 1, L3Layer.LTE_RRC, false, "BCCH-DL-SCH", name, null, pci, arfcn, ByteArray(0), "BCCH-DL-SCH-Message") to tree

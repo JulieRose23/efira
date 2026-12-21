@@ -18,6 +18,8 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -33,19 +35,22 @@ import kotlinx.coroutines.withContext
  */
 
 /**
- * A scrollable on the pages: its semantics node, viewport in the window, and how to scroll it. [at] and [most]: current
- * and maximum position, in px for a plain scroll, estimated from items for a lazy list (0 only at its top). [toItem]: a
- * lazy list's jump to an item, which lays out only that item's screen (null for a plain scroll).
+ * A scrollable on the pages: its semantics node, live viewport in the window, and how to scroll it. [at] and [most]:
+ * current and maximum position, in px for a plain scroll, estimated from items for a lazy list (0 only at its top).
+ * [toItem]: a lazy list's jump to an item, which lays out only that item's screen (null for a plain scroll).
  */
 internal class PageScroll(
     val id: Int,
-    val viewport: Rect,
+    val viewport: () -> Rect,
     val by: suspend (Offset) -> Offset,
     val at: () -> Float,
     val most: () -> Float,
     val reversed: Boolean,
     val toItem: ((Int) -> Boolean)?,
 )
+
+/** One captured frame together with the scrollable's viewport (in page px) and scroll position from that same frame. */
+internal class ShotFrame(val bitmap: Bitmap, val view: Rect, val at: Float)
 
 /**
  * The scrollable a full page follows: of those extending past the screen, the largest visible one; of two about the
@@ -63,7 +68,11 @@ internal fun ShotSourceNode.pageScroll(id: Int? = null): PageScroll? {
             val seen = node.boundsInWindow.intersect(pages)
             val area = seen.width * seen.height
             if (seen.width > 0f && seen.height > 0f && area >= bestArea * 0.95f) {
-                best = PageScroll(node.id, seen, by, range.value, range.maxValue, range.reverseScrolling, node.config.getOrNull(SemanticsActions.ScrollToIndex)?.action)
+                val viewport = {
+                    val now = if (isAttached && node.layoutInfo.isPlaced) node.boundsInWindow.intersect(requireLayoutCoordinates().boundsInWindow()) else seen
+                    if (now.width > 0f && now.height > 0f) now else seen
+                }
+                best = PageScroll(node.id, viewport, by, range.value, range.maxValue, range.reverseScrolling, node.config.getOrNull(SemanticsActions.ScrollToIndex)?.action)
                 bestArea = max(area, bestArea)
             }
         }
@@ -143,9 +152,8 @@ internal suspend fun wholePage(
     covered: Int,
     kept: (suspend () -> PopupFrame)?,
     all: (suspend () -> PopupFrame)?,
-    grab: suspend () -> Bitmap,
+    grab: suspend () -> ShotFrame,
 ): WholePage {
-    val view = scroll.viewport.translate(-origin.x, -origin.y)
     // Offset from the starting position, restored afterwards whatever happens.
     var away = 0f
     suspend fun by(dy: Float): Float = scroll.by(Offset(0f, dy)).y.also { away += it }
@@ -163,11 +171,12 @@ internal suspend fun wholePage(
             // Rows beyond one screen a shot has room for. Probes go 1 px further to tell "exactly that" from "more".
             val room = max(0, most - height).toFloat()
             val start = scroll.at()
+            val exact = scroll.toItem == null && !scroll.reversed
             when {
                 // Plain scroll: the distances above and below the viewport are known in px.
-                scroll.toItem == null && !scroll.reversed -> {
+                exact -> {
                     val up = max(0f, start)
-                    over = share(up, max(0f, scroll.most() - start), room)
+                    over = share(up, max(0f, scroll.most() - start), room).roundToInt().toFloat()
                     above = up > over + 0.5f
                     if (over > 0f) over = -by(-over)
                 }
@@ -176,32 +185,39 @@ internal suspend fun wholePage(
                 else -> {
                     val under = by(room + 1f)
                     val up = (-by(-(under + room + 1f)) - under).coerceAtLeast(0f)
-                    over = share(up, under, room)
+                    over = share(up, under, room).roundToInt().toFloat()
                     above = up > over + 0.5f
                     // Move to the top of the kept part.
-                    over = up - by(up - over)
+                    over = up - by((up - over).roundToInt().toFloat())
                 }
             }
-            var frame = grab()
-            val from = view.top.roundToInt().coerceIn(0, frame.height - 1)
-            val to = view.bottom.roundToInt().coerceIn(from + 1, frame.height)
-            // Each step's new rows come from the viewport's bottom; scrolling less than the viewport keeps them below
-            // its covered top.
-            val step = (to - from - covered).coerceAtLeast(max(1, (to - from) / 2))
-            val tail = frame.height - to
-            parts += cut(frame, 0, to)
-            var tall = to
+            var captured = grab()
+            var frame = captured.bitmap
+            val (firstFrom, firstTo) = viewBounds(captured.view, frame.height)
+            val track = StitchTrack(exact, firstFrom, firstTo, captured.at, topReached = !above)
+            parts += cut(frame, 0, track.to)
+            var tall = track.to
             // Cut short: viewport rows of the last frame past the stack's end.
             var past = 0
             while (true) {
+                // Each step's new rows come from the viewport's bottom; scrolling less than the viewport keeps them
+                // below its covered top.
+                val (beforeFrom, beforeTo) = viewBounds(scroll.viewport().translate(-origin.x, -origin.y), frame.height)
+                val span = beforeTo - beforeFrom
+                val step = (span - covered).coerceAtLeast(max(1, span / 2))
                 val moved = by(step.toFloat())
                 if (moved < 0.5f) break
-                frame = grab()
-                val fresh = moved.roundToInt().coerceIn(1, step)
-                val taken = min(fresh, most - tall - tail)
+                captured = grab()
+                frame = captured.bitmap
+                val (nextFrom, nextTo) = viewBounds(captured.view, frame.height)
+                val slice = track.next(moved, step, span, nextFrom, nextTo, captured.at) ?: continue
+                val (seam, fresh) = slice
+                val nextTail = frame.height - nextTo
+                val taken = min(fresh, most - tall - nextTail)
                 if (taken > 0) {
-                    parts += cut(frame, to - fresh, taken)
+                    parts += cut(frame, seam, taken)
                     tall += taken
+                    track.took(taken)
                 }
                 if (taken < fresh) {
                     below = true
@@ -210,16 +226,17 @@ internal suspend fun wholePage(
                 }
             }
             // What is below the viewport, from the last frame; skipped when the page was cut short.
-            if (!below && tail > 0) parts += cut(frame, to, tail)
+            val tail = frame.height - track.to
+            if (!below && tail > 0) parts += cut(frame, track.to, tail)
             // The pop-ups end the page: a frame drawn as in a shot, where frame row r shows the stack's row
             // (stack end − (end − r)), replaces the stack's foot from their top down; once with those kept, once with
             // all of them (Shot.popups). A page cut short first scrolls back so that its viewport ends at the stack's end.
             if (kept != null || all != null) {
                 val back = if (below && past > 0) -by(-past.toFloat()) else 0f
-                val end = if (below) (to - past + back.roundToInt()).coerceIn(from, to) else frame.height
+                val end = if (below) (track.to - past + back.roundToInt()).coerceIn(track.from, track.to) else frame.height
                 // Each frame is the grabber's until the next grab: its rows are cut before that.
-                if (kept != null) keptParts = withFoot(parts, kept(), from, end, below, margin)
-                if (all != null) allParts = withFoot(parts, all(), from, end, below, margin)
+                if (kept != null) keptParts = withFoot(parts, kept(), track.from, end, below, margin)
+                if (all != null) allParts = withFoot(parts, all(), track.from, end, below, margin)
             }
         }
     } finally {
@@ -249,6 +266,68 @@ internal suspend fun wholePage(
 
 /** A full page ([plain]) and the same page ending with all its pop-ups ([popups]), if asked for. */
 internal class WholePage(val plain: LongPage, val popups: LongPage?)
+
+/**
+ * Integer viewport bounds strictly inside [view], clamped to [frameHeight]: rounding inward avoids sampling a blended
+ * boundary pixel outside the scrollable at every stitch seam.
+ */
+internal fun viewBounds(view: Rect, frameHeight: Int): Pair<Int, Int> {
+    val from = ceil(view.top).toInt().coerceIn(0, frameHeight - 1)
+    val to = floor(view.bottom).toInt().coerceIn(from + 1, frameHeight)
+    return from to to
+}
+
+/**
+ * Tracks the content coordinate already stitched into a full page across steps, so each frame contributes only the rows
+ * past that point. Uses the scrollable's exact px position when [exact] is true (plain scroll), or summed step deltas
+ * otherwise, and stays aligned if the viewport's top or bottom shifts between frames. [topReached]: frame 0 starts at
+ * scroll offset 0, so a bottom-clamped viewport growth cannot pull the list past 0.
+ */
+internal class StitchTrack(
+    private val exact: Boolean,
+    initialFrom: Int,
+    initialTo: Int,
+    initialAt: Float,
+    private val topReached: Boolean = true,
+) {
+    var from: Int = initialFrom
+        private set
+    var to: Int = initialTo
+        private set
+
+    private var pos: Float = if (exact) initialAt else 0f
+    private var end: Float = pos + (initialTo - initialFrom)
+
+    /**
+     * Slice `(startY, count)` of the next frame to append after scrolling [moved] out of [requested] px, with viewport
+     * height [beforeHeight] right before the scroll and `(nextFrom, nextTo, nextAt)` measured in that frame. Null when
+     * the frame adds no rows past what is already stitched.
+     */
+    fun next(moved: Float, requested: Int, beforeHeight: Int, nextFrom: Int, nextTo: Int, nextAt: Float): Pair<Int, Int>? {
+        if (exact) {
+            pos = nextAt
+        } else {
+            pos += moved
+            // Reached the end of a lazy list and the viewport grew after the scroll: the list stays pinned to its end.
+            val growth = (nextTo - nextFrom) - beforeHeight
+            if (moved < requested - 0.5f && growth > 0) {
+                pos -= growth
+                if (topReached) pos = pos.coerceAtLeast(0f)
+            }
+        }
+        from = nextFrom
+        to = nextTo
+        val seam = (nextFrom + (end - pos)).roundToInt().coerceAtLeast(nextFrom)
+        val fresh = nextTo - seam
+        if (fresh <= 0) return null
+        return seam to fresh
+    }
+
+    /** Records that [taken] rows from the last [next] slice were appended to the stack. */
+    fun took(taken: Int) {
+        end += taken
+    }
+}
 
 /**
  * [parts] with their foot from the pop-ups' top down replaced by [popups]' frame there; the frame's row [end] is the

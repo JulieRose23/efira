@@ -25,13 +25,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,6 +68,7 @@ import com.efira.app.modem.shizuku.ShizukuAccess
 import com.efira.app.ui.components.ButtonKind
 import com.efira.app.ui.components.AppButton
 import com.efira.app.ui.components.AppIcon
+import com.efira.app.ui.components.clearOfSides
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.settings.DescriptionStyle
 import com.efira.app.ui.theme.AppType
@@ -239,7 +244,7 @@ internal fun ModemAccessPage(services: EfiraApp.Services, onDone: () -> Unit) {
     BackHandler { leave() }
 
     val unasked = listed.any { it !in granted && it !in asked && it in askable }
-    Column(Modifier.fillMaxSize().background(colors.background).systemBarsPadding()) {
+    Column(Modifier.fillMaxSize().background(colors.background).clearOfSides().windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))) {
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
             Spacer(Modifier.height(50.dp))
             Text(stringResource(R.string.modem_access_title), style = AppType.xxl, color = colors.foreground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())

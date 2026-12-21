@@ -292,7 +292,7 @@ data class ForcingPreset(
         const val MAX_STEPS = 10
 
         /** Order of band changes: NR (one list, or SA then NSA), LTE, then older technologies. */
-        val BAND_ORDER = listOf(BandFamily.NR, BandFamily.NR_SA, BandFamily.NR_NSA, BandFamily.LTE, BandFamily.WCDMA, BandFamily.GSM)
+        val BAND_ORDER = listOf(BandFamily.NR, BandFamily.NR_SA, BandFamily.NR_NSA, BandFamily.LTE, BandFamily.WCDMA, BandFamily.GSM, BandFamily.CDMA)
         private val SUMMARY_ORDER = BAND_ORDER
 
         fun ratOf(family: BandFamily): Rat = when (family) {
@@ -300,14 +300,18 @@ data class ForcingPreset(
             BandFamily.NR, BandFamily.NR_NSA, BandFamily.NR_SA -> Rat.NR
             BandFamily.WCDMA -> Rat.WCDMA
             BandFamily.GSM -> Rat.GSM
+            BandFamily.CDMA -> Rat.CDMA
         }
 
         /**
          * True when the band list's technology is in use. NR NSA also needs LTE (Shannon empties it together with LTE
-         * and refuses it without).
+         * and refuses it without). CDMA bands apply to both CDMA and 1xEV.
          */
-        fun relevant(family: BandFamily, technologies: Set<Rat>): Boolean =
-            ratOf(family) in technologies && (family != BandFamily.NR_NSA || Rat.LTE in technologies)
+        fun relevant(family: BandFamily, technologies: Set<Rat>): Boolean = when (family) {
+            BandFamily.CDMA -> Rat.CDMA in technologies || Rat.EVDO in technologies
+            BandFamily.NR_NSA -> Rat.NR in technologies && Rat.LTE in technologies
+            else -> ratOf(family) in technologies
+        }
 
         fun fromJson(json: JSONObject): ForcingPreset? {
             val id = json.optString("id").ifEmpty { return null }

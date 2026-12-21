@@ -23,6 +23,7 @@ internal class IdMask(
     private val nr = shuffled(1008, random)
     private val umts = shuffled(512, random)
     private val gsm = shuffled(64, random)
+    private val cdma = shuffled(512, random)
     private val areas = HashMap<String, Numbers>()
     private val stations = HashMap<Rat, Numbers>()
     private val cells = HashMap<String, Numbers>()
@@ -69,20 +70,25 @@ internal class IdMask(
         return (amf shl 32) or temporary(value and 0xFFFFFFFFL, 32)
     }
 
-    /** A PCI (LTE, NR), a PSC (UMTS) or a BSIC (GSM). */
+    /** A PCI (LTE, NR), PSC (UMTS), BSIC (GSM) or PN offset (CDMA, 1xEV). */
     fun code(rat: Rat, value: Int): Int {
         val table = when (rat) {
             Rat.LTE -> lte
             Rat.NR -> nr
             Rat.WCDMA -> umts
             Rat.GSM -> gsm
+            Rat.CDMA, Rat.EVDO -> cdma
         }
         return table[Math.floorMod(value, table.size)]
     }
 
-    /** A TAC or LAC; 2G and 3G share one numbering. */
+    /** A TAC, LAC or NID; 2G and 3G share one numbering, CDMA and 1xEV another. */
     fun area(rat: Rat, value: Int): Int {
-        val family = if (rat == Rat.GSM) Rat.WCDMA else rat
+        val family = when (rat) {
+            Rat.GSM -> Rat.WCDMA
+            Rat.EVDO -> Rat.CDMA
+            else -> rat
+        }
         return areas.getOrPut(family.name) { Numbers { it.toInt() in known.areas } }.of(value.toLong()).toInt()
     }
 
@@ -108,6 +114,7 @@ internal class IdMask(
         } else {
             cells.getOrPut("$rat") { Numbers { it in known.cells } }.of(value)
         }
+        Rat.CDMA, Rat.EVDO -> cells.getOrPut("cdma") { Numbers { it in known.cells } }.of(value)
     }
 
     /** Stand-in for an RNC id, consistent with its cells' identities. */

@@ -13,10 +13,12 @@ import androidx.compose.ui.text.style.TextAlign
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
+import com.efira.app.modem.GprsLink
 import com.efira.app.modem.GsmCellInfo
 import com.efira.app.modem.GsmCellSelection
 import com.efira.app.modem.PdpQos
@@ -27,6 +29,7 @@ import com.efira.app.modem.SimSessions
 import com.efira.app.modem.gsmBand
 import com.efira.app.modem.gsmPowerDbm
 import com.efira.app.modem.qc.DiagGprs
+import com.efira.app.modem.qc.GsmFrequency
 import com.efira.app.modem.qc.GsmSpeech
 import com.efira.app.modem.qc.GsmTimeslotChannel
 import com.efira.app.ui.settings.Card
@@ -50,13 +53,18 @@ internal fun GsmConfigPage(sim: ResolvedSim, info: GsmCellInfo?) {
     PageHeading("GSM Cell Config")
     val cell = sim.primary?.cell ?: return
     val selection = servingSelection(sim, info)
+    // Without its SI 3, the parameters the modem says it selected the cell by.
+    val told = sim.sim.diag?.gsm?.selection
     Card {
         Spacer(Modifier.height(4.dp))
         Facts("Band Class", gsmBand(cell.arfcn, cell.mcc), null, null)
         Facts("QSearch_I", info?.qsearchI?.let(::qsearch), "QOffset", info?.fddQoffset?.let(::fddQoffset))
-        Facts("CRH", selection?.let { "${it.hysteresisDb} dB" }, "RxLev Access Min", selection?.let { dbm(-110 + it.rxLevAccessMin) })
+        Facts(
+            "CRH", (selection?.hysteresisDb ?: told?.hysteresisDb)?.let { "$it dB" },
+            "RxLev Access Min", (selection?.rxLevAccessMin ?: told?.rxLevAccessMin)?.let { dbm(-110 + it) },
+        )
         Facts("Penalty Time", selection?.penaltyTime?.let { if (it == 31) "–" else "${(it + 1) * 20} s" }, "CRO", selection?.reselectOffsetDb?.let { "$it dB" })
-        Facts("CBA", selection?.let { if (it.barred) "Barred" else "Allowed" }, "NECI", selection?.let { if (it.neci) "1" else "0" })
+        Facts("CBA", selection?.let { if (it.barred) "Barred" else "Allowed" }, "NECI", (selection?.neci ?: told?.neci)?.let { if (it) "1" else "0" })
         Facts(
             "T3212", selection?.let { if (it.t3212 == 0) "Off" else "${it.t3212 * 6} min" },
             "T3168", info?.gprs?.let { "${it.t3168Ms} ms" },
@@ -182,12 +190,22 @@ internal fun GprsDataPage(sim: ResolvedSim, info: GsmCellInfo?, problem: String?
         }
     }
     Spacer(Modifier.height(10.dp))
+    val psk8 = psk8Bep(link, gprs)
+    val gmsk = gmskBep(link, gprs)
     Card {
         MatrixTitles(listOf("Mean", "CV"))
-        MatrixLine("8PSK_BEP", 2) { Plain((if (it == 0) link?.pskMeanBep else link?.pskCvBep)?.toString()) }
-        MatrixLine("GMSK_BEP", 2) { Plain((if (it == 0) link?.gmskMeanBep else link?.gmskCvBep)?.toString()) }
+        MatrixLine("8PSK_BEP", 2) { Plain((if (it == 0) psk8.first else psk8.second)?.toString()) }
+        MatrixLine("GMSK_BEP", 2) { Plain((if (it == 0) gmsk.first else gmsk.second)?.toString()) }
     }
 }
+
+/** 8PSK (Mean, CV) BEP: signalling takes precedence over modem link-quality fallback. */
+internal fun psk8Bep(link: GprsLink?, gprs: DiagGprs?): Pair<Int?, Int?> =
+    (link?.pskMeanBep ?: gprs?.psk8MeanBep) to (link?.pskCvBep ?: gprs?.psk8CvBep)
+
+/** GMSK (Mean, CV) BEP: signalling takes precedence over modem link-quality fallback. */
+internal fun gmskBep(link: GprsLink?, gprs: DiagGprs?): Pair<Int?, Int?> =
+    (link?.gmskMeanBep ?: gprs?.gmskMeanBep) to (link?.gmskCvBep ?: gprs?.gmskCvBep)
 
 /** The TBF's timeslots per direction: its own list while active ("4 · 0–3"), else the modem's count. */
 private fun timeslots(gprs: DiagGprs?, down: Boolean): String? {
@@ -285,7 +303,7 @@ internal fun GsmDedicatedPage(sim: ResolvedSim, info: GsmCellInfo?) {
     Card {
         Spacer(Modifier.height(4.dp))
         Facts("Channel Mode", channel?.mode?.let(::channelMode), "TCH ARFCN", channel?.arfcn?.takeIf { channel.type == 0 || channel.type == 1 }?.toString())
-        val maximum = servingSelection(sim, info)?.radioLinkTimeout
+        val maximum = channel?.radioLinkMax ?: servingSelection(sim, info)?.radioLinkTimeout
         Facts("RLT", channel?.radioLinkCounter?.let { if (maximum != null) "$it / $maximum" else "$it" }, "RxQual", channel?.rxQualSub?.toString())
         Facts(
             "Timeslots", channel?.timeslot?.toString(), "Timing Advance", channel?.timingAdvance?.toString(),
@@ -324,7 +342,7 @@ internal fun kbpsNamed(codec: String): String = codec.replace(CODEC_RATE, "/$1 k
 private val CODEC_RATE = Regex(""" (\d+(?:\.\d+)?)$""")
 
 /** Speech frame quality names, by index. */
-private val SPEECH_QUALITY = listOf("Speech Good", "Speech Degraded", "Onset", "Speech Bad", "SID First", "SID Update", "SID Bad", "No Data")
+internal val SPEECH_QUALITY = listOf("Speech Good", "Speech Degraded", "Onset", "Speech Bad", "SID First", "SID Update", "SID Bad", "No Data")
 
 private val AMR_NB_KBPS = listOf("4.75", "5.15", "5.90", "6.70", "7.40", "7.95", "10.20", "12.20")
 private val AMR_WB_KBPS = listOf("6.60", "8.85", "12.65", "14.25", "15.85", "18.25", "19.85", "23.05", "23.85")
@@ -364,15 +382,64 @@ internal fun GsmChannelsTable(channels: List<GsmTimeslotChannel>, mcc: String?) 
     Card {
         channels.forEachIndexed { index, channel ->
             if (index > 0) PartLine()
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (value in listOf(channel.arfcn.toString(), gsmBandShort(channel.arfcn, mcc), channel.timeslot.toString())) {
-                    Text(value ?: "–", style = TableNumber, color = if (value != null) colors.foreground else colors.mutedForeground, textAlign = TextAlign.Center, maxLines = 1, modifier = Modifier.weight(1f))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // A zero-width space after each slash: line breaking keeps "118/975/1003" whole as one number otherwise.
+                val arfcn = channel.hopping?.joinToString("/\u200B") ?: channel.arfcn.toString()
+                for (value in listOf(arfcn, gsmBandShort(channel.arfcn, mcc), channel.timeslot.toString())) {
+                    Text(
+                        value ?: "–", style = TableNumber, color = if (value != null) colors.foreground else colors.mutedForeground, textAlign = TextAlign.Center,
+                        maxLines = if (value == arfcn) 3 else 1, modifier = Modifier.weight(1f),
+                    )
                 }
                 LevelBar(Level.RXLEV, channel.rxDbm, String.format(Locale.US, "%.0f", channel.rxDbm).replace('-', '−'), Modifier.weight(1.3f), Rat.GSM)
                 LevelBar(Level.C2I, channel.ci, channel.ci?.let { String.format(Locale.US, "%.1f", it) }, Modifier.weight(1.3f), Rat.GSM)
             }
         }
     }
+}
+
+/**
+ * A hopping channel's frequencies with their RX power and C/I over the helper's last 2 s, the worst C/I first: one
+ * frequency of the set can carry interference that the timeslots' rows average away (Qualcomm).
+ */
+@Composable
+internal fun GsmFrequencyTable(frequencies: List<GsmFrequency>, mcc: String?) {
+    PageHeading("GSM C/I by Frequency", under = true)
+    val colors = appColors
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for ((title, weight) in listOf("ARFCN" to 1f, "Band" to 1f, "Timeslot" to 1f, "RxLev" to 1.3f, "C/I" to 1.3f)) {
+            Text(title, style = AppType.px11, color = colors.mutedForeground, textAlign = TextAlign.Center, maxLines = 1, modifier = Modifier.weight(weight))
+        }
+    }
+    Card {
+        frequencies.sortedWith(compareBy<GsmFrequency, Double?>(nullsLast<Double>()) { it.ci }.thenBy { it.arfcn }).forEachIndexed { index, frequency ->
+            if (index > 0) PartLine()
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (value in listOf(frequency.arfcn.toString(), gsmBandShort(frequency.arfcn, mcc), timeslotsText(frequency.timeslots))) {
+                    Text(
+                        value ?: "–", style = TableNumber, color = if (value != null) colors.foreground else colors.mutedForeground, textAlign = TextAlign.Center,
+                        maxLines = 2, modifier = Modifier.weight(1f),
+                    )
+                }
+                LevelBar(Level.RXLEV, frequency.rxDbm, String.format(Locale.US, "%.0f", frequency.rxDbm).replace('-', '−'), Modifier.weight(1.3f), Rat.GSM)
+                LevelBar(Level.C2I, frequency.ci, frequency.ci?.let { String.format(Locale.US, "%.1f", it) }, Modifier.weight(1.3f), Rat.GSM)
+            }
+        }
+    }
+}
+
+/** Timeslot numbers of a mask (bit n = TN n): a run as "2–4", others "1,3"; null for none. */
+private fun timeslotsText(mask: Int): String? {
+    val slots = (0..7).filter { mask shr it and 1 == 1 }
+    if (slots.isEmpty()) return null
+    if (slots.size > 2 && slots.last() - slots.first() == slots.size - 1) return "${slots.first()}–${slots.last()}"
+    return slots.joinToString(",\u200B")
 }
 
 /** Channel type names (0x5135). */

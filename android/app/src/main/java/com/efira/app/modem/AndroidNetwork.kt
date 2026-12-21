@@ -60,6 +60,8 @@ data class AndroidNetwork(
     val emergencyBearer: Boolean? = null,
     /** Not registered: emergency calls only. */
     val emergencyOnly: Boolean? = null,
+    /** Registered through a satellite (NetworkRegistrationInfo.isNonTerrestrialNetwork, Android 15+). */
+    val satellite: Boolean? = null,
     /** LTE bands aggregated with the anchor, anchor first (some firmware reports them; most only the anchor's). */
     val caBands: List<Int> = emptyList(),
     /** Each carrier's bandwidth as last reported, kHz (in connected mode; an idle SIM keeps the last). */

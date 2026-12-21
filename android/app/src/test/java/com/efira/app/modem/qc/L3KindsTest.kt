@@ -30,7 +30,8 @@ class L3KindsTest {
 
     @Test
     fun treeHasTheCatalogueAndWhatCameBesides() {
-        assertEquals(listOf("NAS", "RRC GERAN", "RRC UMTS", "RRC EUTRA", "RRC NR", "IMS"), tree.map { it.group.title })
+        // CDMA / 1xEV only once a message of it came.
+        assertEquals(listOf("NAS", "RRC GERAN", "RRC UMTS", "RRC EUTRA", "RRC NR", "IMS", "LPP / ULP", "PC5 / V2X"), tree.map { it.group.title })
         // NAS protocol order, including 2G/3G's.
         assertEquals(listOf("MM5G", "SM5G", "CC", "MM", "GMM", "EMM", "ESM", "SMS", "SM", "SS"), tree[0].subs.map { it.title })
         assertEquals(listOf("DL-DCCH", "UL-DCCH", "DL-CCCH", "UL-CCCH", "PCCH", "BCCH-BCH", "BCCH-FACH"), tree[2].subs.map { it.title })
@@ -47,6 +48,9 @@ class L3KindsTest {
         assertTrue(grown.first { it.group == L3Group.NR_RRC }.subs.first { it.title == L3Kinds.PDU }.kinds.any { it.name == "NR RRC 7" })
         assertEquals("SC-MCCH", grown.first { it.group == L3Group.LTE_RRC }.subs.last().title)
         assertEquals("200 OK", grown.first { it.group == L3Group.IMS }.subs.single().kinds.last().name)
+        val withCdma = L3Kinds.tree(listOf(L3Kind(L3Group.CDMA, "R-ACH", "Registration")))
+        assertEquals(listOf("NAS", "RRC GERAN", "RRC UMTS", "CDMA / 1xEV", "RRC EUTRA", "RRC NR", "IMS", "LPP / ULP", "PC5 / V2X"), withCdma.map { it.group.title })
+        assertTrue(withCdma.first { it.group == L3Group.CDMA }.subs.any { it.title == "1xEV-CC" })
     }
 
     @Test
@@ -56,6 +60,62 @@ class L3KindsTest {
         assertTrue(L3Kinds.matches(message(L3Layer.NR_RRC, "RRC Reconfiguration", "DL-DCCH"), words))
         assertFalse(L3Kinds.matches(message(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", "DL-DCCH"), words))
         assertTrue(L3Kinds.matches(message(L3Layer.LTE_RRC, "RRC Connection Release", "DL-DCCH", detail = "other"), L3Kinds.words("release other")))
+    }
+
+    @Test
+    fun kindsFoundByWordStarts() {
+        val caps = L3Kinds.find(tree, L3Kinds.words("ue ca"))
+        // Every RAT's, in the tree's order; "ue" does not match inside "Request".
+        assertEquals(
+            listOf(
+                "RRC UMTS|DL-DCCH|UE Capability Enquiry", "RRC UMTS|DL-DCCH|UE Capability Information Confirm", "RRC UMTS|UL-DCCH|UE Capability Information",
+                "RRC EUTRA|DL-DCCH|UE Capability Enquiry", "RRC EUTRA|UL-DCCH|UE Capability Information",
+                "RRC EUTRA|DL-DCCH-NB|UE Capability Enquiry-NB", "RRC EUTRA|UL-DCCH-NB|UE Capability Information-NB",
+                "RRC NR|DL-DCCH|UE Capability Enquiry", "RRC NR|UL-DCCH|UE Capability Information",
+                "PC5 / V2X|SCCH-NR|UE Capability Enquiry Sidelink", "PC5 / V2X|SCCH-NR|UE Capability Information Sidelink",
+            ),
+            caps.map { "${it.group.title}|${it.sub}|${it.name}" },
+        )
+        // The layer label the message search knows ("lte"), and a channel with a hyphen.
+        assertEquals(caps.filter { it.group == L3Group.LTE_RRC }, L3Kinds.find(tree, L3Kinds.words("LTE ue cap")))
+        assertEquals(nrDlDcch.kinds, L3Kinds.find(tree, L3Kinds.words("nr dl-dcch")))
+        assertEquals(nrDlDcch.kinds, L3Kinds.find(tree, L3Kinds.words("rrc nr dcch")).filter { it.sub == "DL-DCCH" })
+        assertTrue(L3Kinds.find(tree, L3Kinds.words("sip invite")).single().group == L3Group.IMS)
+        assertEquals(emptyList<L3Kind>(), L3Kinds.find(tree, emptyList()))
+        assertEquals(emptyList<L3Kind>(), L3Kinds.find(tree, L3Kinds.words("apability")))
+    }
+
+    @Test
+    fun onlyTheFoundKindsShown() {
+        val caps = L3Kinds.find(tree, L3Kinds.words("ue cap"))
+        val only = L3Filter.only(tree, caps)
+        assertTrue(only.showsOnly(tree, caps))
+        assertTrue(caps.none(only::hides))
+        assertTrue(only.hides(release))
+        // Groups without one stay hidden whole, kinds first seen later too.
+        assertTrue(only.hides(L3Kind(L3Group.NAS, "EMM", "Something New")))
+        assertTrue("NAS|*" in only.hidden && "IMS|*" in only.hidden && "GERAN|*" in only.hidden)
+        assertFalse(L3Filter(emptySet()).showsOnly(tree, caps))
+        // Hidden again: nothing shown, as group wildcards.
+        assertEquals(L3Filter.NONE.hidden, only.hiding(tree, caps).hidden)
+        assertTrue(L3Filter.NONE.showsOnly(tree, emptyList()))
+        assertFalse(L3Filter(emptySet()).showsOnly(tree, emptyList()))
+    }
+
+    @Test
+    fun foundKindsHiddenAndShownLeaveTheRest() {
+        val sibs = L3Kinds.find(tree, L3Kinds.words("rrc nr sib"))
+        assertEquals((1..9).map { "SIB$it" } + "Dedicated SIB Request", sibs.map { it.name })
+        val off = L3Filter(emptySet()).hiding(tree, sibs)
+        assertTrue(sibs.all(off::hides))
+        assertFalse(off.hides(reconfiguration))
+        assertFalse(off.hides(L3Kind(L3Group.NR_RRC, "BCCH-DL-SCH", "System Information")))
+        assertEquals(Tick.SOME, off.tick(nr.kinds))
+        assertFalse(off.showing(tree, sibs).active)
+        // A whole channel hidden this way is its wildcard.
+        assertEquals(setOf(nrDlDcch.wildcard), L3Filter(emptySet()).hiding(tree, nrDlDcch.kinds).hidden)
+        // Shown again from everything hidden: only them.
+        assertTrue(L3Filter.NONE.showing(tree, sibs).showsOnly(tree, sibs))
     }
 
     @Test

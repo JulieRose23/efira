@@ -5,6 +5,7 @@ import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.asn1.NasGsm
 import com.efira.app.modem.asn1.NasLte
 import com.efira.app.modem.asn1.NasNr
+import com.efira.app.modem.asn1.NestedNas
 import com.efira.app.modem.log.NasMask.Kind
 import com.efira.app.modem.log.RrcMaskTest.Companion.find
 import org.junit.Assert.assertEquals
@@ -155,11 +156,51 @@ class NasMaskTest {
         assertEquals("%08x".format(mask.temporary(0xAABBCCDD, 32)), update.find("tmsi")!!.value)
     }
 
+    /** A made-up NAI and a PDU session establishment request that carries it in its SM PDU DN request container. */
+    private val nai = "alice.smith@corp-vpn.example"
+    private val dnRequest = "2e 05 01 c1 ffff 91 a1 39 %02x %s".format(nai.length, nai.toByteArray().joinToString("") { "%02x".format(it) })
+
+    /** True if [message] still holds the NAI, as text anywhere in it. */
+    private fun holdsNai(message: ByteArray) = String(message, Charsets.ISO_8859_1).contains(nai)
+
+    @Test
+    fun aDataNetworksNameForThePhoneIsEmptied() {
+        val alone = bytes(dnRequest)
+        val transport = bytes("7e 00 67 01 %04x %s 12 05 81".format(alone.size, dnRequest))
+        for (message in listOf(alone, transport)) {
+            val tree = masked(message.joinToString("") { "%02x".format(it) }, Kind.NR, uplink = true)
+            assertEquals("0".repeat(2 * nai.length), tree.find("smPduDnRequestContainer")!!.find("dnSpecificIdentity")!!.value)
+            val copy = message.copyOf()
+            assertTrue(NasMask.walk(message, Kind.NR, true, Masking(copy, mask)))
+            assertFalse(holdsNai(copy))
+            // The copy's own check sees the identity in a message that was not masked.
+            val looking = Looking(message, known)
+            assertTrue(NasMask.walk(message, Kind.NR, true, looking))
+            assertEquals("bytes that were to be empty", looking.found)
+        }
+    }
+
+    @Test
+    fun anUndescribedMessageIsEmptiedWhole() {
+        // A relay key request (0x69) whose parameters hold a remote UE's identity.
+        val relay = bytes("7e 00 69 01 00 37 10" + "remote-ue@relay.example".toByteArray().joinToString("") { "%02x".format(it) })
+        val copy = relay.copyOf()
+        assertTrue(NasMask.walk(relay, Kind.NR, true, Masking(copy, mask)))
+        assertTrue(copy.drop(3).all { it == 0.toByte() })
+    }
+
+    @Test
+    fun theSuggestedInterfaceIdentifierIsTheUesAddress() {
+        val tree = masked("2e 05 01 c1 ffff 29 09 02 0102030405060708", Kind.NR, uplink = true)
+        assertEquals("0000000000000000", tree.find("suggestedInterfaceIdentifier")!!.find("ipv6InterfaceIdentifier")!!.value)
+        assertEquals(setOf(0x0102030405060708L), known.interfaces)
+    }
+
     @Test
     fun whatIsNotKnownIsEmptied() {
         // An unknown element, an unknown message, and what follows a truncated message.
         assertEquals("0000", masked("07 44 0f 7d 02 abcd", Kind.LTE).find("element 0x7d")!!.value)
-        assertEquals("000000", masked("07 68 aabbcc", Kind.LTE).find("informationElements")!!.value)
+        assertEquals("000000", masked("07 6a aabbcc", Kind.LTE).find("informationElements")!!.value)
         assertEquals(setOf('0'), masked("27 01020304 07 aabbccddee", Kind.LTE).find("ciphered")!!.value!!.toSet())
         val broken = bytes("07 44 0f 5f 01 21 78 00ff 0102")
         assertEquals(6, NasMask.length(broken, Kind.LTE, false))
@@ -235,5 +276,33 @@ payloadContainer
             """.trimIndent(),
             tree.children.first { it.name == "payloadContainer" }.text(),
         )
+    }
+
+    @Test
+    fun aRegistrationFromLteKeepsTheSessionItAsksFor() {
+        // Security mode complete → NAS message container → registration request → EPS NAS message container →
+        // protected attach request → ESM message container: the deepest nesting a real message has.
+        val attach = "17 01020304 05  07 41 71 08 29 26 10 21 43 65 87 09 02 e0 e0 0004 02 01 d0 31"
+        val registration = "7e 00 41 01 000b f2 62f220 01 0040 c602f1c7 70 001b $attach"
+        val tree = masked("7e 00 5e 71 002f $registration", Kind.NR, uplink = true)
+        assertEquals("1 (initial request)", tree.find("requestType")!!.value)
+        assertEquals("3 (IPv4v6)", tree.find("pdnType")!!.value)
+        assertEquals(setOf('0'), tree.find("epsMobileIdentity")!!.find("digits")!!.value!!.toSet())
+    }
+
+    @Test
+    fun whatADecoderLeavesAsBytesIsEmptiedWhole() {
+        fun copy(message: ByteArray, kind: Kind) = message.copyOf().also { assertTrue(NasMask.walk(message, kind, true, Masking(it, mask))) }
+        // A 5GMM message as N1 SM information, a NAS message container in a contained message, an attach in an ESM
+        // message container.
+        assertTrue(copy(NestedNas.sessionTransports(2), Kind.NR).drop(6).all { it == 0.toByte() })
+        assertTrue(copy(NestedNas.containers(2), Kind.NR).drop(20).all { it == 0.toByte() })
+        assertTrue(copy(NestedNas.attaches(2), Kind.LTE).drop(11).all { it == 0.toByte() })
+        NestedNas.onSmallStack {
+            for (message in listOf(NestedNas.payloads(2000), NestedNas.sessionTransports(2000), NestedNas.protectedNr(2000), NestedNas.containers(2000))) {
+                assertTrue(NasMask.walk(message, Kind.NR, true, Masking(message.copyOf(), mask)))
+            }
+            for (message in listOf(NestedNas.attaches(2000), NestedNas.protectedLte(2000))) assertTrue(NasMask.walk(message, Kind.LTE, true, Masking(message.copyOf(), mask)))
+        }
     }
 }

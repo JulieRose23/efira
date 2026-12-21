@@ -60,6 +60,9 @@ class NrSessionsTest {
         // P-CSCFs come in the IMS session's extended PCO; the web session has none.
         assertEquals(listOf("2a01:8f0:400:523::1f", "2a01:8f0:400:952::1c"), ims.pcscf)
         assertTrue(web.pcscf.isEmpty())
+        // Per-flow QoS descriptions from IE 0x79 (QFI, 5QI, default flag); the mapped EPS bearer is skipped.
+        assertEquals(listOf(NrQosFlow(qfi = 9, fiveQi = 9, default = true)), web.qosFlows)
+        assertEquals(listOf(NrQosFlow(qfi = 5, fiveQi = 5, default = true)), ims.qosFlows)
         // A network-initiated release removes one session; the other stays.
         tracker.on(nas(webReleased))
         assertEquals(listOf(6), tracker.of(0)!!.pduSessions.map { it.identity })
@@ -104,5 +107,91 @@ class NrSessionsTest {
         assertEquals("1:2:3:4:5:6:7:8", Pco.ipv6(address("00010002000300040005000600070008")))
         // An IPv4 P-CSCF among other containers.
         assertEquals(listOf("10.1.2.3"), Pco.pcscf(address("80000d0408080808000c040a010203")))
+    }
+
+    @Test
+    fun qosFlowModificationCreatesModifiesAndDeletesFlows() {
+        val tracker = SessionTracker()
+        tracker.on(nas(imsAccept))
+        // 0xCB Modification Command for session 6: IE 0x79 creates QFI 1 (5QI 1, GFBR UL 64 Kbps [unit 1, 64], GFBR DL 64 Kbps, MFBR UL 128 Kbps, MFBR DL 128 Kbps).
+        val createVoice = L3Message(
+            1, 0, 1, com.efira.app.modem.qc.L3Layer.NR_SM, false, null, "5GSM", null, null, null,
+            hex("2e0600cb79001a0120450101010203010040030301004004030100800503010080"),
+        )
+        assertTrue(tracker.on(createVoice))
+        val flows = tracker.of(0)!!.pduSessions.single().qosFlows
+        assertEquals(2, flows.size)
+        assertEquals(NrQosFlow(qfi = 1, fiveQi = 1, gfbrDown = "64 Kbps", gfbrUp = "64 Kbps", mfbrDown = "128 Kbps", mfbrUp = "128 Kbps", default = false), flows[0])
+        assertEquals(5, flows[1].qfi)
+
+        // Modify QFI 1 MFBR DL to 256 Kbps (op=3 -> 0x60), keeping existing 5QI and GFBR.
+        val modifyVoice = L3Message(
+            2, 0, 1, com.efira.app.modem.qc.L3Layer.NR_SM, false, null, "5GSM", null, null, null,
+            hex("2e0600cb7900080160410503010100"),
+        )
+        assertTrue(tracker.on(modifyVoice))
+        assertEquals("256 Kbps", tracker.of(0)!!.pduSessions.single().qosFlows[0].mfbrDown)
+        assertEquals(1, tracker.of(0)!!.pduSessions.single().qosFlows[0].fiveQi)
+
+        // Delete QFI 1 (op=2 -> 0x40, 0 params).
+        val deleteVoice = L3Message(
+            3, 0, 1, com.efira.app.modem.qc.L3Layer.NR_SM, false, null, "5GSM", null, null, null,
+            hex("2e0600cb790003014000"),
+        )
+        assertTrue(tracker.on(deleteVoice))
+        assertEquals(listOf(5), tracker.of(0)!!.pduSessions.single().qosFlows.map { it.qfi })
+    }
+
+    @Test
+    fun aFlowDescriptionWithAMappedEpsBearerKeepsTheParametersAfterIt() {
+        val tracker = SessionTracker()
+        tracker.on(nas(imsAccept))
+        // Creates QFI 2: 5QI 2, mapped EPS bearer 5 (parameter 0x07), GFBR UL 64 Kbps.
+        val create = L3Message(
+            1, 0, 1, com.efira.app.modem.qc.L3Layer.NR_SM, false, null, "5GSM", null, null, null,
+            hex("2e0600cb79000e0220430101020701500203010040"),
+        )
+        assertTrue(tracker.on(create))
+        assertEquals(NrQosFlow(qfi = 2, fiveQi = 2, gfbrUp = "64 Kbps"), tracker.of(0)!!.pduSessions.single().qosFlows[0])
+    }
+
+    @Test
+    fun deletingTheLastFlowLeavesNone() {
+        val tracker = SessionTracker()
+        tracker.on(nas(imsAccept))
+        assertEquals(listOf(5), tracker.of(0)!!.pduSessions.single().qosFlows.map { it.qfi })
+        // Deletes QFI 5 (operation 2, no parameters): the session stays, without flows.
+        val delete = L3Message(
+            1, 0, 1, com.efira.app.modem.qc.L3Layer.NR_SM, false, null, "5GSM", null, null, null,
+            hex("2e0600cb790003054000"),
+        )
+        assertTrue(tracker.on(delete))
+        val session = tracker.of(0)!!.pduSessions.single()
+        assertTrue(session.qosFlows.isEmpty())
+        assertEquals(5, session.fiveQi)
+    }
+
+    @Test
+    fun aSessionFirstSeenWithOnlyAGbrFlowHasNo5qi() {
+        val tracker = SessionTracker()
+        // Session 6, set up before listening: the command adds only QFI 1 (5QI 1, not the default flow), as in the test above.
+        val createVoice = L3Message(
+            1, 0, 1, com.efira.app.modem.qc.L3Layer.NR_SM, false, null, "5GSM", null, null, null,
+            hex("2e0600cb79001a0120450101010203010040030301004004030100800503010080"),
+        )
+        assertTrue(tracker.on(createVoice))
+        val session = tracker.of(0)!!.pduSessions.single()
+        assertEquals(6, session.identity)
+        assertNull(session.fiveQi)
+        assertEquals(listOf(1), session.qosFlows.map { it.qfi })
+        // Deletes QFI 1: the session's 5QI stays unknown.
+        val deleteVoice = L3Message(
+            2, 0, 1, com.efira.app.modem.qc.L3Layer.NR_SM, false, null, "5GSM", null, null, null,
+            hex("2e0600cb790003014000"),
+        )
+        assertTrue(tracker.on(deleteVoice))
+        val after = tracker.of(0)!!.pduSessions.single()
+        assertNull(after.fiveQi)
+        assertTrue(after.qosFlows.isEmpty())
     }
 }

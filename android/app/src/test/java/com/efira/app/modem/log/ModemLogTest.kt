@@ -517,6 +517,35 @@ class ModemLogTest {
         assertNull(loaded.stepFrom(loaded.lastReadingAt!!, 1))
     }
 
+    /** One processor serves every log of a run: a cell whose SIB1 the log before had is known to the next one too. */
+    @Test
+    fun aNewLogKnowsTheCellsOfTheOneBefore() {
+        // A Samsung n77 cell (the NCI is made up: 0x4000).
+        val pdu = ("6ca921a0104c469000000020000080010220205901056808434043d20238cb710980380000620c08966bfd637040200000a080004106b4035808701460324" +
+            "056809100b0b08809030f2c6b6c6bfd6370402000051080004106b4035808701460324056809100b0000000c41c0896652090098b8ed73d70002728237146e10" +
+            "df80be1052e748093c0360120080c0201000014c220946e35b63a904804c5c76b9eb8000050540004050189ca08dc51b8437e036414b80204cc00013dc841" +
+            "4410e000").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        fun sib1(at: Long) = L3.nrRrcMessage(at, at, 1, "BCCH-DL-SCH", pdu, 522, 647328)
+        val cell = com.efira.app.modem.VendorTracker.nrKey(311, 480, 0x4000)
+        val processor = ModemProcessor(decoder)
+        assertNull(processor.known().vendors)
+        val before = processor.onLogs(listOf(sib1(1_000_000)))
+        assertEquals(com.efira.app.modem.RanVendor.SAMSUNG, before.vendors!!.getValue(cell).vendor)
+        // Read again, the cell changes nothing, so nothing is reported.
+        assertNull(processor.onLogs(listOf(sib1(1_001_000))).vendors)
+
+        val next = ModemSession.live(File(temp(), "next.mlog"), meta, processor, sdm)
+        for (view in listOf(next.latest(), next.view(1_002_000))) {
+            assertEquals(com.efira.app.modem.RanVendor.SAMSUNG, view.vendors[cell]?.vendor)
+            assertEquals(before.frames!!.getValue(0).nrSib1, view.frames[0]?.nrSib1)
+        }
+        next.close()
+        // A processor of its own knows nothing.
+        val other = ModemSession.live(File(temp(), "other.mlog"), meta, ModemProcessor(decoder), sdm)
+        assertTrue(other.latest().vendors.isEmpty() && other.latest().frames.isEmpty())
+        other.close()
+    }
+
     /** A Qualcomm round that ended at [at], with a diagnostics window of [windowMs] before its request. */
     private fun round(at: Long, windowMs: Long): Reading.Cells {
         val raw = QcRaw(at, listOf(QcSimRaw(0, 7, "vodafone.de", true, emptyMap(), """{"ok":true,"ms":$windowMs,"carriers":[]}""")))
@@ -572,6 +601,21 @@ class ModemLogTest {
         )
         assertEquals(listOf(statistics, statistics, emptyMap(), emptyMap()), kept.filterIsInstance<CellsRecord>().map { it.stats })
         assertEquals(8, ModemSession.load(file, decoder).readingCount)
+    }
+
+    @Test
+    fun anLteSinrTheModemLeftUncomputedIsDroppedOnReading() {
+        val told = snapshot(7_000, 51).let { s -> s.copy(sims = s.sims.map { sim -> sim.copy(cells = sim.cells.map { it.copy(rat = Rat.LTE, sinr = 40.0) }) }) }
+        val json = """{"ms":1000,"carriers":[{"slot":0,"sinr":12},{"slot":1,"sinr":40,"sinr_rx":[40,40]}]}"""
+        val builder = ChunkBuilder()
+        builder.add(CellsRecord(told, mapOf(0 to json)))
+        // Without the modem's statistics the reading is Android's: kept.
+        builder.add(CellsRecord(told))
+        val (modem, android) = LogFormat.decode(builder.seal()!!.raw).map { (it as CellsRecord).snapshot.sims.first() }
+        assertEquals(listOf(null), modem.cells.map { it.sinr }.distinct())
+        assertEquals(listOf(12.0, null), modem.diag!!.carriers.map { it.sinr })
+        assertEquals(listOf(null, null), modem.diag!!.carriers[1].sinrRx)
+        assertEquals(listOf(40.0), android.cells.map { it.sinr }.distinct())
     }
 
     /** A Pixel 9 SA round: the primary measured on n78 641760 / [pci], RRC's cell list naming it with [nci]. */

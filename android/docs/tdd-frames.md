@@ -57,7 +57,7 @@ Where the two counts differ:
 8. CBRSA-TS-2001 V3.1.0 — https://ongoalliance.org/wp-content/uploads/2021/04/CBRSA-TS-2001-V3.1.0_Approved-for-publication.pdf
 9. Verizon, CBRS and licensed spectrum for dedicated networks — https://www.verizon.com/business/resources/whitepapers/study-of-cbrs-and-licensed-spectrum-for-dedicated-networks.pdf
 10. GTI TDD Spectrum White Paper — https://www.gtigroup.org/Uploads/File/2022/03/14/u622eed197387d.pdf
-11. 张守国, 《5G NR无线网络优化实践》 — https://novel.qq.com/read/1053035175/19
+11. Zhang Shouguo, 5G NR Wireless Network Optimization in Practice (in Chinese) — https://novel.qq.com/read/1053035175/19
 12. C114 (China Mobile 4.9 GHz frames) — https://m.c114.com.cn/w16-1319145.html, https://m.c114.com.cn/w84-1312617.html
 13. 3GPP TS 38.521-4 Annex A (test patterns) — https://www.3gpp.org/ftp/TSG_RAN/WG5_Test_ex-T1/Working_documents/draft_specs_with_CRs_implemented/after_RAN5-96/clean/38521-4-h00_sAnnexes.pdf
 14. iNews24, Korea 3.5 GHz 4:1 (2019) — https://v.daum.net/v/Np5GHamZr4

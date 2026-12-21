@@ -10,8 +10,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.toArgb
+import com.efira.app.R
+import com.efira.app.core.FileSite
+import com.efira.app.core.SiteNetwork
 import com.efira.app.core.MapStyleId
-import com.efira.app.core.Operator
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -24,11 +26,15 @@ import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.FillLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.SymbolLayer
+import org.maplibre.android.style.layers.TransitionOptions
 import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.android.style.sources.TileSet
+import org.maplibre.android.style.sources.VectorSource
 import org.json.JSONObject
 
 /**
@@ -90,8 +96,10 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
 
     init {
         MapLibre.getInstance(context)
-        // Signs map requests for Google imagery via efira.app; needs MapLibre initialised first.
+        // Signs map requests for Google imagery via efira.app and answers those for the file sites' tiles; needs MapLibre
+        // initialised first.
         GoogleImageryHeaders.install()
+        MapOnline.start(context)
         ambientCacheSized(context)
         val options = MapLibreMapOptions.createFromAttributes(context)
             .camera(CameraPosition.Builder().target(LatLng(start.lat, start.lon)).zoom(start.zoom).build())
@@ -106,6 +114,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
             .tiltGesturesEnabled(true)
             .minZoomPreference(4.0)
             .maxZoomPreference(19.5)
+        MapGlyphs.attach(context)
         view = MapView(context, options)
         view.onCreate(null)
         listenToTouches()
@@ -115,7 +124,10 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
             map = ready
             ready.addOnMapClickListener(::handleClick)
             // Overlays follow the drawn frame, not the camera, which runs ahead of it.
-            view.addOnDidFinishRenderingFrameListener { _, _, _ -> frame() }
+            view.addOnDidFinishRenderingFrameListener { fully, _, _ ->
+                frame()
+                if (fully) onDrawnFully?.invoke()
+            }
             ready.addOnMoveListener(object : MapLibreMap.OnMoveListener {
                 override fun onMoveBegin(detector: org.maplibre.android.gestures.MoveGestureDetector) = gestureBegan()
 
@@ -413,14 +425,18 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
 
     /**
      * Sets the px covered by floating panels; the camera centres in the rest. [attributionLeft] and [attributionBottom]
-     * (px from the map's bottom to the 20 dp credits button's bottom) place the credits ([creditsRoom]).
+     * (px from the map's bottom to the 20 dp credits button's bottom) place the credits ([creditsRoom]); [iconSide]: where more
+     * is covered level with the button.
      */
-    fun setPadding(top: Int, bottom: Int, attributionLeft: Boolean = false, attributionBottom: Int? = null, left: Int = 0, right: Int = 0) {
+    fun setPadding(
+        top: Int, bottom: Int, attributionLeft: Boolean = false, attributionBottom: Int? = null, left: Int = 0, right: Int = 0,
+        iconSide: Int = if (attributionLeft) left else right,
+    ) {
         topPadding = top
         bottomPadding = bottom
         leftPadding = left
         rightPadding = right
-        creditsRoom = CreditsRoom(attributionLeft, bottom, if (attributionLeft) left else right, attributionBottom, far = if (attributionLeft) right else left)
+        creditsRoom = CreditsRoom(attributionLeft, bottom, if (attributionLeft) left else right, attributionBottom, far = if (attributionLeft) right else left, iconSide = iconSide)
     }
 
     // ───────────────────────────── My place ─────────────────────────────
@@ -550,80 +566,433 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
 
     // ───────────────────────────── Cell files ─────────────────────────────
 
-    private val fileImages = FileSiteImages(context)
-    private var fileSitesJson = EMPTY
-    private var fileMasks: Set<Int> = emptySet()
+    private var fileSites: FileSiteLayer? = null
     private var fileSelectedJson = EMPTY
+    private var fileSelected: FileSite? = null
+    private val fileReach = SiteReach()
 
-    /** A file site tapped: file index (as given to [setFileSites]) and site index. */
+    /** A file site tapped: its file's index in the list the layer was made of, and the site's in the file. */
     var onFileSiteClick: ((file: Int, site: Int) -> Unit)? = null
 
-    /** Sites of the enabled files (FileSites.geoJson), with the technology masks their chips need. */
-    fun setFileSites(geoJson: String, masks: Set<Int>) {
-        fileMasks = masks
-        val loaded = style
-        if (loaded != null) addFileChips(loaded)
-        if (geoJson == fileSitesJson) return
-        fileSitesJson = geoJson
-        (loaded?.getSource(SOURCE_FILE_SITES) as? GeoJsonSource)?.setGeoJson(geoJson)
+    /** A place tapped, whatever is there; while set, nothing else is told of taps. */
+    var onPlaceClick: ((lat: Double, lon: Double) -> Unit)? = null
+
+    /** The middle of what the panels leave free, px in [view]: where the camera puts its target. */
+    fun middle(): PointF = PointF((leftPadding + view.width - rightPadding) / 2f, (topPadding + view.height - bottomPadding) / 2f)
+
+    /** The place the map has at [point], px in [view]; null before the map is up. */
+    fun placeAt(point: PointF): com.efira.app.modem.LatLon? = map?.projection?.fromScreenLocation(point)?.let { com.efira.app.modem.LatLon(it.latitude, it.longitude) }
+
+    /** What [setFileSites] was last given, for [FileSiteLayer.of] to keep of it what stays. */
+    val fileLayer: FileSiteLayer? get() = fileSites
+
+    /**
+     * Two sets of the marks' source and layer take turns, 0 and 1, so that the next is drawn before the last goes:
+     * [fileTurn] is the newest, [fileTurnShown] the one to be seen until the newest is drawn.
+     */
+    private var fileTurn = 0
+    private var fileTurnShown = 0
+    private var fileSwitches = 0
+
+    /** Whose marks are seen, and whose names are on the map ([FileSiteLayer.all]). */
+    private var fileShown: FileSiteLayer? = null
+    private var fileNamed: FileSiteLayer? = null
+
+    /** The sites of the enabled files; null for none. */
+    fun setFileSites(layer: FileSiteLayer?) {
+        if (layer?.key == fileSites?.key) return
+        fileSites = layer
+        FileSiteTiles.layers = listOfNotNull(layer, layer?.all, fileShown, fileNamed)
+        val loaded = style ?: return
+        // Another that was not drawn yet goes unseen.
+        val last = fileTurnShown
+        fileTurn = 1 - last
+        removeFileMarks(loaded, fileTurn)
+        addFileMarksLayer(loaded, shown = false)
+        addPetals(loaded)
+        val switch = ++fileSwitches
+        fun later(ms: Long, then: () -> Unit) = view.postDelayed({ if (switch == fileSwitches && style === loaded) then() }, ms)
+        // The marks that stay are drawn over themselves, so only those that come or go are seen to fade.
+        var swapped = false
+        fun swap() {
+            if (swapped) return
+            swapped = true
+            onDrawnFully = null
+            fileTurnShown = fileTurn
+            fileShown = layer
+            fadeFileMarks(loaded, fileTurn, 1f)
+            if (layer != null && layer.all.key == fileNamed?.key) leaveHiddenNames(loaded) else addFileNames(loaded)
+            paintPetals(loaded, fade = true)
+            later(FILE_FADE_MS) { fadeFileMarks(loaded, last, 0f) }
+            later(2 * FILE_FADE_MS) {
+                removeFileMarks(loaded, last)
+                removeLastPetals(loaded)
+                FileSiteTiles.layers = listOfNotNull(layer, layer?.all)
+            }
+        }
+        // Once all is drawn; a base map without a network never is. A frame begun before this may still say it is.
+        val from = android.os.SystemClock.uptimeMillis() + FILE_SOON_MS
+        onDrawnFully = { if (android.os.SystemClock.uptimeMillis() > from) later(0, ::swap) }
+        later(FILE_LATE_MS, ::swap)
     }
 
-    /** The selected file site, drawn larger; null clears it. */
-    fun setFileSelected(lat: Double?, lon: Double?, hex: String? = null, hollow: Boolean = false) {
-        val json = if (lat == null || lon == null || hex == null) EMPTY else {
-            val image = FileSiteImages.diamondId(hex, hollow, selected = true)
-            "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[$lon,$lat]},\"properties\":{\"i\":\"$image\"}}]}"
+    private var petalsOn = true
+
+    /** Shows where the sites' antennas look, or not. */
+    fun setFileAzimuths(on: Boolean) {
+        if (on == petalsOn) return
+        petalsOn = on
+        style?.let { paintPetals(it, fade = true) }
+    }
+
+    /**
+     * The petals of the masts of a [FileSiteLayer.all], whose [key] it is. Each of [networks] has layers of its own: a
+     * colour read from the petals would be sent to the GPU anew with every frame (MapLibre 13.7, several ms each). Past
+     * [PETAL_LAYERS] the small ones share.
+     */
+    private class PetalSet(val key: String, number: Int, networks: List<SiteNetwork>) {
+        val source = "$SOURCE_FILE_PETALS$number"
+        val layers = (networks.take(PETAL_LAYERS).map(::listOf) + listOf(networks.drop(PETAL_LAYERS)).filter { it.isNotEmpty() })
+            .mapIndexed { index, group -> Petals(group, "$source-$index") }
+    }
+
+    private class Petals(val networks: List<SiteNetwork>, val fill: String) {
+        val line = "$fill-line"
+    }
+
+    /** Those on the map, the newest last; the others are there until it is drawn. */
+    private var petals: List<PetalSet> = emptyList()
+    private var petalSets = 0
+
+    /** Puts the sites' petals at the bottom, for [paintPetals] to bring in. */
+    private fun addPetals(style: Style) {
+        val sites = fileSites?.all ?: return
+        petals.find { it.key == sites.key }?.let {
+            petals = petals - it + it
+            return
+        }
+        val set = PetalSet(sites.key, petalSets++, sites.networks)
+        petals += set
+        val tiles = TileSet("2.2.0", FileSiteTiles.petalsTemplate(sites)).apply {
+            setMinZoom(FileSiteLayer.PETALS_FROM.toFloat())
+            setMaxZoom(FileSiteLayer.MAX_ZOOM.toFloat())
+        }
+        style.addSource(VectorSource(set.source, tiles).apply { setVolatile(true) })
+        // Without any opacity their tiles would not be read before they are to be seen.
+        val unseen = if (petalsOn) PETALS_UNSEEN else 0f
+        for (each in set.layers) {
+            val whose = Expression.`in`(Expression.get("c"), Expression.literal(each.networks.map(FileSites::owner).toTypedArray<Any>()))
+            style.addLayerBelow(
+                FillLayer(each.fill, set.source).withSourceLayer(FileSiteLayer.NAME).withProperties(PropertyFactory.fillOpacity(unseen), PropertyFactory.fillAntialias(false))
+                    .also { it.setFilter(whose); it.minZoom = FileSiteLayer.PETALS_FROM.toFloat() },
+                LAYER_SECTORS + 0,
+            )
+            style.addLayerBelow(
+                LineLayer(each.line, set.source).withSourceLayer(FileSiteLayer.NAME).withProperties(
+                    PropertyFactory.lineOpacity(unseen),
+                    PropertyFactory.lineWidth(Expression.interpolate(Expression.linear(), Expression.zoom(), Expression.stop(13, 0.6f), Expression.stop(17, 1.2f))),
+                    PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+                    // A sector has one edge, its longest petal's.
+                ).also { it.setFilter(Expression.all(whose, Expression.not(Expression.has("s")))); it.minZoom = FileSiteLayer.PETALS_FROM.toFloat() },
+                LAYER_SECTORS + 0,
+            )
+        }
+    }
+
+    /** Gives the petals their colours and strength, none to those off the map. */
+    private fun paintPetals(style: Style, fade: Boolean) {
+        val shown = fileSites?.networks.orEmpty().map(FileSites::owner).toSet()
+        val fading = TransitionOptions(if (fade) PETALS_FADE_MS else 0, 0)
+        // Stronger over imagery, where a pale petal is lost among roofs and fields.
+        val satellite = styleId.isSatellite
+        val (far, near) = if (satellite) 0.1f to 0.13f else 0.08f to 0.11f
+        val (edgeFar, edgeNear) = if (satellite) 0.45f to 0.7f else 0.25f to 0.5f
+        fun byZoom(vararg stops: Pair<Double, Float>) =
+            Expression.interpolate(Expression.linear(), Expression.zoom(), *stops.map { Expression.stop(it.first, it.second) }.toTypedArray())
+        for (set in petals) for (each in set.layers) {
+            val fill = style.getLayer(each.fill) as? FillLayer ?: continue
+            val line = style.getLayer(each.line) as? LineLayer ?: continue
+            fill.fillOpacityTransition = fading
+            fill.fillColorTransition = fading
+            line.lineOpacityTransition = fading
+            line.lineColorTransition = fading
+            val color = { network: SiteNetwork -> android.graphics.Color.BLACK or network.look.rgb }
+            val left = each.networks.map(FileSites::owner).filter { it in shown }
+            if (each.networks.size == 1) {
+                fill.setProperties(PropertyFactory.fillColor(color(each.networks[0])))
+                line.setProperties(PropertyFactory.lineColor(color(each.networks[0])))
+            } else {
+                val colors = Expression.match(Expression.get("c"), Expression.color(0), *each.networks.map { Expression.stop(FileSites.owner(it), Expression.color(color(it))) }.toTypedArray())
+                fill.setProperties(PropertyFactory.fillColor(colors))
+                line.setProperties(PropertyFactory.lineColor(colors))
+                val whose = Expression.`in`(Expression.get("c"), Expression.literal(left.toTypedArray<Any>()))
+                fill.setFilter(whose)
+                line.setFilter(Expression.all(whose, Expression.not(Expression.has("s"))))
+            }
+            if (petalsOn && left.isNotEmpty() && set.key == fileSites?.all?.key) {
+                fill.setProperties(PropertyFactory.fillOpacity(byZoom(13.0 to far * 0.6f, 15.0 to far, 17.0 to near)))
+                line.setProperties(PropertyFactory.lineOpacity(byZoom(13.0 to edgeFar, 15.5 to edgeNear)))
+            } else {
+                fill.setProperties(PropertyFactory.fillOpacity(0f))
+                line.setProperties(PropertyFactory.lineOpacity(0f))
+            }
+        }
+        for (turn in 0..1) fadeSectors(style, turn, fade)
+    }
+
+    /** Takes away the petals that are not [fileSites]' any more. */
+    private fun removeLastPetals(style: Style) {
+        val (stay, go) = petals.partition { it.key == fileSites?.all?.key }
+        for (set in go) {
+            for (each in set.layers) {
+                style.removeLayer(each.fill)
+                style.removeLayer(each.line)
+            }
+            style.removeSource(set.source)
+        }
+        petals = stay
+    }
+
+    /** The lit sectors, and which of their two sets of layers has them: the other fades with the last ones. */
+    private var modemSectorsJson = EMPTY
+    private var sectorsTurn = 0
+
+    /** The sectors the phone is on ([Sectors.lit]), lit over the petals; EMPTY clears them. */
+    fun setModemSectors(geoJson: String) {
+        if (modemSectorsJson == geoJson) return
+        modemSectorsJson = geoJson
+        sectorsTurn = 1 - sectorsTurn
+        val loaded = style ?: return
+        (loaded.getSource(SOURCE_SECTORS + sectorsTurn) as? GeoJsonSource)?.setGeoJson(geoJson)
+        for (turn in 0..1) fadeSectors(loaded, turn, fade = true)
+    }
+
+    private fun fadeSectors(style: Style, turn: Int, fade: Boolean) {
+        val fading = TransitionOptions(if (fade) PETALS_FADE_MS else 0, 0)
+        val opacity = if (petalsOn && turn == sectorsTurn) 1f else 0f
+        (style.getLayer(LAYER_SECTORS + turn) as? FillLayer)?.run {
+            fillOpacityTransition = fading
+            setProperties(PropertyFactory.fillOpacity(opacity))
+        }
+        (style.getLayer(LAYER_SECTORS_EDGE + turn) as? LineLayer)?.run {
+            lineOpacityTransition = fading
+            setProperties(PropertyFactory.lineOpacity(opacity))
+        }
+        (style.getLayer(LAYER_SECTORS_TEXT + turn) as? SymbolLayer)?.run {
+            textOpacityTransition = fading
+            iconOpacityTransition = fading
+            setProperties(PropertyFactory.textOpacity(opacity), PropertyFactory.iconOpacity(opacity))
+        }
+    }
+
+    /** The lit sectors, at the bottom, and all petals under them. */
+    private fun addSectors(style: Style) {
+        for (turn in 0..1) {
+            val source = SOURCE_SECTORS + turn
+            style.addSource(GeoJsonSource(source, if (turn == sectorsTurn) modemSectorsJson else EMPTY))
+            style.addLayer(
+                FillLayer(LAYER_SECTORS + turn, source).withProperties(PropertyFactory.fillColor(Expression.toColor(Expression.get("f"))))
+                    .also { it.setFilter(Expression.has("f")); it.minZoom = SECTORS_FROM },
+            )
+            style.addLayer(
+                LineLayer(LAYER_SECTORS_EDGE + turn, source).withProperties(
+                    PropertyFactory.lineColor(Expression.toColor(Expression.get("c"))),
+                    PropertyFactory.lineWidth(Expression.get("w")),
+                    PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+                ).also { it.setFilter(Expression.has("f")); it.minZoom = SECTORS_FROM },
+            )
+        }
+        petals = emptyList()
+        addPetals(style)
+        paintPetals(style, fade = false)
+    }
+
+    /** The lit sectors' azimuths, over the lines; the sites' names keep off them. */
+    private fun addSectorTexts(style: Style) {
+        TrackLabelLayers.addPlate(style, NAME_PLATE, dark, density)
+        for (turn in 0..1) {
+            style.addLayer(
+                SymbolLayer(LAYER_SECTORS_TEXT + turn, SOURCE_SECTORS + turn).withProperties(
+                    PropertyFactory.textField(Expression.get("t")),
+                    PropertyFactory.textFont(arrayOf(MapGlyphs.NAME)),
+                    PropertyFactory.textSize(11f),
+                    PropertyFactory.textColor(TrackLabelLayers.ink(dark)),
+                    PropertyFactory.textAnchor(Expression.get("an")),
+                    PropertyFactory.textAllowOverlap(true),
+                    PropertyFactory.iconAllowOverlap(true),
+                    PropertyFactory.iconImage(NAME_PLATE),
+                    PropertyFactory.iconTextFit(Property.ICON_TEXT_FIT_BOTH),
+                    PropertyFactory.iconTextFitPadding(arrayOf(0.5f, 5f, 0.5f, 5f)),
+                    PropertyFactory.symbolSortKey(Expression.product(Expression.literal(-1), Expression.get("k"))),
+                ).also { it.setFilter(Expression.has("t")); it.minZoom = SECTORS_FROM + 1 },
+            )
+            fadeSectors(style, turn, fade = false)
+        }
+    }
+
+    /** Called with each frame that has all its tiles. */
+    private var onDrawnFully: (() -> Unit)? = null
+
+    private fun fadeFileMarks(style: Style, turn: Int, opacity: Float) {
+        val marks = style.getLayer(LAYER_FILE_SITES + turn) as? SymbolLayer ?: return
+        marks.iconOpacityTransition = TransitionOptions(FILE_FADE_MS, 0)
+        marks.setProperties(PropertyFactory.iconOpacity(opacity))
+    }
+
+    private fun removeFileMarks(style: Style, turn: Int) {
+        style.removeLayer(LAYER_FILE_SITES + turn)
+        style.removeSource(SOURCE_FILE_SITES + turn)
+    }
+
+    /** The circle a site may stand in: the selected one's, or one's that is being put in its place; null for none. */
+    internal fun showReach(circle: SiteReach.Circle?) = fileReach.show(style, circle)
+
+    /** The selected file site's mast, drawn larger; null clears it. */
+    fun setFileSelected(site: FileSite?) {
+        fileSelected = site
+        showReach(site?.mast?.takeIf { it.approximate }?.let { SiteReach.Circle(it.lat, it.lon, it.accuracyM.toDouble(), it.network.look.hex) })
+        val mast = site?.mast
+        val json = if (mast == null) EMPTY else {
+            val spot = fileSites?.spot(mast)
+            "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[${spot?.lon ?: mast.lon},${spot?.lat ?: mast.lat}]}," +
+                "\"properties\":{\"i\":\"${FileSites.image(mast.network, mast.hollow, mast.approximate, selected = true)}\",\"o\":${spot?.inRow ?: 0}}}]}"
         }
         if (json == fileSelectedJson) return
         fileSelectedJson = json
-        (style?.getSource(SOURCE_FILE_SELECTED) as? GeoJsonSource)?.setGeoJson(json)
+        val loaded = style ?: return
+        addSelectedMark(loaded)
+        (loaded.getSource(SOURCE_FILE_SELECTED) as? GeoJsonSource)?.setGeoJson(json)
+    }
+
+    /** Draws the marks of the files' networks anew, as their looks are now. */
+    fun redrawFileMarks() {
+        val loaded = style ?: return
+        addFileMarks(loaded)
+        addSelectedMark(loaded)
+        paintPetals(loaded, fade = true)
+    }
+
+    private fun addSelectedMark(style: Style) {
+        val mast = fileSelected?.mast ?: return
+        style.addImage(FileSites.image(mast.network, mast.hollow, mast.approximate, selected = true), FileSites.draw(mast.network.look, mast.hollow, mast.approximate, selected = true, density))
+    }
+
+    private fun addFileMarks(style: Style) {
+        for ((image, mark) in fileSites?.marks.orEmpty()) {
+            style.addImage(image, FileSites.draw(mark.network.look, mark.hollow, mark.pale, selected = false, density))
+        }
     }
 
     private fun addFileSites(style: Style) {
-        for (hex in FileSites.COLORS) for (hollow in listOf(false, true)) for (selected in listOf(false, true)) {
-            val id = FileSiteImages.diamondId(hex, hollow, selected)
-            if (style.getImage(id) == null) style.addImage(id, fileImages.diamond(hex, hollow, selected))
-        }
-        addFileChips(style)
-        style.addSource(GeoJsonSource(SOURCE_FILE_SITES, fileSitesJson))
+        addSelectedMark(style)
         style.addSource(GeoJsonSource(SOURCE_FILE_SELECTED, fileSelectedJson))
-        style.addLayer(
-            SymbolLayer(LAYER_FILE_CHIPS, SOURCE_FILE_SITES).withProperties(
-                PropertyFactory.iconImage(Expression.concat(Expression.literal("file-techs:"), Expression.toString(Expression.get("t")), Expression.literal(if (dark) ":dark" else ":light"))),
-                PropertyFactory.iconAnchor(Property.ICON_ANCHOR_TOP),
-                PropertyFactory.iconOffset(arrayOf(0f, 10f)),
-                PropertyFactory.iconAllowOverlap(false),
-            ).also { it.minZoom = 13f },
-        )
-        style.addLayer(
-            SymbolLayer(LAYER_FILE_SITES, SOURCE_FILE_SITES).withProperties(
-                PropertyFactory.iconImage(
-                    Expression.concat(
-                        Expression.literal("file-site:"),
-                        Expression.match(Expression.get("k"), Expression.literal(""), Expression.stop(1, "old:")),
-                        Expression.get("c"),
-                    ),
-                ),
-                // Smaller far out, so a nationwide file doesn't carpet the map.
-                PropertyFactory.iconSize(Expression.interpolate(Expression.linear(), Expression.zoom(), Expression.stop(5, 0.3f), Expression.stop(9, 0.55f), Expression.stop(13, 1f))),
-                PropertyFactory.iconAllowOverlap(true),
-                PropertyFactory.iconIgnorePlacement(true),
-            ),
-        )
         style.addLayer(
             SymbolLayer(LAYER_FILE_SELECTED, SOURCE_FILE_SELECTED).withProperties(
                 PropertyFactory.iconImage(Expression.get("i")),
+                PropertyFactory.iconOffset(FILE_MARK_ASIDE),
                 PropertyFactory.iconAllowOverlap(true),
                 PropertyFactory.iconIgnorePlacement(true),
             ),
         )
+        fileTurnShown = fileTurn
+        fileShown = fileSites
+        addFileMarksLayer(style, shown = true)
+        addFileNames(style)
+        fileReach.add(style, above = LAYER_SECTORS + 0)
     }
 
-    private fun addFileChips(style: Style) {
-        for (mask in fileMasks) for (theme in listOf(false, true)) {
-            val id = FileSiteImages.chipId(mask, theme)
-            if (style.getImage(id) == null) style.addImage(id, fileImages.chip(mask, theme))
+    /** The files' sites, under the selected one; unless [shown], for [fadeFileMarks] to bring in. */
+    private fun addFileMarksLayer(style: Style, shown: Boolean) {
+        val sites = fileSites ?: return
+        addFileMarks(style)
+        val tiles = TileSet("2.2.0", FileSiteTiles.template(sites)).apply {
+            setMinZoom(0f)
+            setMaxZoom(FileSiteLayer.MAX_ZOOM.toFloat())
         }
+        // Volatile: made anew as fast as read, so the map's disk cache does not keep them.
+        val source = SOURCE_FILE_SITES + fileTurn
+        style.addSource(VectorSource(source, tiles).apply { setVolatile(true) })
+        style.addLayerBelow(
+            SymbolLayer(LAYER_FILE_SITES + fileTurn, source).withSourceLayer(FileSiteLayer.NAME).withProperties(
+                PropertyFactory.iconImage(Expression.get("i")),
+                PropertyFactory.iconOpacity(if (shown) 1f else 0f),
+                PropertyFactory.iconOffset(FILE_MARK_ASIDE),
+                // Smaller far out, so a nationwide file doesn't carpet the map.
+                PropertyFactory.iconSize(Expression.interpolate(Expression.linear(), Expression.zoom(), Expression.stop(5, 0.3f), Expression.stop(9, 0.55f), Expression.stop(13, 1f))),
+                PropertyFactory.iconAllowOverlap(true),
+                // Where names are shown, they keep off the marks: up to the image's edge, not the 2 dp past it by default.
+                PropertyFactory.iconPadding(0f),
+                PropertyFactory.iconIgnorePlacement(Expression.step(Expression.zoom(), Expression.literal(true), Expression.stop(FileSiteLayer.NAMES_FROM, Expression.literal(false)))),
+            ),
+            LAYER_FILE_SELECTED,
+        )
+    }
+
+    /** The sites' names, under their marks, in place of those there. */
+    private fun addFileNames(style: Style) {
+        style.removeLayer(LAYER_FILE_NAMES)
+        style.removeSource(SOURCE_FILE_NAMES)
+        val sites = fileSites
+        fileNamed = sites?.all
+        if (sites == null) return
+        val tiles = TileSet("2.2.0", FileSiteTiles.namesTemplate(sites.all)).apply {
+            setMinZoom(FileSiteLayer.NAMES_FROM.toFloat())
+            setMaxZoom(FileSiteLayer.MAX_ZOOM.toFloat())
+        }
+        style.addSource(VectorSource(SOURCE_FILE_NAMES, tiles).apply { setVolatile(true) })
+        TrackLabelLayers.addPlate(style, NAME_PLATE, dark, density)
+        // A name goes below its mark, else above or beside it (at a row's end beside it first); without room for it clear
+        // of all marks and labels, nowhere.
+        style.addLayerBelow(
+            SymbolLayer(LAYER_FILE_NAMES, SOURCE_FILE_NAMES).withSourceLayer(FileSiteLayer.NAME).withProperties(
+                PropertyFactory.textField(
+                    Expression.step(
+                        Expression.zoom(), fileName(Expression.get("n"), Expression.get("m")),
+                        Expression.stop(
+                            FileSiteLayer.WHOLE_NAMES_FROM,
+                            fileName(Expression.coalesce(Expression.get("l"), Expression.get("n")), Expression.coalesce(Expression.get("w"), Expression.get("m"))),
+                        ),
+                    ),
+                ),
+                PropertyFactory.textFont(arrayOf(MapGlyphs.NAME)),
+                PropertyFactory.textSize(NAME_SIZE),
+                PropertyFactory.textLineHeight(1.15f),
+                PropertyFactory.textVariableAnchorOffset(FILE_NAME_PLACES),
+                // Fewer names the farther out, or they would cover the map. A name stands off its mark by this as well.
+                PropertyFactory.textPadding(Expression.interpolate(Expression.linear(), Expression.zoom(), Expression.stop(13, 4f), Expression.stop(16, 1f))),
+                PropertyFactory.iconPadding(0f),
+                // SiteLabels breaks the lines itself.
+                PropertyFactory.textMaxWidth(60f),
+                PropertyFactory.iconImage(NAME_PLATE),
+                PropertyFactory.iconTextFit(Property.ICON_TEXT_FIT_BOTH),
+                PropertyFactory.iconTextFitPadding(arrayOf(1.5f, 7f, 1.5f, 7f)),
+                PropertyFactory.symbolSortKey(Expression.get("p")),
+            ).also { it.minZoom = FileSiteLayer.NAMES_FROM.toFloat() },
+            // The marks going, if they still are, lie under those that came.
+            (LAYER_FILE_SITES + (1 - fileTurn)).takeIf { style.getLayer(it) != null } ?: (LAYER_FILE_SITES + fileTurn),
+        )
+        leaveHiddenNames(style)
+    }
+
+    /**
+     * A mast's name: its [first] site's, and the [rest] below it, smaller and fainter; each with its colour, as in
+     * [TrackLabelLayers.ink].
+     */
+    private fun fileName(first: Expression, rest: Expression): Expression = Expression.format(
+        Expression.formatEntry(first, Expression.FormatOption.formatTextColor(TrackLabelLayers.ink(dark))),
+        Expression.formatEntry(
+            Expression.switchCase(Expression.eq(rest, Expression.literal("")), Expression.literal(""), Expression.concat(Expression.literal("\n"), rest)),
+            Expression.FormatOption.formatTextFont(arrayOf(MapGlyphs.PLAIN)),
+            Expression.FormatOption.formatFontScale(0.9),
+            Expression.FormatOption.formatTextColor(if (dark) 0xFFA3ABB3.toInt() else 0xFF59626B.toInt()),
+        ),
+    )
+
+    /** Leaves the names of the networks off the map out of those there. */
+    private fun leaveHiddenNames(style: Style) {
+        val sites = fileSites ?: return
+        val shown = sites.marks.values.map { FileSites.owner(it.network) }.toSet()
+        (style.getLayer(LAYER_FILE_NAMES) as? SymbolLayer)?.setFilter(Expression.`in`(Expression.get("c"), Expression.literal(shown.toTypedArray<Any>())))
     }
 
     // ───────────────────────────── The modem track ─────────────────────────────
@@ -635,6 +1004,10 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
 
     /** A track dot tapped, with its time. */
     var onModemTrackClick: ((at: Long) -> Unit)? = null
+
+    /** Where the dot of the last [onModemTrackClick] is. */
+    var trackDotTapped: com.efira.app.modem.LatLon? = null
+        private set
     /** A map tap that hit neither a track dot nor a file site. */
     var onModemMapClick: (() -> Unit)? = null
     private var modemServedJson = EMPTY
@@ -783,7 +1156,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         return if (shown >= 1f) glow else Expression.product(glow, Expression.literal(shown))
     }
 
-    /** File sites the track's serving cells were on: `o` the network, `n` 1 for the one serving at the moment shown. */
+    /** File sites the track's serving cells were on: `c` the colour, `n` 1 for the one serving at the moment shown. */
     fun setModemServed(geoJson: String) {
         if (geoJson == modemServedJson) return
         modemServedJson = geoJson
@@ -831,16 +1204,11 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         style.addSource(GeoJsonSource(SOURCE_MODEM_TRACK, modemTrackJson))
         style.addSource(GeoJsonSource(SOURCE_MODEM_HEAD, modemHeadJson))
         style.addSource(GeoJsonSource(SOURCE_MODEM_MARKS, modemMarksJson))
-        val operatorColor = Expression.match(
-            Expression.get("o"),
-            Expression.color(0xFF00E1FF.toInt()),
-            *Operator.entries.map { Expression.stop(it.key, Expression.color(it.color.toInt())) }.toTypedArray(),
-        )
         val now = Expression.get("n")
         style.addLayer(
             CircleLayer(LAYER_MODEM_SERVED, SOURCE_MODEM_SERVED).withProperties(
                 PropertyFactory.circleRadius(Expression.match(now, Expression.literal(20f), Expression.stop(1, 27f))),
-                PropertyFactory.circleColor(operatorColor),
+                PropertyFactory.circleColor(Expression.toColor(Expression.get("c"))),
                 PropertyFactory.circleOpacity(modemServedOpacity(modemTrackOpacity)),
                 PropertyFactory.circleBlur(0.65f),
             ),
@@ -1064,11 +1432,13 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         }
     }
 
-    /** Layers bottom up: the track (glow, handovers), lines to sites, file sites, track labels, marks, the phone's dot. */
+    /** Layers bottom up: petals, the track (glow, handovers), lines to sites, file sites, track labels, marks, the phone's dot. */
     private fun addLayers(style: Style) {
+        addSectors(style)
         addModemTrack(style)
         addModemLinks(style)
         addFileSites(style)
+        addSectorTexts(style)
         TrackLabelLayers.add(style, modemLabelsJson, modemCellLabelsJson, dark, density, modemLabelParts, modemUntil, modemTrackOpacity, modemLabelFade)
         addMarkFlags(style)
         addMarkers(style)
@@ -1076,13 +1446,17 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
 
     private fun handleClick(position: LatLng): Boolean {
         val current = map ?: return false
+        onPlaceClick?.let { onPlace ->
+            onPlace(position.latitude, position.longitude)
+            return true
+        }
         val screen = current.projection.toScreenLocation(position)
         val reach = 22f * view.resources.displayMetrics.density
         val box = RectF(screen.x - reach, screen.y - reach, screen.x + reach, screen.y + reach)
-        fun away(feature: org.maplibre.geojson.Feature?): Float {
+        fun away(feature: org.maplibre.geojson.Feature?, aside: Float = 0f): Float {
             val point = feature?.geometry() as? org.maplibre.geojson.Point ?: return Float.MAX_VALUE
             val at = current.projection.toScreenLocation(LatLng(point.latitude(), point.longitude()))
-            return (at.x - screen.x) * (at.x - screen.x) + (at.y - screen.y) * (at.y - screen.y)
+            return (at.x + aside - screen.x) * (at.x + aside - screen.x) + (at.y - screen.y) * (at.y - screen.y)
         }
         // A flag over the track wins; one fading out takes no taps.
         val onMark = onMarkFlagClick
@@ -1097,11 +1471,15 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
                 return true
             }
         }
-        val file = current.queryRenderedFeatures(box, LAYER_FILE_SITES).minByOrNull { away(it) }
+        // A mark in a row is aside of its place, in full only where marks have their full size.
+        val step = if (current.cameraPosition.zoom < FileSiteLayer.NAMES_FROM) 0f else MARK_HALF * view.resources.displayMetrics.density
+        fun awayFile(feature: org.maplibre.geojson.Feature?): Float = away(feature, step * FileSiteLayer.InRow.ofCode(feature?.getNumberProperty("o")?.toInt() ?: 0).shift)
+        val file = current.queryRenderedFeatures(box, LAYER_FILE_SITES + fileTurn).minByOrNull { awayFile(it) }
         // A track dot nearer than any file site wins.
         val onTrack = onModemTrackClick
         val track = if (onTrack != null) nearestTrackDot(current, screen) else null
-        if (track != null && onTrack != null && track.second < away(file)) {
+        if (track != null && onTrack != null && track.second < awayFile(file)) {
+            trackDotTapped = com.efira.app.modem.LatLon(modemTrackPoints.lat[track.first], modemTrackPoints.lon[track.first])
             onTrack(modemTrackPoints.at[track.first])
             return true
         }
@@ -1209,10 +1587,64 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         private const val LAYER_MODEM_EDGE = "modem-links-edge"
         private const val LAYER_MODEM_HELD = "modem-links-held"
         private const val LAYER_MODEM_HEARD = "modem-links-heard"
-        private const val SOURCE_FILE_SITES = "file-sites"
+        // The marks' own, each with its turn after it ([fileTurn]).
+        private const val SOURCE_FILE_SITES = "file-sites-"
+        private const val SOURCE_FILE_NAMES = "file-names"
+
+        // Each with its set's number after it ([petals]).
+        private const val SOURCE_FILE_PETALS = "file-petals-"
+        private const val PETAL_LAYERS = 16
+        private const val PETALS_FADE_MS = 200L
+        private const val PETALS_UNSEEN = 0.001f
+
+        // Each with its turn after it ([sectorsTurn]).
+        private const val SOURCE_SECTORS = "modem-sectors-"
+        private const val LAYER_SECTORS = "modem-sectors-fill-"
+        private const val LAYER_SECTORS_EDGE = "modem-sectors-edge-"
+        private const val LAYER_SECTORS_TEXT = "modem-sectors-text-"
+        private const val SECTORS_FROM = 12f
         private const val SOURCE_FILE_SELECTED = "file-site-selected"
-        private const val LAYER_FILE_SITES = "file-sites-diamonds"
-        private const val LAYER_FILE_CHIPS = "file-sites-chips"
+        private const val LAYER_FILE_SITES = "file-sites-marks-"
+        private const val LAYER_FILE_NAMES = "file-sites-names"
+
+        /** When new marks may be drawn at the soonest, how long they are waited for, and how long marks fade, ms. */
+        private const val FILE_SOON_MS = 34L
+        private const val FILE_LATE_MS = 700L
+        private const val FILE_FADE_MS = 150L
+        private const val NAME_PLATE = "file-name-plate"
+        private const val NAME_SIZE = 11.5f
+
+        /** Half the step of marks in a row, dp: their images are 17 wide, most shapes 13. */
+        private const val MARK_HALF = 7f
+
+        /** How far a mark stands aside of its mast, by `o` ([FileSiteLayer.InRow]). */
+        private val FILE_MARK_ASIDE: Expression = Expression.match(
+            Expression.get("o"), Expression.literal(arrayOf<Any>(0f, 0f)),
+            *FileSiteLayer.InRow.ALL.map { Expression.stop(it.code, Expression.literal(arrayOf<Any>(it.shift * MARK_HALF, 0f))) }.toTypedArray(),
+        )
+
+        /** Where a name may go, the best place first, by its mark's `o`. */
+        private val FILE_NAME_PLACES: Expression = Expression.match(
+            Expression.get("o"), Expression.literal(namePlaces(FileSiteLayer.InRow.ofCode(0))),
+            *FileSiteLayer.InRow.ALL.map { Expression.stop(it.code, Expression.literal(namePlaces(it))) }.toTypedArray(),
+        )
+
+        private fun namePlaces(place: FileSiteLayer.InRow): Array<Any> {
+            val aside = place.shift * MARK_HALF / NAME_SIZE
+            // In em. A line's top comes 0.29 em nearer than this; the plate 9.5 dp from the place, past the mark's image (8.5).
+            val off = 1.25f
+            val side = 1.5f
+            val below = listOf(Property.TEXT_ANCHOR_TOP, arrayOf<Any>(aside, off), Property.TEXT_ANCHOR_BOTTOM, arrayOf<Any>(aside, -off))
+            val after = listOf(Property.TEXT_ANCHOR_LEFT, arrayOf<Any>(aside + side, 0f))
+            val before = listOf(Property.TEXT_ANCHOR_RIGHT, arrayOf<Any>(aside - side, 0f))
+            return when (place.end) {
+                FileSiteLayer.InRow.End.ALONE -> below + after + before
+                FileSiteLayer.InRow.End.LEFT -> before + below
+                FileSiteLayer.InRow.End.MIDDLE -> below
+                FileSiteLayer.InRow.End.RIGHT -> after + below
+            }.toTypedArray()
+        }
+
         private const val LAYER_FILE_SELECTED = "file-site-selected-diamond"
         /** Tap reach around a track dot, dp. */
         private const val MODEM_TRACK_REACH = 16f
@@ -1290,17 +1722,21 @@ object MapStyles {
         MapStyleId.TOPO -> raster(listOf("a", "b", "c").map { "https://$it.tile.opentopomap.org/{z}/{x}/{y}.png" }, 17, "© OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)")
     }
 
-    /** Thumbnail tile URL (Podil and the Dnipro, zoom 13); the OSM tile stands in for vector OpenFreeMap. */
-    fun thumbnail(style: MapStyleId, dark: Boolean): String = when (val id = shown(style)) {
-        MapStyleId.OPENFREEMAP, MapStyleId.OSM -> "https://tile.openstreetmap.org/13/4790/2761.png"
+    /**
+     * Thumbnail: the tile URL (a city view, zoom 13), or for OpenFreeMap, which has no raster tiles, a drawable
+     * of its dark or bright style rendered over the same tile.
+     */
+    fun thumbnail(style: MapStyleId, dark: Boolean): Any = when (val id = shown(style)) {
+        MapStyleId.OPENFREEMAP -> if (dark) R.drawable.map_preview_openfreemap_dark else R.drawable.map_preview_openfreemap_light
+        MapStyleId.OSM -> "https://tile.openstreetmap.org/13/4790/2761.png"
         MapStyleId.SATELLITE -> "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/13/2761/4790"
         MapStyleId.GOOGLE_SATELLITE -> googleImagery.thumbnail()
         MapStyleId.TOPO -> "https://a.tile.opentopomap.org/13/4790/2761.png"
     }
 
-    /** Thumbnail ColorMatrix values: dark OSM and OpenFreeMap get the dark OSM layer's colour change; else null. */
+    /** Thumbnail ColorMatrix values: dark OSM gets the dark OSM layer's colour change; else null. */
     fun thumbnailColorMatrix(id: MapStyleId, dark: Boolean): FloatArray? =
-        if (dark && (id == MapStyleId.OSM || id == MapStyleId.OPENFREEMAP)) OSM_DARK_THUMBNAIL_MATRIX else null
+        if (dark && id == MapStyleId.OSM) OSM_DARK_THUMBNAIL_MATRIX else null
 
     /**
      * Dark OpenStreetMap: brightness min above max inverts the tile, the 180° hue rotation restores the colours of
@@ -1454,4 +1890,4 @@ class MapCredits(val lines: List<String>, val anchor: android.graphics.Rect)
  * Room for the map credits: at the [left] or right edge; px covered by panels at the [bottom], that edge ([side]) and
  * the other ([far]). [icon]: px from the map's bottom to the 20 dp credits button's bottom; null: above the panels.
  */
-data class CreditsRoom(val left: Boolean, val bottom: Int, val side: Int, val icon: Int? = null, val far: Int = 0)
+data class CreditsRoom(val left: Boolean, val bottom: Int, val side: Int, val icon: Int? = null, val far: Int = 0, val iconSide: Int = side)

@@ -42,6 +42,8 @@ data class RtpStream(
      * UDP and RTP headers as compressed (Shannon, helper v41; held through silence). Null elsewhere. For [rohcRate].
      */
     val headerBytes: Double? = null,
+    /** The codec's audio bandwidth as its sampling rate, Hz (Shannon on a Pixel); null elsewhere. For [withEvsBand]. */
+    val bandwidthHz: Int? = null,
 ) {
     /** Payload bit rate over the window, kbit/s (speech only, without headers). */
     val kbps: Double? get() = bytes?.let { if (spanMs > 0) it * 8.0 / spanMs else 0.0 }
@@ -60,8 +62,9 @@ data class RtpStream(
 data class SpeechCodecs(val down: String?, val up: String?)
 
 /**
- * RTCP and header compression stats beside RTP (Qualcomm, helper efira-71+: 0x156A, 0x1361, 0x1362). [roundTripMs] is
- * the last round trip the modem computed from an RTCP report block during the call. [rohcDown] and [rohcUp] are
+ * RTCP and header compression stats beside RTP (Qualcomm, helper efira-71+: 0x156A, 0x1361, 0x1362; Shannon on a Pixel:
+ * the round trip alone, averaged by the modem). [roundTripMs] is the last round trip the modem computed from an RTCP
+ * report block during the call. [rohcDown] and [rohcUp] are
  * compressed header bytes as a share of the original over the last second, % (smaller means better compression).
  * [access] is what the modem tagged the last speech packet with (0x1568 RAT, helper efira-81+): LTE, WLAN or NR5G.
  * Null where the modem reported none.
@@ -150,6 +153,18 @@ fun speechBySize(encoding: String, bytes: Int, headerFull: Boolean = false): Str
         "EVS" -> if (headerFull) null else EVS_PRIMARY_BYTES[bytes]?.let { "EVS $it" } ?: EVS_IO_BYTES[bytes]?.let { "EVS IO $it" }
         else -> null
     }
+}
+
+/** [codec] ("EVS 24.4", "EVS") with its bandwidth, as Qualcomm names it ("EVS-SWB 24.4"); another codec, or EVS IO, as is. */
+fun withEvsBand(codec: String, bandwidthHz: Int?): String {
+    val band = when (bandwidthHz) {
+        8_000 -> "NB"
+        16_000 -> "WB"
+        32_000 -> "SWB"
+        48_000 -> "FB"
+        else -> return codec
+    }
+    return if (codec == "EVS" || codec.startsWith("EVS ") && !codec.startsWith("EVS IO")) "EVS-$band" + codec.removePrefix("EVS") else codec
 }
 
 /**

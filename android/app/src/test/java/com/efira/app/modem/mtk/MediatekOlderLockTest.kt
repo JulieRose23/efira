@@ -28,8 +28,12 @@ class MediatekOlderLockTest {
         var aggregation: Int? = 0
         var takesAggregation = false
 
+        /** Commands refused by their start. */
+        var refuses = emptyList<String>()
+
         fun answer(command: String): String {
             sent += command
+            if (refuses.any { command.startsWith(it) }) throw IOException("$command: ERROR")
             return when {
                 command == "AT+EPBSEH=?" -> throw IOException("$command: ERROR")
                 command == "AT+EPBSE=?" || command == "AT+EPBSE?" -> "+EPBSE: 154,147,524511,160,0,0,0,0,0,0"
@@ -177,6 +181,33 @@ class MediatekOlderLockTest {
         modem.sent.clear()
         forcing.apply(ForcingCommand.Aggregation(true))
         forcing.apply(ForcingCommand.Aggregation(false))
+        modem.sent.clear()
+        forcing.apply(ForcingCommand.ClearAll(forcing.read()))
+        assertTrue(modem.sent.none { it.startsWith("AT+ECASW=") })
+    }
+
+    @Test
+    fun clearAllTriesEveryStepAndNamesEveryRefusal() {
+        val modem = Helio().apply { refuses = listOf("AT+EMMCHLCK=0", "AT+EPBSE=") }
+        val forcing = forcing(modem)
+        val failure = runCatching { forcing.apply(ForcingCommand.ClearAll(forcing.read())) }.exceptionOrNull()
+        // The technologies still went between the two refused steps.
+        assertTrue(modem.sent.any { it.startsWith("AT+ERAT=") })
+        val text = failure?.message.orEmpty()
+        assertTrue(text, text.startsWith("Cell lock: AT+EMMCHLCK=0: ERROR; Bands: AT+EPBSE=") && text.endsWith(": ERROR"))
+    }
+
+    @Test
+    fun clearAllNamesARefusedAggregationSwitchAfterTheOtherSteps() {
+        val modem = Helio().apply { takesAggregation = true }
+        val forcing = forcing(modem)
+        forcing.apply(ForcingCommand.Aggregation(true))
+        modem.refuses = listOf("AT+ECASW=")
+        modem.sent.clear()
+        val failure = runCatching { forcing.apply(ForcingCommand.ClearAll(forcing.read())) }.exceptionOrNull()
+        assertEquals("Carrier aggregation: AT+ECASW=0: ERROR", failure?.message)
+        assertTrue(modem.sent.any { it.startsWith("AT+ERAT=") } && modem.sent.any { it.startsWith("AT+EPBSE=") })
+        // Tried once: the switch to restore is forgotten either way.
         modem.sent.clear()
         forcing.apply(ForcingCommand.ClearAll(forcing.read()))
         assertTrue(modem.sent.none { it.startsWith("AT+ECASW=") })

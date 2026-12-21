@@ -22,10 +22,12 @@ import com.efira.app.modem.SimSlots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
@@ -66,6 +68,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 import kotlin.coroutines.resume
@@ -751,7 +754,8 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
     internal suspend fun libreSpeedServers(): List<SpeedServer> {
         val now = SystemClock.elapsedRealtime()
         libreSpeedList?.let { (at, list) -> if (now - at < LIBRESPEED_LIST_KEPT_MS) return list }
-        return LibreSpeedDirectory.servers(probeClient).also { libreSpeedList = now to it }
+        // The first use builds [probeClient] with its TLS setup: off the main thread as well.
+        return withContext(Dispatchers.IO) { LibreSpeedDirectory.servers(probeClient) }.also { libreSpeedList = now to it }
     }
 
     /** Cached ping of a listed server from the last minutes: null if none, a null value if it did not answer. */
@@ -781,17 +785,17 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
         return ms
     }
 
-    private suspend fun httpPing(server: SpeedServer): Double {
+    private suspend fun httpPing(server: SpeedServer): Double = withContext(Dispatchers.IO) {
         var best = Double.MAX_VALUE
         repeat(LIST_PING_ROUNDS + 1) { round ->
             val start = System.nanoTime()
-            probeClient.newCall(server.ping()).await().use { response ->
+            probeClient.newCall(server.ping()).read { response ->
                 if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
                 response.body.bytes()
             }
             if (round > 0) best = minOf(best, (System.nanoTime() - start) / 1e6)
         }
-        return best
+        best
     }
 
     /** The provider's own ping on one connection, opened by its handshake; blocking sockets, so off the main thread. */
@@ -1415,7 +1419,35 @@ private class LowUnsentSockets(private val base: SocketFactory) : SocketFactory(
     }
 }
 
-/** Awaits the call; cancelling the coroutine cancels the call. */
+/**
+ * Runs the call and hands the response to [read] on the IO pool. OkHttp answers once the headers are in and streams
+ * the body after, so a body read on the main thread waits there for the network up to the read timeout (over HTTP/2
+ * without a NetworkOnMainThreadException). Cancelling the coroutine cancels the call, which also ends a read in progress.
+ */
+internal suspend fun <T> Call.read(read: (Response) -> T): T = withContext(Dispatchers.IO) {
+    val call = this@read
+    val done = AtomicBoolean(false)
+    // A blocking read does not see the coroutine's cancellation; this child does and cancels the call.
+    val guard = launch(start = CoroutineStart.UNDISPATCHED) {
+        try {
+            awaitCancellation()
+        } finally {
+            if (!done.get()) call.cancel()
+        }
+    }
+    try {
+        call.await().use(read)
+    } catch (e: IOException) {
+        // The closed socket of a cancelled call is the cancellation, not a network failure.
+        ensureActive()
+        throw e
+    } finally {
+        done.set(true)
+        guard.cancel()
+    }
+}
+
+/** Awaits the call; cancelling the coroutine cancels the call. The body is read on the caller's thread: see [read]. */
 internal suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
     continuation.invokeOnCancellation { cancel() }
     enqueue(object : Callback {

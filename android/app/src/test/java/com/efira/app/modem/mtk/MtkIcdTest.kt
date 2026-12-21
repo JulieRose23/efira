@@ -13,6 +13,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Dimensity LTE carriers, neighbours and PUSCH power, on record bodies built from MtkIcdLayouts. */
@@ -395,8 +396,248 @@ class MtkIcdTest {
     }
 
     @Test
+    fun caConfigVersionOneReadsScellsAndWidths() {
+        fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        // Real 0x7105 v1 from a Dimensity 800U: B3 PCell + 3 configured-inactive SCells (B20@10, B7@20, B1@15).
+        val enabled = hex(
+            "0101000339070000ef0003000500000038180000ef00140003000000220b0000ef000700050000000b020000ef00010004000000",
+        )
+        val scells = MtkLte.scells(enabled)!!
+        assertEquals(
+            listOf("6200 239 20 10.0 false", "2850 239 7 20.0 false", "523 239 1 15.0 false"),
+            scells.map { "${it.earfcn} ${it.pci} ${it.band} ${it.bandwidthMhz} ${it.active}" },
+        )
+        // With DL State = 1 on the first SCell: active.
+        val active = enabled.copyOf().also { it[25] = 1 }
+        assertEquals(listOf(true, false, false), MtkLte.scells(active)!!.map { it.active })
+        // Enable = 0: CA ended.
+        assertEquals(emptyList<MtkLte.SCell>(), MtkLte.scells(hex("0100010038180000ef00140003000000")))
+    }
+
+    @Test
+    fun pdcpPreferredOverIpAndSinrSentinelFiltered() {
+        fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        // Real Dimensity 8500 Ultra payloads: 0x708B v2 = 22032 bps, 0x708C v2 = 36128 bps. PDCP DL is read; the UL
+        // rate is IP's (0x708C is not read).
+        val pdcpDl = MtkNr.record(50, ByteArray(20).also { it[0] = 0x11; it[6] = 0x8B.toByte(); it[7] = 0x70 } +
+            hex("02000000105600007004000040050000300b0000c009000070370000"))!!
+        val pdcpUl = MtkNr.record(50, ByteArray(20).also { it[0] = 0x11; it[6] = 0x8C.toByte(); it[7] = 0x70 } +
+            hex("02000000208d00000001000080010000e07d0000000a0000c0020000"))!!
+        // Antenna record 0x701A with sentinel SINR = 40 dB on inactive chains.
+        val chains = record(
+            MtkIcdLayouts.LTE_RX, 2, 50,
+            mapOf(
+                "Carrier type" to 0,
+                "DL RSRP RX0" to twos(-97, 16), "DL RSRP RX1" to twos(-100, 16),
+                "DL SINR RX0" to twos(40, 16), "DL SINR RX1" to twos(40, 16),
+            ),
+        )
+        // Neighbour with sentinel SNR = 40 dB must emit null SINR, not 40.0.
+        val nb40 = record(
+            MtkIcdLayouts.LTE_NEIGHBOUR, 6, 500, mapOf("EARFCN" to 1300, "occasions" to 1),
+            listOf(mapOf("PCI" to 400, "RSRP" to twos(-108, 16), "RSRQ" to twos(-14, 8), "SNR" to twos(40, 8))),
+        )
+        val records = lte().filter { it.code != MtkIcdLayouts.LTE_NEIGHBOUR } + listOf(
+            pdcpDl, pdcpUl,
+            record(MtkIcdLayouts.LTE_IP_DL, 2, 50, mapOf("IP Throughput DL" to 99_000_000)),
+            record(MtkIcdLayouts.LTE_IP_UL, 1, 50, mapOf("IP Throughput UL" to 44_000_000)),
+            chains, nb40,
+        )
+        val stats = DiagStats.parse(JSONObject(MtkLte.statistics(records)!!.toString()))
+        assertEquals(0.022032, stats.lteLayers!!.pdcpDown!!, 1e-9)
+        assertEquals(44.0, stats.lteLayers.pdcpUp!!, 1e-9)
+        assertNull(stats.carriers[0].sinrRx)
+        assertNull(stats.lteNeighbours.single { it.pci == 400 }.sinr)
+    }
+
+    @Test
+    fun rachLatencyHeadroomAndRrcStateLayouts() {
+        fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        // Real Dimensity 8500 Ultra payloads for 0x7082, 0x9082, 0x7602, 0x9085 v1.
+        val lteRach = MtkNr.read(MtkIcdLayouts.LTE_RACH_LATENCY, hex("01000000040000001e000000"))!!
+        assertEquals(4L, lteRach.once["Msg2 Latency"])
+        assertEquals(30L, lteRach.once["Rach Delay"])
+        val nrRach = MtkNr.read(MtkIcdLayouts.NR_RACH_LATENCY, hex("020100000400000016000000"))!!
+        assertEquals(1L, nrRach.once["Cell group ID"])
+        assertEquals(4L, nrRach.once["Msg2 Latency"])
+        assertEquals(22L, nrRach.once["Rach Delay"])
+        val rrc = MtkNr.read(MtkIcdLayouts.LTE_RRC_STATE, hex("04030d"))!!
+        assertEquals(3L, rrc.once["RRC State"])
+        assertEquals(13L, rrc.once["RRC State Change Cause"])
+        val ulV1 = MtkNr.read(MtkIcdLayouts.NR_MAC_UL_STATS, body(MtkIcdLayouts.NR_MAC_UL_STATS, 1, mapOf("Num Received Grants" to 120, "Used Grant Bytes" to 8192)))!!
+        assertEquals(120L, ulV1.once["Num Received Grants"])
+        assertEquals(8192L, ulV1.once["Used Grant Bytes"])
+    }
+
+    @Test
+    fun nrPuschStatsAndMacTimingAdvance() {
+        // 0x9037 NL1 PUSCH Stats v7: supplies fallback UL power and band when 0x9011 is absent.
+        val puschStats = record(
+            MtkIcdLayouts.NR_PUSCH_STATS, 7, 100,
+            mapOf("Cell Index" to 0, "Avg Configure Power" to twos(17, 8), "Physical Cell ID" to 248, "NARFCN" to 372750, "Band" to 3),
+        )
+        val ps = MtkNr.puschStats(puschStats.body)!!
+        assertEquals(17.0, ps.power!!, 0.0)
+        assertEquals(3, ps.band)
+        val withoutPusch = nr().filter { it.code != MtkIcdLayouts.NR_PUSCH } + puschStats
+        val stats = DiagStats.parse(JSONObject(MtkNr.statistics(withoutPusch)!!.toString()))
+        assertEquals(17.0, stats.nr.single().ulPower!!, 0.0)
+
+        // 0x9584 NL2 MAC Timing Advance Event (v1..v3): relative delta (T_A - 31) adjusts RACH-seeded TA when 0x9506 is absent.
+        val heard = MtkNr.Heard()
+        val macUp = body(MtkIcdLayouts.NR_MAC_TA, 3, mapOf("Cell group ID" to 0, "TAG ID" to 0, "Timing Advance" to 35)) // +4
+        val macDown = body(MtkIcdLayouts.NR_MAC_TA, 3, mapOf("Cell group ID" to 0, "TAG ID" to 0, "Timing Advance" to 29)) // -2
+        val macScg = body(MtkIcdLayouts.NR_MAC_TA, 3, mapOf("Cell group ID" to 1, "TAG ID" to 0, "Timing Advance" to 40)) // SCG ignored
+        heard.on(MtkIcdLayouts.NR_MAC_TA, macUp, 1_000)
+        heard.on(MtkIcdLayouts.NR_MAC_TA, macDown, 1_100)
+        heard.on(MtkIcdLayouts.NR_MAC_TA, macScg, 1_200)
+        assertEquals(2, heard.macTaDelta())
+        val fallbackTa = MediatekSource.withRecords(cells(sim(0, Rat.NR)), nr(), nrAdvance = mapOf(1 to (248 to 10)), heard = mapOf(1 to heard))
+        assertEquals(12, fallbackTa.snapshot.sims[0].diag!!.nrTimingAdvance)
+
+        // Authoritative 0x9506 resets MAC delta and takes precedence (zero double-counting).
+        heard.on(MtkIcdLayouts.NR_TIMING, body(MtkIcdLayouts.NR_TIMING, 3, mapOf("TAG ID" to 0, "NTA" to 160)), 1_300)
+        assertEquals(0, heard.macTaDelta())
+        assertEquals(10, heard.advance(15))
+    }
+
+    @Test
+    fun nrCsiRsAndSyncBeam() {
+        // 0x9016 NL1 Serving Cell CSIRS Measurement (v1, v4, v5): supplies PCell csi_rsrp / csinr when 0x9023 is absent.
+        val csirsV1 = record(MtkIcdLayouts.NR_CSIRS, 1, 100, mapOf("RSRP" to twos(-94, 16), "SINR" to twos(15, 8)))
+        assertEquals(-94.0, MtkNr.csiRs(csirsV1.body)!!.rsrp!!, 0.0)
+        assertEquals(15.0, MtkNr.csiRs(csirsV1.body)!!.sinr!!, 0.0)
+        val csirsV5 = record(MtkIcdLayouts.NR_CSIRS, 5, 50, mapOf("RSRP" to twos(-88, 16), "SINR" to twos(21, 8)))
+        assertEquals(-88.0, MtkNr.csiRs(csirsV5.body)!!.rsrp!!, 0.0)
+        assertEquals(21.0, MtkNr.csiRs(csirsV5.body)!!.sinr!!, 0.0)
+
+        // 0x9033 NL1 Sync Serving Beam Measurement (v1, v4, v5): RSRP/SINR fallback only.
+        val beamV1 = record(
+            MtkIcdLayouts.NR_SYNC_BEAM, 1, 80, mapOf("Carrier index" to 0),
+            listOf(
+                mapOf("SNR average" to twos(12, 16), "RSRP average" to twos(-99, 16)),
+                mapOf("SNR average" to twos(19, 16), "RSRP average" to twos(-91, 16)),
+            ),
+        )
+        val sb1 = MtkNr.syncBeam(beamV1.body)!!
+        assertEquals(0, sb1.carrier)
+        assertEquals(-91.0, sb1.rsrp!!, 0.0)
+        assertEquals(19.0, sb1.snr!!, 0.0)
+        val beamV5 = record(
+            MtkIcdLayouts.NR_SYNC_BEAM, 5, 40, mapOf("Carrier index" to 0),
+            listOf(
+                mapOf("SNR average" to twos(11, 16), "RSRP average" to twos(-102, 16)),
+                mapOf("SNR average" to twos(23, 16), "RSRP average" to twos(-86, 16)),
+            ),
+        )
+        val sb5 = MtkNr.syncBeam(beamV5.body)!!
+        assertEquals(-86.0, sb5.rsrp!!, 0.0)
+        assertEquals(23.0, sb5.snr!!, 0.0)
+
+        // Merged into NR statistics: 0x9016 fills csiRsrp/csiSinr; 0x9033 does not override 0x9001 RSRP/SINR.
+        val nrStats = DiagStats.parse(JSONObject(MtkNr.statistics(nr() + csirsV5 + beamV5)!!.toString()))
+        val pcell = nrStats.nr.single()
+        assertEquals(-88.0, pcell.csiRsrp!!, 0.0)
+        assertEquals(21.0, pcell.csiSinr!!, 0.0)
+        assertNull(pcell.beamSinr)
+        assertEquals(-104.0, pcell.rsrp!!, 0.0)
+        assertEquals(1.0, pcell.sinr!!, 0.0)
+
+        // When 0x9001 is absent and only DCI + 0x9033 exist, 0x9033 supplies fallback RSRP and SINR.
+        val dciOnly = record(MtkNrLayouts.DCI, 10, 50, mapOf("Cell Index" to 0, "Physical Cell ID" to 248, "NARFCN" to 372750))
+        val beamFallback = DiagStats.parse(JSONObject(MtkNr.statistics(listOf(dciOnly, beamV5))!!.toString())).nr.single()
+        assertEquals(-86.0, beamFallback.rsrp!!, 0.0)
+        assertEquals(23.0, beamFallback.sinr!!, 0.0)
+        assertNull(beamFallback.beamSinr)
+
+        // When 0x9023 TRS is present for the same PCI, 0x9023 takes precedence over 0x9016.
+        val trs = record(
+            MtkIcdLayouts.NR_TRS_RX, 5, 30, mapOf("PCI" to 248, "Carrier index" to 0),
+            listOf(mapOf("Sync TRS RSRP RX0" to twos(-84, 16), "Sync TRS SNR RX0" to twos(25, 16), "Sync TRS RSRP avarage" to twos(-84, 16))),
+        )
+        val withTrs = DiagStats.parse(JSONObject(MtkNr.statistics(nr() + csirsV5 + trs)!!.toString())).nr.single()
+        assertEquals(-84.0, withTrs.csiRsrp!!, 0.0)
+        assertEquals(25.0, withTrs.csiSinr!!, 0.0)
+    }
+
+    @Test
+    fun aTasAntennaIsNoAntennaCount() {
+        fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        // Real 0x7017 v2 (EL1 TAS Info) bodies of two Dimensity modems: their "Tx Antenna" is an index (0 = main),
+        // not the count of transmit antennas, and is not read.
+        val tas = listOf("023d0000008001ff01ff01ff01ff0000", "023d000000a0aeff01ffa5ffafffafff").map { MtkNr.Record(0x7017, 50, hex(it)) }
+        val stats = DiagStats.parse(JSONObject(MtkLte.statistics(lte() + tas)!!.toString()))
+        assertEquals(2, stats.carriers.size)
+        assertTrue(stats.carriers.all { it.ulAntennas == null })
+        assertTrue(0x7017 !in MtkLte.CODES)
+    }
+
+    @Test
+    fun scgFailureEndsTheNrdcLeg() {
+        val heard = MtkNr.Heard()
+        heard.on(MtkIcdLayouts.NR_RRC_STATE, body(MtkIcdLayouts.NR_RRC_STATE, 9, mapOf("RRC State" to 11)), 1_250)
+        heard.on(MtkIcdLayouts.NR_SERVING_EVENT, body(MtkIcdLayouts.NR_SERVING_EVENT, 12, mapOf("Cell group ID" to 1, "Information valid" to 1, "DL NRarfcn" to 640000, "Physical Cell ID" to 55)), 1_260)
+        assertNotNull(heard.nrdcCell)
+        heard.on(MtkIcdLayouts.NR_SCG_FAILURE, body(MtkIcdLayouts.NR_SCG_FAILURE, 2, mapOf("SCG Failure Cause" to 3)), 1_350)
+        assertEquals(1_350L, heard.scgFailedAt)
+        assertNull(heard.nrdcCell)
+        // Later versions name the failure's type in the same place (count 1, type 2, then the scenario).
+        for (version in 3..5) assertEquals(1_000L + version, MtkNr.Heard().apply { on(0x960F, byteArrayOf(version.toByte(), 1, 2, 0, 0, 0, 0, 0), 1_000L + version) }.scgFailedAt)
+    }
+
+    /** Layers and PMI of real Dimensity 800U and 8400 records beside a made-up serving cell. */
+    @Test
+    fun lteLayersAndPrecoding() {
+        fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        fun carrier(vararg records: Pair<Int, String>) =
+            DiagStats.parse(JSONObject(MtkLte.statistics(lte().filter { it.code != MtkIcdLayouts.LTE_CSF } + records.map { (code, bytes) -> MtkNr.Record(code, 50, hex(bytes)) })!!.toString())).carriers[0]
+        // Allocations of one layer with one codeword, two and one, three with two.
+        val used = carrier(
+            0x700D to "0378c708010000002b116200c8100e40f10350061022040011000000",
+            0x700D to "0378c70802000000390a0001d8401280511f0011c02f040021000000591f0011c02f0600210000003b0e8200d8400a4061011008c820040001000000",
+            0x700D to "0300c01a0100000016178a0098a41a80b10000087020040001000000a9010008e820060001000000",
+        )
+        assertEquals("1.75 [2, 1, 1, 0]", "${used.layers} ${used.ranks}")
+        // The PMI is in reports of CQI and PMI; one of the rank alone, the later here, says 0 for it.
+        assertEquals(15, carrier(0x7013 to "010100000000211a0f0f0000", 0x7013 to "0101000000001a3200000000").pmi)
+        assertEquals(3, carrier(0x7013 to "020100008f12211a0e036400").pmi)
+        assertNull(carrier(0x7013 to "0101000000001a3200000000").pmi)
+    }
+
+    /** The records the helper is asked for every round: those read into a page, none whose figures go nowhere. */
+    @Test
+    fun whatTheHelperIsAskedFor() {
+        assertEquals(
+            listOf(
+                MtkIcdLayouts.NR_RRC_STATE, MtkIcdLayouts.NR_TIMING, MtkIcdLayouts.NR_MAC_TA, MtkIcdLayouts.NR_HEADROOM, MtkIcdLayouts.NR_DRX,
+                MtkIcdLayouts.NR_SERVING_EVENT, MtkIcdLayouts.NR_SCG_FAILURE, MtkIcdLayouts.LTE_RRC_STATE,
+            ),
+            MtkNr.Heard.CODES,
+        )
+        // Logged by the modem, not read (LTE paging 0x7613: the message itself comes too).
+        val unread = listOf(
+            0x7009, 0x7017, 0x708C, 0x7101, 0x7500, 0x7613, 0x7690, 0x9000, 0x900D, 0x90ED, 0x90EE,
+            0x9101, 0x9103, 0x9586, 0x95D4, 0x9600, 0x9610, 0x9611, 0x9613, 0x961B, 0x9680, 0x9684, 0x9685, 0x9689,
+            0xA040, 0xA240, 0xA241, 0xA242, 0xA243, 0xA285, 0xAA0B,
+        )
+        val asked = MtkNr.CODES + MtkLte.CODES + MtkNr.Heard.CODES
+        assertEquals(emptyList<Int>(), (asked + MtkAccess.CODES + MtkCall.CODES).filter { it in unread })
+        assertEquals(asked.size, asked.toSet().size)
+        assertEquals(31, MtkNr.CODES.size)
+        assertEquals(24, MtkLte.CODES.size)
+        val names = MtkWcdma.MESSAGES + MtkCdma.MESSAGES
+        for (gone in listOf("RRCE_HSPA_CONFIG_IND", "URLC_STATUS_IND", "XL1_STATUS_INFO_IND", "EVL2_FWD_CHANNEL_INFO_IND", "L4_STATE_INFO_IND")) {
+            assertTrue(gone, names.none { it.endsWith(gone) })
+        }
+        assertEquals(
+            listOf(251, 4, 5, 6, 11, 12, 950, 951, 70, 75, 76, 178, 191, 201, 202, 500, 503, 630, 772, 775, 777, 782, 816, 826, 880),
+            MtkEmFallback.RECORD_EM_INFOS,
+        )
+    }
+
+    @Test
     fun everyLayoutParses() {
-        assertEquals(56, MtkIcdLayouts.codes.size)
+        assertEquals(67, MtkIcdLayouts.codes.size)
         var all = 0
         for (code in MtkIcdLayouts.codes) for (version in MtkIcdLayouts.versions(code)) {
             val layout = MtkIcdLayouts.layout(code, version)!!
@@ -407,6 +648,6 @@ class MtkIcdTest {
             MtkNr.read(code, ByteArray(1200) { if (it == 0) version.toByte() else 0xFF.toByte() })
             MtkNr.read(code, byteArrayOf(version.toByte(), 1, 2))
         }
-        assertEquals(304, all)
+        assertEquals(351, all)
     }
 }

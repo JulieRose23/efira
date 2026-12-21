@@ -93,6 +93,8 @@ internal class TypeForcing(private val radio: PhoneRadio, private val pause: sus
         Rat.WCDMA -> "3G"
         Rat.LTE -> "4G"
         Rat.NR -> "5G"
+        Rat.CDMA -> "CDMA"
+        Rat.EVDO -> "1xEV"
     }
 
     /** A change in progress: the user reason's mask, what the modem reports, and what the other reasons hold. */

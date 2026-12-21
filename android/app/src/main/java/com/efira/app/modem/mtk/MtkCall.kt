@@ -1,5 +1,9 @@
 package com.efira.app.modem.mtk
 
+import com.efira.app.modem.ImsVoice
+import com.efira.app.modem.qc.ImsCallLogs
+import com.efira.app.modem.qc.ImsCallState
+import com.efira.app.modem.qc.QcLogRaw
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -8,13 +12,17 @@ import org.json.JSONObject
  * calls (codec from the frames alone, "speech" while [SPEECH] says such a call is on):
  * - 0x2222 "IMS RTP Jitter Event", once a second: SSRC received, packets received and lost, jitter in ticks of the
  *   codec clock (16 kHz, AMR 8 kHz): 272 as the record's first call ended, when its statistics said 16 ms;
- * - 0x2225 "IMS RTP Call Statistics Event", as the call's media end: packets and bytes each way;
+ * - 0x2225 "IMS RTP Call Statistics Event", as the call's media end: packets and bytes each way, and the last RTCP
+ *   round trip (0 when no RTCP report came back);
+ * - 0x222C "IMS RTP Call Statistic Periodic Event", during the call where the modem sends it: the RTCP round trip;
+ * - 0x2200 "IMS Call Status Event", on each change of the call's state: the access it runs over;
  * - 0x2220 "IMS RTP Codec Update Event": the negotiated codecs;
  * - the engineering message [SPEECH], on every change of a frame's codec: the codecs of sent and received frames;
  * - the helper's own count of the call's packets ([counted]; record 0x2300, each IP packet of the IMS bearers): bytes
  *   and payload type per stream during the call, which the modem's events report only at its end. Used while the
  *   modem's events say a call is on; the stream with the SSRC they name is the received one, the other the sent one.
- * The first two are laid out from a u32 version on, 0x2220 from a byte (v3, v4 and v5 seen).
+ * 0x2222, 0x2225 and 0x222C are laid out from a u32 version on, 0x2220 and 0x2200 from a byte (0x2220 v3, v4 and v5
+ * seen, 0x2200 v4).
  */
 class MtkCall {
     private class Received(val ssrc: Long, val jitter: Long, val lost: Long, val total: Long?, val at: Long) {
@@ -77,11 +85,44 @@ class MtkCall {
     private var narrow = false
     private var circuit = false
 
+    /**
+     * The call's access as the statistics' "rtp_rat" numbers (1 LTE, 2 WLAN, 3 NR), when it was told, and whether the
+     * call is over.
+     */
+    private var access: Int? = null
+    private var accessAt = 0L
+    private var over = false
+
+    /** RTCP round trip, ms: during the call ([roundTrip], when it was told) and the call's last ([endedRoundTrip]). */
+    private var roundTrip: Long? = null
+    private var roundTripAt = 0L
+    private var endedRoundTrip: Long? = null
+
     fun on(code: Int, body: ByteArray, at: Long) {
         fun u8(from: Int): Int? = body.getOrNull(from)?.toInt()?.and(0xFF)
         fun u32(from: Int): Long? = if (from + 4 > body.size) null else (3 downTo 0).fold(0L) { sum, k -> (sum shl 8) or (body[from + k].toLong() and 0xFF) }
         val version = u8(0) ?: return
         when (code) {
+            STATUS -> {
+                if (version !in 1..6) return
+                val status = u8(1) ?: return
+                // 0 LTE, 1 NR, 2 Wi-Fi; 3 (others) and 4 (over data) name no access.
+                access = when (u8(3)) {
+                    0 -> 1
+                    1 -> 3
+                    2 -> 2
+                    else -> null
+                }
+                accessAt = at
+                over = status == 0
+                if (!over) roundTrip = null
+            }
+            PERIODIC -> {
+                if (version != 1) return
+                // After the SSRC, the call's duration and the packets and losses each way.
+                roundTrip = u32(28)?.takeIf { it in 1..MAX_ROUND_TRIP_MS } ?: return
+                roundTripAt = at
+            }
             CODEC -> {
                 if (version !in 1..6) return
                 val type = u8(1) ?: return
@@ -124,6 +165,7 @@ class MtkCall {
                 up = sent
                 down = got
                 endedAt = at
+                endedRoundTrip = u32(64)?.takeIf { it in 1..MAX_ROUND_TRIP_MS }
                 if (flows.isNotEmpty()) {
                     val mine = received?.ssrc
                     val counts = flows.values.joinToString("; ") { "${if (it.total.ssrc == mine) "received" else "another"}: ${it.total.packets} packets, ${it.total.bytes} bytes" }
@@ -148,6 +190,11 @@ class MtkCall {
     fun put(json: JSONObject, now: Long) {
         val stream = received?.takeIf { now - it.at in -CLOCK_MS..FRESH_MS || down != null && now - endedAt in -CLOCK_MS..ENDED_MS }
         val ended = endedAt.takeIf { down != null && now - it in -CLOCK_MS..ENDED_MS }
+        // The access while the call is set up or its media flows, and as long as its sums show once it is over.
+        val flowing = received?.let { now - it.at in -CLOCK_MS..FRESH_MS } == true
+        val told = now - accessAt in -CLOCK_MS..(if (over) ENDED_MS else SETUP_MS)
+        access?.takeIf { told || !over && flowing }?.let { json.put("rtp_rat", it) }
+        (roundTrip?.takeIf { flowing && now - roundTripAt in -CLOCK_MS..ROUND_TRIP_MS } ?: endedRoundTrip?.takeIf { ended != null })?.let { json.put("rtt", it.toInt()) }
         val codecs = listOf(spokenDown ?: agreedDown, spokenUp ?: agreedUp)
         if (stream == null && ended == null) {
             if (circuit && codecs.any { it != null }) json.put("speech", JSONArray().also { list -> for (codec in codecs) list.put(codec ?: JSONObject.NULL) })
@@ -194,10 +241,12 @@ class MtkCall {
 
         /** The speech network ("sphNetwork") of a CS call: 2G, 3G and its 324M, 3G closing, CDMA and its closing. */
         private val CIRCUIT = setOf(1, 2, 3, 4, 7, 8)
+        private const val STATUS = 0x2200
         private const val CODEC = 0x2220
         private const val JITTER = 0x2222
         private const val STATISTICS = 0x2225
-        val CODES = listOf(CODEC, JITTER, STATISTICS)
+        private const val PERIODIC = 0x222C
+        val CODES = listOf(STATUS, CODEC, JITTER, STATISTICS, PERIODIC)
 
         /** Payload type unknown. */
         private const val NO_TYPE = -1
@@ -207,8 +256,57 @@ class MtkCall {
         private const val ENDED_MS = 20_000L
         private const val CLOCK_MS = 5_000L
 
+        /** A call's state is told only on change: setting up lasts up to this before its media flows. */
+        private const val SETUP_MS = 60_000L
+
+        /** How long a periodic round trip stays (the modem's period is not known), and the largest one taken as real. */
+        private const val ROUND_TRIP_MS = 12_000L
+        private const val MAX_ROUND_TRIP_MS = 10_000L
+
         /** Minimum span a counted stream's rate is computed over. */
         private const val SPAN_MS = 900L
+
+        /**
+         * A 0x2200 record ("IMS Call Status Event") as a log of the call's state for the call events; null for another
+         * record or version. After the version byte: state, call type, access (0 LTE, 1 NR, 2 Wi-Fi), direction (0 the
+         * phone's call), cause (a byte each); the reason (u16, from v2); the SIP Call-ID (100 bytes, not kept); the
+         * Reason text (128 bytes); the failing SIP status (i16, from v3); the modem's end reason (u16, from v5).
+         */
+        fun stateLog(code: Int, body: ByteArray, number: Long, at: Long, sim: Int): QcLogRaw? {
+            if (code != STATUS) return null
+            fun u8(from: Int): Int? = body.getOrNull(from)?.toInt()?.and(0xFF)
+            fun u16(from: Int): Int? = if (from + 2 > body.size) null else u8(from)!! or (u8(from + 1)!! shl 8)
+            val version = u8(0)?.takeIf { it in 1..6 } ?: return null
+            val status = u8(1)?.takeIf { it in 0..4 } ?: return null
+            val text = body.copyOfRange(minOf(body.size, TEXT_AT), minOf(body.size, TEXT_AT + TEXT_BYTES)).let { b ->
+                String(b, 0, b.indexOf(0).takeIf { it >= 0 } ?: b.size, Charsets.UTF_8).trim()
+            }.takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
+            val state = ImsCallState(
+                number, at, sim, status,
+                outgoing = when (u8(4)) {
+                    0 -> true
+                    1 -> false
+                    else -> null
+                },
+                access = when (u8(3)) {
+                    0 -> ImsVoice.LTE
+                    1 -> ImsVoice.NR
+                    2 -> ImsVoice.WIFI
+                    else -> null
+                },
+                cause = u8(5)?.takeIf { it in 0..4 },
+                reason = if (version >= 2) u16(6) else null,
+                sipError = if (version >= 3) u16(SIP_ERROR_AT)?.takeIf { it in 300..699 } else null,
+                endReason = if (version >= 5) u16(END_REASON_AT)?.takeIf { it != 0 } else null,
+                text = text,
+            )
+            return ImsCallLogs.raw(state)
+        }
+
+        private const val TEXT_AT = 108
+        private const val TEXT_BYTES = 128
+        private const val SIP_ERROR_AT = 236
+        private const val END_REASON_AT = 238
 
         /** The helper's "rtp" answer as [counted] takes it, per stack: streams with a packet in the last seconds. */
         fun countedOf(reply: JSONObject): Map<Int, List<Counted>> {

@@ -152,6 +152,23 @@ class AsnSchema private constructor(private val nodes: Array<Type>, private val 
         }
     }
 
+    /**
+     * Like [decodeExactly], but without requiring the unused bits of the final octet to be zero (a 3G BCH SIB is a
+     * bit string, and Qualcomm's reassembled 0x412F log may leave non-zero spare bits in its last byte).
+     */
+    internal fun decodeToLastOctet(root: String, bytes: ByteArray): AsnNode? {
+        val type = roots[root] ?: return null
+        return try {
+            val input = Reader(bytes)
+            val node = read(input, root, type)
+            if (input.left < 8) node else null
+        } catch (_: IndexOutOfBoundsException) {
+            null
+        } catch (_: AsnFailure) {
+            null
+        }
+    }
+
     private fun read(input: Reader, name: String, index: Int): AsnNode = when (val type = nodes[index]) {
         is BoolType -> AsnNode(name, if (input.bit()) "true" else "false", emptyList())
         is NullType -> AsnNode(name, null, emptyList())
@@ -191,6 +208,7 @@ class AsnSchema private constructor(private val nodes: Array<Type>, private val 
         is SequenceType -> AsnNode(name, null, within(input, name) { sequence(input, type) })
         is ChoiceType -> AsnNode(name, null, within(input, name) { listOf(choice(input, type)) })
         is RefType -> read(input, name, named[type.name] ?: throw AsnFailure("an unnamed recursive type"))
+        is CharStringType -> charString(input, name, type)
         is UnknownType -> throw AsnFailure("a type the decoder does not read: ${type.kind}")
     }
 
@@ -425,6 +443,71 @@ class AsnSchema private constructor(private val nodes: Array<Type>, private val 
     private class IntType(val minimum: Long?, val maximum: Long?, val extensible: Boolean) : Type()
     private class EnumType(val root: Array<String>, val extensible: Boolean, val additions: Array<String>) : Type()
 
+    /** Reads a UPER character string (X.691 §30.5 known-multiplier, §30.6 UTF8String). */
+    private fun charString(input: Reader, name: String, type: CharStringType): AsnNode {
+        if (type.alphabet == "UTF8") {
+            val count = length(input, null, null, false)
+            if (count >= 0) {
+                input.trace?.string(name, true, input.place, count * 8, null)
+                return AsnNode(name, String(input.bytes(count), Charsets.UTF_8), emptyList())
+            }
+            val joined = java.io.ByteArrayOutputStream()
+            val places = ArrayList<Int>()
+            val sizes = ArrayList<Int>()
+            fragments(input, count) { units ->
+                if (units > 0) {
+                    places += input.place
+                    sizes += units * 8
+                    joined.write(input.bytes(units))
+                }
+            }
+            input.trace?.let { trace ->
+                if (places.size == 1) trace.string(name, true, places[0], sizes[0], null)
+                else trace.fragmented(name, true, places.toIntArray(), sizes.toIntArray(), null)
+            }
+            return AsnNode(name, String(joined.toByteArray(), Charsets.UTF_8), emptyList())
+        }
+        val bpc = type.bpc
+        val alphabet = type.alphabet
+        val count = length(input, type.minimum, type.maximum, type.extensible)
+        fun readChars(into: StringBuilder, units: Int) {
+            repeat(units) {
+                val code = input.number(bpc).toInt()
+                val ch = if (alphabet != null) {
+                    if (code !in alphabet.indices) throw AsnFailure("character index out of range: $code")
+                    alphabet[code]
+                } else {
+                    code.toChar()
+                }
+                into.append(ch)
+            }
+        }
+        if (count >= 0) {
+            input.trace?.string(name, false, input.place, count * bpc, null)
+            val sb = StringBuilder(count)
+            readChars(sb, count)
+            return AsnNode(name, sb.toString(), emptyList())
+        }
+        val sb = StringBuilder()
+        val places = ArrayList<Int>()
+        val sizes = ArrayList<Int>()
+        fragments(input, count) { units ->
+            if (units > 0) {
+                places += input.place
+                sizes += units * bpc
+                readChars(sb, units)
+            }
+        }
+        input.trace?.let { trace ->
+            if (places.size == 1) trace.string(name, false, places[0], sizes[0], null)
+            else trace.fragmented(name, false, places.toIntArray(), sizes.toIntArray(), null)
+        }
+        return AsnNode(name, sb.toString(), emptyList())
+    }
+
+    /** A known-multiplier character string, or UTF8String ([alphabet] == "UTF8"). */
+    private class CharStringType(val minimum: Long?, val maximum: Long?, val extensible: Boolean, val bpc: Int, val alphabet: String?) : Type()
+
     /** A BIT STRING, or an OCTET STRING ([octets]); [holds] is its CONTAINING type. */
     private class StringType(val octets: Boolean, val minimum: Long?, val maximum: Long?, val extensible: Boolean, val holds: String? = null) : Type()
     private class ListType(val element: Int, val minimum: Long?, val maximum: Long?, val extensible: Boolean) : Type()
@@ -492,6 +575,10 @@ class AsnSchema private constructor(private val nodes: Array<Type>, private val 
             "Q" -> SequenceType(node.flag(1), node.members(2, withOptional = true), node.members(3))
             "C" -> ChoiceType(node.flag(1), node.members(2), node.members(3))
             "R" -> RefType(node[1].jsonPrimitive.content)
+            "CS" -> CharStringType(
+                node.bound(1), node.bound(2), node.flag(3), node[4].jsonPrimitive.int,
+                node.getOrNull(5)?.takeIf { it !is JsonNull }?.jsonPrimitive?.content,
+            )
             else -> UnknownType(kind)
         }
 

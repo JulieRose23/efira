@@ -9,6 +9,7 @@ import com.efira.app.modem.Rat
 import com.efira.app.modem.Reading
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.SourceKind
+import com.efira.app.modem.mtk.MtkLte
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.qc.QcRaw
 import com.efira.app.modem.qc.QcSimRaw
@@ -46,8 +47,21 @@ internal fun RadioSnapshot.withStats(stats: Map<Int, String>): RadioSnapshot {
     if (stats.isEmpty()) return this
     return copy(sims = sims.map { sim ->
         val json = stats[sim.slot] ?: return@map sim
-        sim.copy(diag = runCatching { com.efira.app.modem.qc.DiagStats.parse(org.json.JSONObject(json)) }.getOrNull() ?: sim.diag)
+        sim.copy(diag = runCatching { com.efira.app.modem.qc.DiagStats.parse(org.json.JSONObject(json)) }.getOrNull() ?: sim.diag).withoutNoSinr()
     })
+}
+
+/** Drops the LTE SINRs a MediaTek modem did not compute ([MtkLte.NO_SINR]): older logs kept them as levels. */
+private fun SimRadio.withoutNoSinr(): SimRadio {
+    val none = MtkLte.NO_SINR.toDouble()
+    return copy(
+        cells = cells.map { if (it.rat == Rat.LTE && it.sinr == none) it.copy(sinr = null) else it },
+        diag = diag?.let { d ->
+            d.copy(carriers = d.carriers.map { c ->
+                if (c.sinr == none) c.copy(sinr = null, sinrRx = c.sinrRx?.map { rx -> rx?.takeIf { it != none } }) else c
+            })
+        },
+    )
 }
 
 /**
@@ -102,6 +116,7 @@ class DiagRecord(override val at: Long, val source: Int, val entries: ByteArray)
         const val QUALCOMM = 1
         const val SHANNON = 2
         const val MEDIATEK = 3
+        const val UNISOC = 4
     }
 }
 
@@ -557,9 +572,9 @@ internal class RecordCodec {
         const val FRAME_XOR = 1
 
         // File codes are positions in these lists: only ever append new values.
-        val SOURCES = listOf(SourceKind.ANDROID, SourceKind.QUALCOMM, SourceKind.SCRIPT, SourceKind.SHANNON, SourceKind.MEDIATEK, SourceKind.SHIZUKU)
-        val MODES = listOf(NetworkMode.NONE, NetworkMode.GSM, NetworkMode.WCDMA, NetworkMode.LTE, NetworkMode.LTE_CA, NetworkMode.NR_NSA, NetworkMode.NR_SA)
-        val RATS = listOf(Rat.GSM, Rat.WCDMA, Rat.LTE, Rat.NR)
+        val SOURCES = listOf(SourceKind.ANDROID, SourceKind.QUALCOMM, SourceKind.SCRIPT, SourceKind.SHANNON, SourceKind.MEDIATEK, SourceKind.SHIZUKU, SourceKind.UNISOC, SourceKind.RECORDED)
+        val MODES = listOf(NetworkMode.NONE, NetworkMode.GSM, NetworkMode.WCDMA, NetworkMode.LTE, NetworkMode.LTE_CA, NetworkMode.NR_NSA, NetworkMode.NR_SA, NetworkMode.CDMA, NetworkMode.EVDO)
+        val RATS = listOf(Rat.GSM, Rat.WCDMA, Rat.LTE, Rat.NR, Rat.CDMA, Rat.EVDO)
         val ROLES = listOf(CellRole.PRIMARY, CellRole.SECONDARY, CellRole.NEIGHBOUR)
         val BLOCKED = listOf(Blocked.PERMISSION, Blocked.LOCATION_OFF, Blocked.NO_SIM)
 

@@ -237,7 +237,7 @@ class ShizukuForcing internal constructor(
         gate.binder("phone") ?: throw java.io.IOException("the phone has no telephony service")
         val hints = (runCatching { gate.shell("getprop ro.soc.manufacturer; getprop ro.hardware; getprop ro.board.platform; getprop gsm.version.ril-impl") }.getOrDefault("") + " " + Build.HARDWARE)
             .lowercase().replace('\n', ' ')
-        val chip = chipOf(hints)
+        val chip = chipOf(hints, com.efira.app.modem.unisoc.UnisocSource.likely())
         val phone = Phone(qualcomm = chip == QUALCOMM, mediatek = chip == MEDIATEK, model = "${Build.MANUFACTURER}.${Build.MODEL}", samsungMenu = SamsungBandMenu.available(context), firmware = Build.FINGERPRINT)
         val searches = SearchForcing(
             radio, memory, phone,
@@ -500,7 +500,6 @@ class ShizukuForcing internal constructor(
             Kind.UNISOC -> {
                 val modem = unisoc(way, sim).read(withNr = state.hasNr)
                 modem.nrProblem?.let { log("Unisoc NR bands were not read: $it") }
-                val open = unisocOpen(way)
                 val hardware = unisocHardware(way, modem)
                 val nrHas = hardware[BandFamily.NR].orEmpty()
                 Forcing(
@@ -521,7 +520,6 @@ class ShizukuForcing internal constructor(
                     pciLock = false,
                     via = via,
                     enDc = enDc,
-                    seen = if (open == null) mapOf(BandFamily.LTE to seenBands.here(BandFamily.LTE)) else emptyMap(),
                     note = note(strayChannel),
                 )
             }
@@ -655,9 +653,13 @@ class ShizukuForcing internal constructor(
      */
     private fun unisocOpen(way: Way): List<Int>? = memory[unisocOpenKey(way)]?.split(',')?.mapNotNull { it.toIntOrNull() }
 
-    /** Bands offered for a Unisoc modem: LTE as far as its responses name them, NR as it lists them. */
+    /**
+     * Bands offered for a Unisoc modem, only as the phone tells them: LTE from the modem's FDD list, the bands it
+     * reported open, those now on and those this phone has been on, as far as its words name them; NR as it lists them.
+     */
     private fun unisocHardware(way: Way, modem: UnisocBands.State): Map<BandFamily, Set<Int>> = buildMap {
-        put(BandFamily.LTE, ((unisocOpen(way) ?: EVERY_LTE).filter { it in modem.lteNameable } + modem.lte).toSet())
+        unisocLte(unisocOpen(way).orEmpty(), modem.lteHas.orEmpty(), modem.lte, seenBands.here(BandFamily.LTE), modem.lteNameable)
+            .takeIf { it.isNotEmpty() }?.let { put(BandFamily.LTE, it) }
         (modem.nrHas.orEmpty() + modem.nr.orEmpty()).toSet().takeIf { it.isNotEmpty() }?.let { put(BandFamily.NR, it) }
     }
 
@@ -796,6 +798,7 @@ class ShizukuForcing internal constructor(
         Rat.NR -> BandFamily.NR
         Rat.WCDMA -> BandFamily.WCDMA
         Rat.GSM -> BandFamily.GSM
+        Rat.CDMA, Rat.EVDO -> BandFamily.CDMA
     }
 
     private fun ratOf(family: BandFamily): Rat = when (family) {
@@ -803,6 +806,7 @@ class ShizukuForcing internal constructor(
         BandFamily.NR, BandFamily.NR_SA, BandFamily.NR_NSA -> Rat.NR
         BandFamily.WCDMA -> Rat.WCDMA
         BandFamily.GSM -> Rat.GSM
+        BandFamily.CDMA -> Rat.CDMA
     }
 
     internal companion object {
@@ -831,17 +835,21 @@ class ShizukuForcing internal constructor(
         /** The first NR FR2 (mmWave) band. */
         private const val FR2_FIRST = 257
 
+        /** LTE bands offered on a Unisoc modem: every list the phone gave, within the bands its words can name. */
+        internal fun unisocLte(open: Collection<Int>, fdd: Collection<Int>, on: Collection<Int>, seen: Collection<Int>, nameable: Collection<Int>): Set<Int> =
+            (open + fdd + on + seen).filter { it in nameable }.toSortedSet()
+
         /**
-         * The modem vendor from the chip, board and radio software strings ([hints], lowercase). A Tensor Pixel with a
-         * MediaTek modem names it only in its radio software ("mtk-t900-release"), so MediaTek is checked before
-         * Google's and Samsung's own chips.
+         * The modem vendor: Unisoc when [unisoc] (the one detector, UnisocSource.likely), else from the chip, board and
+         * radio software strings ([hints], lowercase). A Tensor Pixel with a MediaTek modem names it only in its radio
+         * software ("mtk-t900-release"), so MediaTek is checked before Google's and Samsung's own chips.
          */
-        internal fun chipOf(hints: String): String = when {
+        internal fun chipOf(hints: String, unisoc: Boolean): String = when {
+            unisoc -> UNISOC
             listOf("qti", "qcom", "qualcomm").any { it in hints } -> QUALCOMM
             "mediatek" in hints || Regex("""\bmt\d{4}|\bmtk""").containsMatchIn(hints) -> MEDIATEK
             "google" in hints || Regex("""gs\d{3}|zuma|laguna|malibu""").containsMatchIn(hints) -> "Tensor"
             "samsung" in hints || "exynos" in hints || Regex("""s5e\d{4}|erd\d{4}""").containsMatchIn(hints) -> "Exynos"
-            listOf("unisoc", "spreadtrum", "sprd").any { it in hints } || Regex("""\bums\d{3}|\bsp\d{4}|\bsc\d{4}""").containsMatchIn(hints) -> UNISOC
             else -> "unknown"
         }
 

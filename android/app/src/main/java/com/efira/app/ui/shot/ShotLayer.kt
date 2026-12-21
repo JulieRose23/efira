@@ -59,6 +59,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import com.efira.app.ui.components.clearOfSides
 import com.efira.app.ui.components.pressTint
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -122,6 +123,7 @@ import com.efira.app.R
 import com.efira.app.ui.components.GlassBox
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
+import com.efira.app.ui.components.sideInsets
 import com.efira.app.ui.main.ICON
 import com.efira.app.ui.main.insetHighlight
 import com.efira.app.ui.modem.iconPaths
@@ -357,6 +359,7 @@ private fun ShotView(shutter: Shutter, shot: Shot, barTop: Dp, origin: Offset) {
         val wholeWidth = constraints.maxWidth
         val wholeHeight = constraints.maxHeight
         val statusTop = WindowInsets.statusBars.getTop(density).toFloat()
+        val sideLeft = sideInsets.getLeft(density, androidx.compose.ui.platform.LocalLayoutDirection.current).toFloat()
         val width = shot.width.toFloat()
         val screenHeight = shot.screen.height.toFloat()
         val longHeight = (shot.long?.height ?: shot.screen.height).toFloat()
@@ -380,7 +383,7 @@ private fun ShotView(shutter: Shutter, shot: Shot, barTop: Dp, origin: Offset) {
             val seen = if (shot.showsFull && long != null) min(longRows - home, screenHeight * LONG_THUMB) else min(rows, screenHeight)
             val tall = (seen + strip) * wide / width
             val bottom = screen.height - px(barTop) - px(16.dp)
-            val left = px(16.dp)
+            val left = sideLeft + px(16.dp)
             Rect(left, max(statusTop + px(8.dp), bottom - tall), left + wide, bottom)
         }
         // Fitted as the screen with its caption, so caption or full-page toggles move only the bottom edge.
@@ -880,7 +883,7 @@ private fun ShotView(shutter: Shutter, shot: Shot, barTop: Dp, origin: Offset) {
             place == Place.PREVIEW && !cropping,
             enter = fadeIn(tween(240, delayMillis = 80)) + scaleIn(spring(dampingRatio = 0.85f, stiffness = 360f), initialScale = 0.6f),
             exit = fadeOut(tween(160)) + scaleOut(tween(200), targetScale = 0.6f),
-            modifier = Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars).padding(top = 12.dp, end = 16.dp),
+            modifier = Modifier.align(Alignment.TopEnd).clearOfSides().windowInsetsPadding(WindowInsets.statusBars).padding(top = 12.dp, end = 16.dp),
         ) {
             GlassBox(colors.glassPanel, CircleShape, Modifier.insetHighlight(colors.isDark, null), shadow = 12.dp) {
                 Box(Modifier.padding(2.dp)) { RoundButton(R.drawable.ic_close, stringResource(R.string.shot_close), colors.foreground) { close() } }
@@ -984,14 +987,16 @@ private fun DrawScope.drawShot(
         val a = max(row, start)
         val b = min(next, end)
         if (b > a) {
-            val src = (a - row).toInt().coerceIn(0, tile.height - 1)
-            val count = (b - a).roundToInt().coerceIn(1, tile.height - src)
+            val src = (a - row).roundToInt().coerceIn(0, tile.height - 1)
+            val srcEnd = (b - row).roundToInt().coerceIn(src + 1, tile.height)
+            val top = ((a - start) * scale).roundToInt()
+            val bottom = ((b - start) * scale).roundToInt()
             drawImage(
                 tile,
                 srcOffset = IntOffset(0, src),
-                srcSize = IntSize(tile.width, count),
-                dstOffset = IntOffset(0, ((a - start) * scale).roundToInt()),
-                dstSize = IntSize(wide, (count * scale).roundToInt().coerceAtLeast(1)),
+                srcSize = IntSize(tile.width, srcEnd - src),
+                dstOffset = IntOffset(0, top),
+                dstSize = IntSize(wide, (bottom - top).coerceAtLeast(1)),
                 alpha = alpha,
                 filterQuality = FilterQuality.Medium,
             )

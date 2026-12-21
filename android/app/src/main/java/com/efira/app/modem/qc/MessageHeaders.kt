@@ -23,8 +23,10 @@ object MessageHeaders {
             message.log != L3.UMTS_NAS_LOG && SdmRaw.isSignal(message.log) -> SdmDecode.header(message, head)
             message.log == L3.LTE_RRC -> lteRrc(message, head)
             message.log == L3.NR_RRC -> nrRrc(message, head)
-            message.log in L3.LTE_ESM_IN..L3.LTE_ESM_OUT || message.log in L3.LTE_EMM_IN..L3.LTE_EMM_OUT -> lteNas(message, head)
-            message.log in L3.NR_SM_IN..L3.NR_SM_OUT || message.log in L3.NR_MM_IN..L3.NR_MM_OUT -> nrNas(message, head)
+            message.log in L3.LTE_ESM_PROT_IN..L3.LTE_ESM_OUT || message.log in L3.LTE_EMM_PROT_IN..L3.LTE_EMM_OUT -> lteNas(message, head)
+            message.log in L3.NR_SM_IN..L3.NR_SM_OUT || message.log in L3.NR_MM_PROT_IN..L3.NR_MM_OUT -> nrNas(message, head)
+            message.log in setOf(L3.EVDO_SIG_FWD, L3.EVDO_SIG_REV, L3.EVDO_SIG_CTRL, L3.EVDO_SIG_ACCESS, L3.EVDO_SIG_TRAFFIC) -> evdo(message, head)
+            message.log == L3.CGPS_REP_SVR_TX || message.log == L3.CGPS_REP_SVR_RX -> cgps(message, head)
             else -> null
         }
     }
@@ -52,6 +54,9 @@ object MessageHeaders {
         L3Layer.LTE_EMM -> "LTE NAS EMM Message"
         L3Layer.LTE_ESM -> "LTE NAS ESM Message"
         L3Layer.NR_MM, L3Layer.NR_SM -> "NR NAS Message"
+        L3Layer.LPP -> "LPP Message"
+        L3Layer.ULP -> "SUPL ULP PDU"
+        L3Layer.PC5_RRC -> "PC5 Sidelink RRC"
         else -> "${message.layer.label} Message"
     }
 
@@ -126,19 +131,70 @@ object MessageHeaders {
         ))
     }
 
-    /** 0xB0E2, 0xB0E3, 0xB0EC, 0xB0ED: log version, then the modem's TS 24.301 release, a byte per number. */
+    /** 0xB0E0–0xB0E3, 0xB0EA–0xB0ED: log version, then the modem's TS 24.301 release, a byte per number. */
     private fun lteNas(message: L3Message, b: ByteArray): AsnNode? {
         if (b.size < 4) return null
-        val protocol = if (message.log == L3.LTE_ESM_IN || message.log == L3.LTE_ESM_OUT) "ESM" else "EMM"
-        val way = if (message.log == L3.LTE_ESM_OUT || message.log == L3.LTE_EMM_OUT) "outgoing" else "incoming"
-        return AsnNode("LTE NAS $protocol plain OTA $way msg", null, listOf(field("Version", u8(b, 0)), field("Release Version", "${u8(b, 1)}.${u8(b, 2)}.${u8(b, 3)}")))
+        val isEsm = message.log in L3.LTE_ESM_PROT_IN..L3.LTE_ESM_OUT
+        val protected = message.log == L3.LTE_ESM_PROT_IN || message.log == L3.LTE_ESM_PROT_OUT ||
+            message.log == L3.LTE_EMM_PROT_IN || message.log == L3.LTE_EMM_PROT_OUT
+        val protocol = if (isEsm) "ESM" else "EMM"
+        val kind = if (protected) "protected" else "plain"
+        val way = if (message.log == L3.LTE_ESM_PROT_OUT || message.log == L3.LTE_ESM_OUT ||
+            message.log == L3.LTE_EMM_PROT_OUT || message.log == L3.LTE_EMM_OUT
+        ) "outgoing" else "incoming"
+        return AsnNode("LTE NAS $protocol $kind OTA $way msg", null, listOf(field("Version", u8(b, 0)), field("Release Version", "${u8(b, 1)}.${u8(b, 2)}.${u8(b, 3)}")))
     }
 
-    /** 0xB800, 0xB801, 0xB80A, 0xB80B: log version (32 bits), then the modem's TS 24.501 release, a byte per number. */
+    private fun evdo(message: L3Message, b: ByteArray): AsnNode? {
+        if (b.size < com.efira.app.modem.asn1.EvdoTree.ICD_HEADER_SIZE) return null
+        val flags = u8(b, 7)
+        return AsnNode(
+            "1xEV Signaling Header", null,
+            listOf(
+                field("Band Class", u8(b, 0)),
+                field("Channel", u16(b, 1)),
+                field("Pilot PN", u16(b, 3)),
+                field("HSTR", u16(b, 5)),
+                field("Reliable", (flags and 1) != 0),
+                field("Fragmented", (flags and 2) != 0),
+                field("App Subtype", (flags shr 5) and 7),
+                field("SeqNo", u8(b, 8)),
+                field("AckSeqNo", u8(b, 9)),
+                field("Sync/CC Flag", u8(b, 10)),
+                field("length", message.pdu.size),
+            ),
+        )
+    }
+
+    private fun cgps(message: L3Message, b: ByteArray): AsnNode? {
+        val dir = if (message.log == L3.CGPS_REP_SVR_TX) "TX (UL)" else "RX (DL)"
+        val fields = when {
+            b.size == 16 -> listOf(
+                field("Direction", dir),
+                field("Version", u32(b, 0)),
+                field("Link Type", u32(b, 4)),
+                field("Session ID", "0x%08x".format(u32(b, 8))),
+                field("length", message.pdu.size),
+            )
+            b.size == 4 -> listOf(
+                field("Direction", dir),
+                field("Sub-ID", u8(b, 0)),
+                field("Source", u8(b, 1)),
+                field("length", message.pdu.size),
+            )
+            else -> return null
+        }
+        return AsnNode("CGPS Report Server $dir", null, fields)
+    }
+
+    /** 0xB800, 0xB801, 0xB808–0xB80B: log version (32 bits), then the modem's TS 24.501 release, a byte per number. */
     private fun nrNas(message: L3Message, b: ByteArray): AsnNode? {
         if (b.size < L3.NR_NAS_HEAD) return null
-        val protocol = if (message.log == L3.NR_SM_IN || message.log == L3.NR_SM_OUT) "SM5G" else "MM5G"
-        val way = if (message.log == L3.NR_SM_OUT || message.log == L3.NR_MM_OUT) "Outgoing" else "Incoming"
-        return AsnNode("NR5G NAS $protocol Plain OTA $way Msg", null, listOf(field("Version", u32(b, 0)), field("Release Version", "${u8(b, 4)}.${u8(b, 5)}.${u8(b, 6)}")))
+        val isSm = message.log == L3.NR_SM_IN || message.log == L3.NR_SM_OUT
+        val protected = message.log == L3.NR_MM_PROT_IN || message.log == L3.NR_MM_PROT_OUT
+        val protocol = if (isSm) "SM5G" else "MM5G"
+        val kind = if (protected) "Protected" else "Plain"
+        val way = if (message.log == L3.NR_SM_OUT || message.log == L3.NR_MM_PROT_OUT || message.log == L3.NR_MM_OUT) "Outgoing" else "Incoming"
+        return AsnNode("NR5G NAS $protocol $kind OTA $way Msg", null, listOf(field("Version", u32(b, 0)), field("Release Version", "${u8(b, 4)}.${u8(b, 5)}.${u8(b, 6)}")))
     }
 }

@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -56,6 +57,10 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
     /** Progress of a log being loaded, 0…1; null when none is. */
     val loading: StateFlow<Float?> get() = progress
     private val progress = MutableStateFlow<Float?>(null)
+
+    /** True while the log being loaded is first made of a raw modem log ([loading] is that step's then). */
+    val loadingRaw: StateFlow<Boolean> get() = making
+    private val making = MutableStateFlow(false)
     private var loader: Job? = null
     private var player: Job? = null
 
@@ -135,8 +140,17 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
         stop()
         loader?.cancel()
         progress.value = null
+        making.value = false
         trimmed.value = null
         held.value = null
+    }
+
+    /** Stops loading a log (a raw one being made a log stops at once, leaving nothing); what was open stays. */
+    fun stopLoading() {
+        loader?.cancel()
+        loader = null
+        progress.value = null
+        making.value = false
     }
 
     /**
@@ -212,10 +226,16 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
     fun open(file: File, onFailure: (Exception) -> Unit, trim: Boolean = false) = load(onFailure, trim) { file }
 
     /**
-     * Opens a log shared from another app (a messenger, a file manager…): [copy] brings it onto the app's storage, then
-     * it opens as in [open]. [sent] signals the UI to open it.
+     * Opens what [copy] brings onto the app's storage (picked files): a log as it is, or one made of raw modem logs,
+     * which reports its progress to the function it is given ([loadingRaw]). Interrupted when the loading stops.
      */
-    fun openSent(onFailure: (Exception) -> Unit, copy: () -> File) {
+    fun openImported(onFailure: (Exception) -> Unit, copy: ((Float) -> Unit) -> File) = load(onFailure, file = copy)
+
+    /**
+     * Opens a log shared from another app (a messenger, a file manager…): [copy] brings it onto the app's storage, then
+     * it opens as in [openImported]. [sent] signals the UI to open it.
+     */
+    fun openSent(onFailure: (Exception) -> Unit, copy: ((Float) -> Unit) -> File) {
         sentLog.value = true
         load(onFailure, file = copy)
     }
@@ -228,14 +248,23 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
         sentLog.value = false
     }
 
-    private fun load(onFailure: (Exception) -> Unit, trim: Boolean = false, file: () -> File) {
+    private fun load(onFailure: (Exception) -> Unit, trim: Boolean = false, file: ((Float) -> Unit) -> File) {
         stop()
         loader?.cancel()
         trimmed.value = null
         progress.value = 0f
+        making.value = false
         loader = scope.launch {
             try {
-                val log = withContext(Dispatchers.IO) { file() }
+                // Interruptible: a raw log being made a log stops with the loading.
+                val log = runInterruptible(Dispatchers.IO) {
+                    file { share ->
+                        making.value = true
+                        progress.value = share
+                    }
+                }
+                making.value = false
+                progress.value = 0f
                 // One log in memory at a time: an 8-hour log is ~150 MB of heap, against limits from 192 MB.
                 held.update { cursor -> cursor?.takeIf { it.log == null } }
                 val session = withContext(Dispatchers.IO) {
@@ -246,9 +275,13 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
                 if (trim) startTrim()
             } catch (failure: Exception) {
                 if (failure is kotlinx.coroutines.CancellationException) throw failure
+                // Stopped ([stopLoading], another log opened): a raw log stopped while being made fails, and that is
+                // no failure to tell.
+                if (!isActive) return@launch
                 onFailure(failure)
             } finally {
                 progress.value = null
+                making.value = false
             }
         }
     }

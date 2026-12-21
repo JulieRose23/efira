@@ -28,9 +28,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
 import com.efira.app.modem.ModemMonitor
+import com.efira.app.modem.qc.ActiveLimit
 import com.efira.app.modem.qc.ImsStatus
 import com.efira.app.modem.sec.ShannonModemInfo
 import com.efira.app.ui.components.pressable
+import com.efira.app.ui.filters.Reveal
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 import java.util.Locale
@@ -47,6 +49,7 @@ internal fun ColumnScope.ShannonModemPart(modem: ModemMonitor, visible: Boolean,
     var error by remember { mutableStateOf<String?>(null) }
     var all by remember { mutableStateOf(false) }
     var ims by remember { mutableStateOf<List<Pair<Int, ImsStatus?>>?>(null) }
+    var limits by remember { mutableStateOf<List<ActiveLimit>>(emptyList()) }
     LaunchedEffect(visible, refresh) {
         if (!visible) return@LaunchedEffect
         error = null
@@ -54,6 +57,11 @@ internal fun ColumnScope.ShannonModemPart(modem: ModemMonitor, visible: Boolean,
     }
     LaunchedEffect(visible, refresh) {
         if (visible) ims = modem.shannonIms()
+    }
+    LaunchedEffect(visible, refresh) {
+        if (visible && com.efira.app.modem.sec.ShannonNv.pixel) {
+            limits = runCatching { modem.shannonLimits() }.getOrDefault(emptyList())
+        }
     }
     Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
         if (!com.efira.app.modem.sec.ShannonNv.pixel) {
@@ -121,6 +129,15 @@ internal fun ColumnScope.ShannonModemPart(modem: ModemMonitor, visible: Boolean,
                         }
                     }
                 }
+            }
+        }
+        Reveal(limits.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                ActiveLimitsSection(
+                    limits = limits,
+                    titleRes = R.string.shannon_active_limits_title,
+                    hintRes = R.string.shannon_active_limits_hint,
+                )
             }
         }
         Spacer(Modifier.height(16.dp))

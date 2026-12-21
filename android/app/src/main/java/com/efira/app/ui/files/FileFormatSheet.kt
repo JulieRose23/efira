@@ -37,6 +37,9 @@ private val COLUMNS = listOf(
     FormatColumn("mcc, mnc", true, R.string.files_format_col_network),
     FormatColumn("lat, lon", true, R.string.files_format_col_place),
     FormatColumn("site", false, R.string.files_format_col_site),
+    FormatColumn("operator", false, R.string.files_format_col_operator),
+    FormatColumn("address", false, R.string.files_format_col_address),
+    FormatColumn("description", false, R.string.files_format_col_description),
     FormatColumn("area", false, R.string.files_format_col_area),
     FormatColumn("node", false, R.string.files_format_col_node),
     FormatColumn("cell", false, R.string.files_format_col_cell),
@@ -47,6 +50,7 @@ private val COLUMNS = listOf(
     FormatColumn("azimuth", false, R.string.files_format_col_azimuth),
     FormatColumn("name", false, R.string.files_format_col_name),
     FormatColumn("gnb_bits", false, R.string.files_format_col_gnb_bits),
+    FormatColumn("accuracy", false, R.string.files_format_col_accuracy),
 )
 
 /** The template's rows without comments. */
@@ -72,6 +76,7 @@ fun FileFormatSheet(visible: Boolean, onDismiss: () -> Unit, onTemplate: () -> U
             SettingsGroup(stringResource(R.string.files_format_columns)) {
                 for (column in COLUMNS) ColumnHelp(column)
             }
+            Note(stringResource(R.string.files_format_looks))
             Note(stringResource(R.string.files_format_modem))
             Note(stringResource(R.string.files_format_aliases))
             Spacer(Modifier.height(20.dp))

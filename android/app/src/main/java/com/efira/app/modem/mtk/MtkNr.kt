@@ -1,25 +1,31 @@
 package com.efira.app.modem.mtk
 
+import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_RRC_STATE
 import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_SERVING
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_CONFIG
+import com.efira.app.modem.mtk.MtkIcdLayouts.NR_CSIRS
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_DCI
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_DRX
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_HEADROOM
-import com.efira.app.modem.mtk.MtkIcdLayouts.NR_MAC_DL
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_LTE_CELLS
+import com.efira.app.modem.mtk.MtkIcdLayouts.NR_MAC_DL
+import com.efira.app.modem.mtk.MtkIcdLayouts.NR_MAC_TA
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_MAC_UL
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_NEIGHBOUR
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_PDCP_DL
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_PDCP_UL
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_PUCCH
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_PUSCH
+import com.efira.app.modem.mtk.MtkIcdLayouts.NR_PUSCH_STATS
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_RLC_DL
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_RLC_UL
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_RRC_STATE
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_RSSI
+import com.efira.app.modem.mtk.MtkIcdLayouts.NR_SCG_FAILURE
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_SERVING_EVENT
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_SRS
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_SSB_RX
+import com.efira.app.modem.mtk.MtkIcdLayouts.NR_SYNC_BEAM
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_TIMING
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_TRS_RX
 import com.efira.app.modem.mtk.MtkNrLayouts.CSI
@@ -53,7 +59,7 @@ import kotlin.math.abs
 object MtkNr {
     /** The logcodes read, for the helper's {"cmd":"records","codes":[…]}. */
     val CODES = listOf(
-        SERVING, UL, PDSCH, CSI, DCI, NR_NEIGHBOUR, NR_PUSCH, NR_DCI, NR_CONFIG, NR_PUCCH, NR_SRS, NR_RSSI, NR_SSB_RX, NR_TRS_RX,
+        SERVING, UL, PDSCH, CSI, DCI, NR_NEIGHBOUR, NR_PUSCH, NR_PUSCH_STATS, NR_DCI, NR_CONFIG, NR_PUCCH, NR_SRS, NR_CSIRS, NR_RSSI, NR_SSB_RX, NR_TRS_RX, NR_SYNC_BEAM,
         NR_MAC_DL, NR_MAC_UL, NR_RLC_DL, NR_RLC_UL, NR_PDCP_DL, NR_PDCP_UL,
         NR_LTE_CELLS,
     ) + MtkDebug.CODES
@@ -340,10 +346,13 @@ object MtkNr {
             // Carrier centre in 5 kHz steps; trusted only within 50 MHz (half a carrier) of the cell's SSB.
             fun middle(name: String): Long? = m[p + name]?.let { it * 5 }?.takeIf { it > 0 }
             val down = middle("DL Center Frequency")?.takeIf { abs(it / 1000.0 - nrArfcnMhz(channel.toInt())) <= 50 }
+            // The carrier bandwidth where the version has it, else the active BWP's. A carrier is never narrower than its
+            // BWP: a Dimensity 1050 leaves the carrier's 0 (5 MHz) beside a 100 MHz BWP of 273 RBs.
+            val activePart = m["$part Bandwidth"]?.toInt()?.let(BANDWIDTHS::getOrNull)
+            val whole = m["DL Carrier Bandwidth"]?.takeIf { carrier == 0 }?.toInt()?.let(BANDWIDTHS::getOrNull)
             return Config(
                 carrier, cell, channel, m[band]?.toInt()?.takeIf { it in 1..512 },
-                // The carrier bandwidth where the version has it, else the active BWP's.
-                (m["DL Carrier Bandwidth"]?.takeIf { carrier == 0 } ?: m["$part Bandwidth"])?.toInt()?.let(BANDWIDTHS::getOrNull),
+                whole?.takeIf { activePart == null || it >= activePart } ?: activePart,
                 m["$part SCS"]?.let(SCS::get), m[p + "Max Rank"]?.toInt()?.takeIf { it in 0..7 }?.plus(1),
                 m[p + "UL Max Rank"]?.toInt()?.takeIf { it in 0..3 }?.plus(1), down?.let(::arfcnOf), down?.let { middle("UL Center Frequency") }?.let(::arfcnOf),
                 m["$part Id"]?.toInt()?.takeIf { it in 0..4 },
@@ -351,6 +360,23 @@ object MtkNr {
         }
         return listOfNotNull(one(r.once, 0, "", "Physical Cell ID", "DL NARFCN", "DL Frequency Band", "DL BWP")) +
             r.records.mapNotNull { m -> one(m, m["S Cell Index"]?.toInt()?.takeIf { it in 1..15 } ?: return@mapNotNull null, "S ", "S PCI", "S NARFCN", "S Band", "S BWP") }
+    }
+
+    /** "NL1 PUSCH Stats" of a carrier (0x9037 v1–v7): power and cell identity fallback. */
+    class PuschStats(val carrier: Int, val pci: Int?, val arfcn: Long?, val band: Int?, val power: Double?)
+
+    fun puschStats(body: ByteArray): PuschStats? {
+        val r = read(NR_PUSCH_STATS, body) ?: return null
+        val o = r.once
+        val s = r.signedOnce
+        val carrier = o["Cell Index"]?.toInt() ?: return null
+        return PuschStats(
+            carrier = carrier,
+            pci = o["Physical Cell ID"]?.toInt()?.takeIf { it in 0..1007 },
+            arfcn = o["NARFCN"]?.takeIf { it in 1..3279165 },
+            band = o["Band"]?.toInt()?.takeIf { it in 1..512 },
+            power = s["Avg Configure Power"]?.toInt()?.takeIf { it in -70..33 && it != 0 }?.toDouble(),
+        )
     }
 
     /**
@@ -365,6 +391,27 @@ object MtkNr {
             val dbm = list.mapNotNull { one -> one[name]?.toInt()?.takeIf { it in -70..33 } }
             if (dbm.isEmpty()) null else carrier to dbm.average()
         }.toMap()
+    }
+
+    /** "NL1 Serving Cell CSIRS Measurement" (0x9016 v1–v5): PCell CSI-RS RSRP (dBm) and SINR (dB). */
+    class CsiRs(val rsrp: Double?, val sinr: Double?)
+
+    fun csiRs(body: ByteArray): CsiRs? {
+        val s = read(NR_CSIRS, body)?.signedOnce ?: return null
+        val rsrp = s["RSRP"]?.toInt()?.takeIf { it in -150..-20 }?.toDouble()
+        val sinr = s["SINR"]?.toInt()?.takeIf { it in -20..40 }?.toDouble()
+        return if (rsrp == null && sinr == null) null else CsiRs(rsrp, sinr)
+    }
+
+    /** "NL1 Sync Serving Beam Measurement" (0x9033 v1–v5): strongest measured beam RSRP (dBm) and SNR (dB) per carrier. */
+    class SyncBeam(val carrier: Int, val rsrp: Double?, val snr: Double?)
+
+    fun syncBeam(body: ByteArray): SyncBeam? {
+        val r = read(NR_SYNC_BEAM, body) ?: return null
+        val carrier = r.once["Carrier index"]?.toInt() ?: 0
+        val rsrp = r.signedRecords.mapNotNull { it["RSRP average"]?.toInt()?.takeIf { v -> v in -150..-20 }?.toDouble() }.maxOrNull()
+        val snr = r.signedRecords.mapNotNull { it["SNR average"]?.toInt()?.takeIf { v -> v in -20..40 }?.toDouble() }.maxOrNull()
+        return if (rsrp == null && snr == null) null else SyncBeam(carrier, rsrp, snr)
     }
 
     /** Per-antenna levels of a carrier: its SSB ("NL1 Sync SSB Measurement") or tracking signal ("… TRS …"). */
@@ -523,6 +570,10 @@ object MtkNr {
         var rrc: String? = null
             private set
 
+        /** LTE's RRC state in words, as other modems' are; null before the first event and where LTE has none. */
+        var lteRrc: String? = null
+            private set
+
         /** Last SA serving cell from RRC ([NrIdentity], master group); null before one. */
         var nrCell: NrIdentity? = null
             private set
@@ -536,8 +587,15 @@ object MtkNr {
         /** NR-DC's PSCell: the secondary group's SpCell while the RRC state says NR-DC; null otherwise. */
         val nrdcCell: NrIdentity? get() = scgCell?.takeIf { nrdc }
 
+        /** When the modem last reported an SCG failure (0x960F), ms. */
+        var scgFailedAt: Long = 0L
+            private set
+
         /** Timing advance per TAG in 1/30.72 µs (N_TA in T_s); group 0 is the PCell's. */
         private val advance = HashMap<Int, Long>()
+
+        /** Relative MAC CE TA steps (TS 38.213 §4.2: T_A - 31) on MCG TAG 0 when L1 timing updates (0x9506) are absent. */
+        private var macTaDelta = 0
 
         /** Power headroom per UL carrier, dB, with its time. */
         private val headroom = HashMap<Int, Pair<Int, Long>>()
@@ -546,6 +604,14 @@ object MtkNr {
 
         /** DRX as [MtkDebug.Drx.json]; null if none. */
         fun drx(now: Long): JSONObject? = drx.json(now)
+
+        /** Clears accumulated MAC CE timing advance steps (e.g. after a fresh RAR timing advance). */
+        fun resetMacTaDelta() {
+            macTaDelta = 0
+        }
+
+        /** Accumulated MAC CE timing advance delta on MCG TAG 0 (for RACH-seeded TA fallback). */
+        fun macTaDelta(): Int = macTaDelta
 
         /** Takes an event [body] (from its version byte) received at [at], with modem clock [clock]. */
         fun on(code: Int, body: ByteArray, at: Long, clock: Long? = null) {
@@ -558,9 +624,25 @@ object MtkNr {
                         headroom.clear()
                         drx.clear()
                     }
-                    if (rrc == null || rrc == IDLE) advance.clear()
+                    if (rrc == null || rrc == IDLE) {
+                        advance.clear()
+                        macTaDelta = 0
+                    }
                 }
-                NR_TIMING -> r.once["TAG ID"]?.toInt()?.let { tag -> r.once["NTA"]?.takeIf { it in 0..100_000 }?.let { advance[tag] = it } }
+                LTE_RRC_STATE -> r.once["RRC State"]?.toInt()?.let { if (it != LTE_LEAVING) lteRrc = LTE_RRC_STATES[it] }
+                NR_TIMING -> r.once["TAG ID"]?.toInt()?.let { tag ->
+                    r.once["NTA"]?.takeIf { it in 0..100_000 }?.let {
+                        advance[tag] = it
+                        if (tag == 0) macTaDelta = 0
+                    }
+                }
+                NR_MAC_TA -> {
+                    // Relative MAC TA Command CE (6-bit T_A in 0..63; delta = T_A - 31) for MCG TAG 0.
+                    val cg = r.once["Cell group ID"]?.toInt() ?: 0
+                    val tag = r.once["TAG ID"]?.toInt() ?: 0
+                    val ta = r.once["Timing Advance"]?.toInt()?.takeIf { it in 0..63 }
+                    if (cg == 0 && tag == 0 && ta != null) macTaDelta += ta - 31
+                }
                 NR_DRX -> drx.on(r.once, at, clock)
                 NR_HEADROOM -> r.signedOnce["TX power headroom"]?.toInt()?.takeIf { it in -40..60 }?.let { headroom[r.once["UL Cc Index"]?.toInt() ?: 0] = it to at }
                 // "No cell" reports are skipped for the master group, as for LTE (MtkLte.identityOf); for the secondary
@@ -568,6 +650,11 @@ object MtkNr {
                 NR_SERVING_EVENT -> nrIdentity(body)?.let { told ->
                     if (told.group == 1) scgCell = told.takeIf { it.arfcn != null }
                     else if (told.arfcn != null) nrCell = told
+                }
+                NR_SCG_FAILURE -> (r.once["SCG Failure Cause"] ?: r.once["SCG Failure Type"])?.let {
+                    scgFailedAt = at
+                    scgCell = null
+                    nrdc = false
                 }
             }
         }
@@ -580,7 +667,7 @@ object MtkNr {
 
         companion object {
             /** Events handled by [on]. */
-            val CODES = listOf(NR_RRC_STATE, NR_TIMING, NR_HEADROOM, NR_DRX, NR_SERVING_EVENT)
+            val CODES = listOf(NR_RRC_STATE, NR_TIMING, NR_MAC_TA, NR_HEADROOM, NR_DRX, NR_SERVING_EVENT, NR_SCG_FAILURE, LTE_RRC_STATE)
             private const val HEADROOM_FRESH_MS = 5_000L
             private const val IDLE = "IDLE"
             private const val CONNECTED = "CONNECTED"
@@ -596,6 +683,13 @@ object MtkNr {
             )
             private const val NRDC_ADDED = 11
             private const val NRDC_SUSPENDED = 12
+
+            /**
+             * LTE's: 0 no state, 1 camped with limited service, 2 camped, 3–5 a connection set up, up, being released,
+             * 6 leaving for another technology (the state before it stays), 7 coming from one.
+             */
+            private val LTE_RRC_STATES = mapOf(1 to "Idle Not Camped", 2 to "Idle Camped", 3 to "Connecting", 4 to "Connected", 5 to "Closing", 7 to "IRAT To LTE Started")
+            private const val LTE_LEAVING = 6
         }
     }
 
@@ -701,9 +795,16 @@ object MtkNr {
          * (SA cells measured up to the move to LTE linger a second by their rhythm and are no leg), and after [ended],
          * when signalling last ended the leg (ms; null: never).
          */
-        fun leg(ended: Long? = null): Set<Cell> = times.filterTo(HashMap()) { (cell, at) ->
-            cell.code == SERVING && at.first() >= lteSince && (ended == null || at.first() > ended) && measuring(at.map { now - it })
-        }.keys
+        fun leg(ended: Long? = null): Set<Cell> {
+            val active = times.filter { (cell, at) ->
+                cell.code == SERVING && at.first() >= lteSince && (ended == null || at.first() > ended) && measuring(at.map { now - it })
+            }
+            // One cell per carrier index: right after a PSCell or SCell change, the old cell lingers in its hold window
+            // beside the new one.
+            return active.entries.groupBy { it.key.carrier }.flatMapTo(LinkedHashSet()) { (carrier, entries) ->
+                if (carrier < 0) entries.map { it.key } else listOf(entries.maxBy { it.value.first() }.key)
+            }
+        }
 
         companion object {
             /** Measurements kept per cell to find its rhythm. */
@@ -730,10 +831,13 @@ object MtkNr {
         val ul = HashMap<Int, Ul>()
         val serving = LinkedHashMap<Pair<Int, Long>, Serving>()
         val puschPower = powers(fresh, NR_PUSCH, listOf("Transmitted Power", "Power Sum", "Power"))
+        val puschStats = HashMap<Int, PuschStats>()
         val pucch = powers(fresh, NR_PUCCH, listOf("Transmitted Power", "Power"))
         val srs = powers(fresh, NR_SRS, listOf("SRS real power", "SRS TX pwer"))
         val ssb = HashMap<Int, Antennas>()
         val trs = HashMap<Int, Antennas>()
+        var csiRs: CsiRs? = null
+        val syncBeams = HashMap<Int, SyncBeam>()
         val periods = HashMap<Pair<Int, Int>, Record>()
         val seconds = HashMap<Pair<Int, Int>, Double>()
         val down = HashMap<Int, ArrayList<Grant>>()
@@ -746,6 +850,8 @@ object MtkNr {
         for (r in fresh) when (r.code) {
             NR_SSB_RX -> antennas(r.code, r.body)?.let { ssb[it.carrier] = it }
             NR_TRS_RX -> antennas(r.code, r.body)?.let { trs[it.carrier] = it }
+            NR_CSIRS -> csiRs(r.body)?.let { csiRs = it }
+            NR_SYNC_BEAM -> syncBeam(r.body)?.let { syncBeams[it.carrier] = it }
             NR_DCI -> grants(r.body)?.let { g ->
                 g.pci?.let { named[g.carrier] = it }
                 down.getOrPut(g.carrier) { ArrayList() } += g.down
@@ -753,8 +859,12 @@ object MtkNr {
             }
             DCI -> dci(r.body)?.let { cells[it.carrier] = it }
             PDSCH -> pdsch(r.body)?.let { pdsch[it.carrier] = it; period(r, it.carrier, periods, seconds) }
-            CSI -> csi(r.body).forEach { csi[it.carrier] = it }
+            CSI -> csi(r.body).forEach { one ->
+                val prev = csi[one.carrier]
+                csi[one.carrier] = Csi(one.carrier, one.cqi ?: prev?.cqi, one.rank ?: prev?.rank)
+            }
             UL -> ul(r.body)?.let { ul[it.carrier] = it; period(r, it.carrier, periods, seconds) }
+            NR_PUSCH_STATS -> puschStats(r.body)?.let { puschStats[it.carrier] = it }
             SERVING -> serving(r.body)?.takeIf { s -> s.carrier == null || (s.carrier to (s.pci to s.arfcn)) !in stopped }?.let { serving[it.pci to it.arfcn] = it }
         }
         // An index now measured on another cell stays (SCell replaced); recent DCIs and rates alone don't keep one.
@@ -767,22 +877,24 @@ object MtkNr {
             val cell = cells[index]
             // The cell, in order: as the DCIs name it (DCI Info, else DCI Stats); the measurement for this carrier
             // index; the only cell measured.
-            val pciNamed = named[index] ?: cell?.pci
-            val measured = pciNamed?.let { p -> serving[p to (cell?.arfcn ?: -1L)] ?: serving.values.firstOrNull { it.pci == p && it.carrier == index } ?: serving.values.firstOrNull { it.pci == p } }
+            val ps = puschStats[index]
+            val pciNamed = named[index] ?: cell?.pci ?: ps?.pci
+            val measured = pciNamed?.let { p -> serving[p to (cell?.arfcn ?: ps?.arfcn ?: -1L)] ?: serving.values.firstOrNull { it.pci == p && it.carrier == index } ?: serving.values.firstOrNull { it.pci == p } }
                 ?: serving.values.firstOrNull { it.carrier == index }?.takeIf { pciNamed == null }
                 ?: serving.values.singleOrNull()?.takeIf { index == 0 && pciNamed == null }
             val set = settings.values.lastOrNull { c -> if (pciNamed != null) c.pci == pciNamed && (measured == null || c.arfcn == measured.arfcn) else measured?.let { c.pci == it.pci && c.arfcn == it.arfcn } ?: false }
             val pci = pciNamed ?: measured?.pci ?: continue
-            val arfcn = measured?.arfcn ?: cell?.arfcn ?: set?.arfcn ?: continue
+            val arfcn = measured?.arfcn ?: cell?.arfcn ?: set?.arfcn ?: ps?.arfcn ?: continue
             val o = JSONObject().put("cc", index).put("pcell", index == 0).put("pci", pci).put("arfcn", arfcn)
-            (measured?.band ?: set?.band)?.let { o.put("band", it) }
+            (measured?.band ?: set?.band ?: ps?.band)?.let { o.put("band", it) }
             (set?.scsKhz ?: measured?.scsKhz)?.let { o.put("scs", it) }
             set?.bandwidthMhz?.let { o.put("bw", it) }
             set?.maxLayers?.let { o.put("max_layers", it) }
             set?.bwp?.let { o.put("bwp", it) }
-            measured?.rsrp?.let { o.put("rsrp", it) }
+            val sb = syncBeams[index]
+            (measured?.rsrp ?: sb?.rsrp)?.let { o.put("rsrp", it) }
             measured?.rsrq?.let { o.put("rsrq", it) }
-            measured?.sinr?.let { o.put("sinr", it) }
+            (measured?.sinr ?: sb?.snr)?.let { o.put("sinr", it) }
             measured?.ssb?.let { o.put("ssb", it) }
             // The serving measurement has two receive chains; the SSB measurement has all four.
             val heardBy = ssb[index]?.takeIf { it.pci == pci && it.rsrp.any { v -> v != null } }
@@ -795,6 +907,10 @@ object MtkNr {
                 t.sinr.filterNotNull().maxOrNull()?.let { o.put("csinr", it) }
                 if (t.sinr.any { it != null }) o.put("csinr_rx", list(t.sinr))
                 t.rsrpMean?.let { o.put("csi_rsrp", it) }
+            }
+            if (index == 0) csiRs?.let { c ->
+                if (!o.has("csi_rsrp")) c.rsrp?.let { o.put("csi_rsrp", it) }
+                if (!o.has("csinr")) c.sinr?.let { o.put("csinr", it) }
             }
             set?.dlMiddle?.let { o.put("dl_arfcn", it) }
             set?.ulMiddle?.let { o.put("ul_arfcn", it) }
@@ -833,7 +949,7 @@ object MtkNr {
             }
             pucch[index]?.let { o.put("ul_pucch", it) }
             srs[index]?.let { o.put("ul_srs", it) }
-            puschPower[index]?.let { o.put("ul_pwr", it) }
+            (puschPower[index] ?: ps?.power)?.let { o.put("ul_pwr", it) }
             // UL mode: SISO if the network configured one layer, else SMSL or SMDL by the layers used.
             val layersUp = o.optDouble("ul_layers", 0.0)
             if (layersUp > 0) set?.ulMaxLayers?.let { most -> o.put("ul_tx_mode", if (most < 2) "SISO" else if (layersUp < 1.5) "SMSL" else "SMDL") }

@@ -125,6 +125,56 @@ static void send_ims(int rtp, uint16_t seq) {
     send_record(r, 20 + 12 + 40 + payload);
 }
 
+/* A tool command (record [q], 0x16): logged by its number; an injected NVRAM request (from and to module 7, SAP 4) is
+ * confirmed as the modem does, by a protocol-stack message in the log: a read (7759) by 7760 with the record, a write
+ * (7761, the record in the peer buffer) by 7762. LID 0xEF1D has two records of 23 bytes, byte 6 = 8, until written; any
+ * other LID is refused with code 9. */
+static struct { unsigned record; int written; uint8_t data[23]; } kept[2] = {{1, 0, {0}}, {2, 0, {0}}};
+
+static void confirm(unsigned msg, uint8_t access, uint32_t lid, unsigned record, int result, const uint8_t *data, int len) {
+    uint8_t r[256] = {0x15};
+    int local = msg == 7760 ? 20 : 16;
+    r[4] = 4; r[5] = 0; r[6] = 0xF8; r[7] = 4 ^ 0 ^ 0xF8;
+    w32(r + 8, 0x900B4F04);
+    w16(r + 12, 7); w16(r + 14, 7); w16(r + 16, 4); w16(r + 18, msg);
+    w32(r + 20, (uint32_t)local); w32(r + 24, data ? 8 + (uint32_t)len : 0);
+    uint8_t *l = r + 36;
+    l[0] = 1; w16(l + 2, (unsigned)local); l[4] = access; w32(l + 8, lid); w16(l + 12, record);
+    if (msg == 7760) { w16(l + 14, data ? (unsigned)len : 0); l[16] = (uint8_t)result; } else l[14] = (uint8_t)result;
+    int n = 36 + local;
+    if (data) {
+        uint8_t *p = r + n;
+        w16(p, (unsigned)len); p[2] = 1;
+        memcpy(p + 8, data, (size_t)len);
+        n += 8 + len;
+    }
+    send_record(r, n);
+}
+
+static void dhl_command(const uint8_t *q, int n) {
+    uint8_t command = q[5];
+    fprintf(stderr, "dhl %d\n", command);
+    if (command != 0x0E || n < 8 + 5 + 32 + 1 + 16 + 4) return;
+    const uint8_t *message = q + 8, *ilm = message + 5, *local = ilm + 32 + 1;
+    unsigned src = ilm[0] | ilm[1] << 8, dst = ilm[2] | ilm[3] << 8, sap = ilm[4] | ilm[5] << 8, msg = ilm[6] | ilm[7] << 8;
+    if (message[0] != 2 || src != 7 || dst != 7 || sap != 4 || (msg != 7759 && msg != 7761)) return;
+    uint32_t lid = r32(local + 8);
+    unsigned record = local[12] | local[13] << 8;
+    int slot = lid == 0xEF1D && record >= 1 && record <= 2 ? (int)record - 1 : -1;
+    if (slot >= 0 && !kept[slot].written) { memset(kept[slot].data, 0, sizeof kept[slot].data); kept[slot].data[6] = 8; kept[slot].written = 1; }
+    if (msg == 7759) {
+        confirm(7760, local[4], lid, record, slot >= 0 ? 0 : 9, slot >= 0 ? kept[slot].data : NULL, (int)sizeof kept[0].data);
+        return;
+    }
+    /* The record follows the local parameters as the peer buffer's block: u8 0, then its bytes (length at ILM 24). */
+    uint32_t len = r32(ilm + 24);
+    const uint8_t *data = local + 16 + 1;
+    int fits = slot >= 0 && len == sizeof kept[0].data && (int)(data - q) + (int)len <= n && r32(ilm + 20) == len && ilm[28] == 1;
+    if (fits) memcpy(kept[slot].data, data, len);
+    fprintf(stderr, "nvram write %x.%u %u bytes: %s\n", (unsigned)lid, record, (unsigned)len, fits ? "kept" : "refused");
+    confirm(7762, local[4], lid, record, fits ? 0 : 9, NULL, 0);
+}
+
 static void answer(uint8_t type, uint8_t seq, const uint8_t *body, int n) {
     uint8_t r[2048] = {0x12};
     r[5] = seq; r[6] = type;
@@ -170,6 +220,7 @@ static void *modem(void *unused) {
             int n = (int)r32(buf + pos + 4);
             if (len - pos < 16 + n) break;
             const uint8_t *q = buf + pos + 16 + 8;  /* past the 0x17 marker */
+            if (q[0] == 0x16) { dhl_command(q, n - 8); pos += 16 + n; continue; }
             uint8_t seq = q[5], type = q[6];
             uint8_t body[256] = {0};
             if (type == 1) { strcpy((char *)body, "MT6899 (made up)"); strcpy((char *)body + 64, "MOLY.NR17.TEST"); answer(2, seq, body, 0x96 - 20 + 4); }

@@ -39,6 +39,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
@@ -51,10 +52,17 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * The pager's dots and the page set they belong to (the one a long press reorders). [span] pages are on screen at once
- * (WideColumns), their dots all lit.
+ * The dots of [pages] and the page set they belong to (the one a long press reorders). [pager] has [paged] of them,
+ * [span] on screen at once (WideColumns); in columns the column at the left turns the rest on its own pager, [beside].
+ * The dots of the pages on screen are lit.
  */
-internal data class PageDots(val count: Int, val pager: PagerState, val set: PageSet, val source: SourceKind?, val l1: Boolean, val span: Int = 1)
+internal data class PageDots(
+    val pages: List<ModemPage>, val pager: PagerState, val paged: List<ModemPage>, val set: PageSet, val source: SourceKind?, val l1: Boolean,
+    val span: Int = 1, val beside: PagerState? = null,
+) {
+    /** The pager's pages; scrubbing the dots turns it alone. */
+    val count get() = paged.size
+}
 
 /** Extra touch area round the small dots. */
 internal val DOTS_TOUCH = 8.dp
@@ -62,6 +70,10 @@ internal val DOTS_TOUCH = 8.dp
 private val DOT = 6.dp
 
 private val DOT_STEP = 12.dp
+
+/** The capsule of [count] dots, without its touch area: its width in px, and its height. */
+internal fun Density.dotsWidthPx(count: Int): Int = (DOT_STEP * count - (DOT_STEP - DOT) + CAPSULE_X * 2).roundToPx()
+internal val DOTS_HEIGHT get() = DOT + CAPSULE_Y * 2
 
 /** Capsule padding round the dots, and how much it grows on each side while scrubbing. */
 private val CAPSULE_X = 9.dp
@@ -86,6 +98,9 @@ private val PagerState.at: Float get() = currentPage + currentPageOffsetFraction
 internal class DotScrub {
     var held by mutableStateOf(false)
         private set
+
+    /** Under the finger or landing: the highlight is the scrub's, not the pages on screen. */
+    val moving get() = !own.isNaN()
 
     /** While scrubbing or landing; NaN when the pager decides. */
     private var own by mutableFloatStateOf(Float.NaN)
@@ -167,8 +182,8 @@ internal fun PageDotsRow(dots: PageDots, modifier: Modifier, onLongPress: () -> 
             .then(com.efira.app.ui.shot.shotHidden())
             // The capsule grows round its centre into the touch padding, so neighbours don't move.
             .layout { measurable, _ ->
-                val width = (DOT_STEP * dots.count - (DOT_STEP - DOT) + CAPSULE_X * 2).roundToPx()
-                val height = (DOT + CAPSULE_Y * 2).roundToPx()
+                val width = dotsWidthPx(dots.pages.size)
+                val height = DOTS_HEIGHT.roundToPx()
                 val x = (GROWN_X * grown).roundToPx()
                 val y = (GROWN_Y * grown).roundToPx()
                 val placeable = measurable.measure(Constraints.fixed(width + x * 2, height + y * 2))
@@ -176,16 +191,36 @@ internal fun PageDotsRow(dots: PageDots, modifier: Modifier, onLongPress: () -> 
             }
             .glass(LocalGlass.current, CircleShape, colors.glassControl)
             .drawBehind {
-                val at = scrub.at(dots.pager.at)
-                val step = DOT_STEP.toPx()
-                val left = size.width / 2 - step * (dots.count - 1) / 2
-                for (index in 0 until dots.count) {
-                    // How much of the dot's page is on screen: the span from [at] covers it.
-                    val lit = minOf(index + 1f, at + dots.span) - maxOf(index.toFloat(), at)
-                    drawCircle(lerp(off, on, lit.coerceIn(0f, 1f)), DOT.toPx() / 2, Offset(left + step * index, size.height / 2))
+                val lit = FloatArray(dots.pages.size)
+                if (scrub.moving || !lightShown(lit, dots.pager, dots.pages)) {
+                    // Under the finger: the span from it covers the pager's pages.
+                    val at = scrub.at(dots.pager.at)
+                    for (index in dots.paged.indices) light(lit, dots.pages.indexOf(dots.paged[index]), minOf(index + 1f, at + dots.span) - maxOf(index.toFloat(), at))
                 }
+                dots.beside?.let { lightShown(lit, it, dots.pages) }
+                val step = DOT_STEP.toPx()
+                val left = size.width / 2 - step * (lit.size - 1) / 2
+                for (index in lit.indices) drawCircle(lerp(off, on, lit[index]), DOT.toPx() / 2, Offset(left + step * index, size.height / 2))
             },
     )
+}
+
+/**
+ * Lights in [lit] the dots of [pages] by how much of each is in [pager]'s view; false before its first layout. Read
+ * off the pages as laid out, by key: a page's index moves when the set changes, before these dots know.
+ */
+private fun lightShown(lit: FloatArray, pager: PagerState, pages: List<ModemPage>): Boolean {
+    val info = pager.layoutInfo
+    if (info.pageSize <= 0 || info.visiblePagesInfo.isEmpty()) return false
+    for (page in info.visiblePagesInfo) {
+        val seen = minOf(page.offset + info.pageSize, info.viewportEndOffset) - maxOf(page.offset, info.viewportStartOffset)
+        light(lit, pages.indexOf(page.key as? ModemPage ?: continue), seen / info.pageSize.toFloat())
+    }
+    return true
+}
+
+private fun light(lit: FloatArray, dot: Int, by: Float) {
+    if (dot >= 0) lit[dot] = maxOf(lit[dot], by.coerceIn(0f, 1f))
 }
 
 /**

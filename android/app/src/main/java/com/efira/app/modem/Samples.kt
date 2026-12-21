@@ -54,6 +54,12 @@ class Sample(
     val rxDifferences: List<Double?>? = null,
     /** GSM in a call: RxQual-sub from the SACCH report (0–7). */
     val rxQual: Double? = null,
+    /** LTE: the serving cell's timing advance, in its source's steps ([taStepM]). */
+    val ta: Int? = null,
+    /** The serving cell's band ([bandOf]): LTE and NR by number, UMTS by its band number, GSM by MHz (900, 1800). */
+    val band: Int? = null,
+    /** The EN-DC NR leg's band; null without a leg. */
+    val nrBand: Int? = null,
 )
 
 /**
@@ -67,8 +73,12 @@ internal fun Sample.pooled(pool: ValuePool) = Sample(
     mods = pool.of(mods), ulMods = pool.of(ulMods), ranks = pool.of(ranks),
     nrDown = pool.of(nrDown), nrUp = pool.of(nrUp), nrRsrp = pool.of(nrRsrp), nrSinr = pool.of(nrSinr),
     nrRsrq = pool.of(nrRsrq), nrRssi = pool.of(nrRssi), nrPusch = pool.of(nrPusch),
-    rat = rat, rxDifferences = pool.of(rxDifferences), rxQual = pool.of(rxQual),
+    rat = rat, rxDifferences = pool.of(rxDifferences), rxQual = pool.of(rxQual), ta = pool.of(ta),
+    band = pool.of(band), nrBand = pool.of(nrBand),
 )
+
+/** A cell's band: the modem's, else the one holding its channel ([RadioCell.bandName]). */
+private fun bandOf(cell: RadioCell): Int? = cell.band ?: cell.bandName?.drop(1)?.toIntOrNull()
 
 /** RSRP of a carrier on the second receive chain minus the first; null without both. */
 internal fun rxDifference(carrier: DiagCarrier): Double? {
@@ -106,8 +116,22 @@ internal fun sampleOf(at: Long, sim: SimRadio): Sample? {
         return Sample(
             at = at, cellId = cell.cellId, rsrp = cell.rsrp, rsrq = cell.rsrq, sinr = cell.sinr, rssi = cell.rssi,
             s1Rsrp = scell?.rsrp, s1Sinr = scell?.sinr, s1Rssi = scell?.rssi,
-            pusch = pcell?.ulPower, down = diag?.totalMbps, up = diag?.totalUlMbps, rbs = pcell?.rbs,
-            mods = pcell?.mods, ulMods = pcell?.ulMods, ranks = null, rat = Rat.NR,
+            pusch = pcell?.ulPower, down = diag?.takeIf { it.ratesMeasured }?.totalMbps, up = diag?.takeIf { it.ratesMeasured }?.totalUlMbps, rbs = pcell?.rbs,
+            mods = pcell?.mods, ulMods = pcell?.ulMods, ranks = null, rat = Rat.NR, band = bandOf(cell),
+        )
+    }
+    if (cell.rat == Rat.WCDMA) {
+        val wcdma = diag?.wcdma
+        val dlMods = wcdma?.hsdpa?.mods?.let { m -> if (m.size == 3) m + listOf(0L, 0L) else m }
+        val secondary = sim.secondary.firstOrNull { it.rat == Rat.WCDMA }
+        return Sample(
+            at = at, cellId = cell.cellId, rsrp = cell.rsrp, rsrq = cell.rsrq, sinr = wcdma?.sir, rssi = cell.rssi ?: wcdma?.rssi,
+            s1Rsrp = secondary?.rsrp, s1Sinr = null, s1Rssi = secondary?.rssi ?: wcdma?.rssiSecondary,
+            pusch = wcdma?.txPower,
+            down = wcdma?.hsdpa?.mbps ?: wcdma?.rlcDownMbps,
+            up = wcdma?.hsupa?.mbps ?: wcdma?.rlcUpMbps,
+            rbs = wcdma?.hsdpa?.codes,
+            mods = dlMods, ulMods = null, ranks = null, rat = Rat.WCDMA, band = bandOf(cell),
         )
     }
     if (cell.rat == Rat.GSM) {
@@ -120,20 +144,35 @@ internal fun sampleOf(at: Long, sim: SimRadio): Sample? {
             at = at, cellId = cell.cellId, rsrp = null, rsrq = null, sinr = diag?.gsm?.ci, rssi = cell.rssi,
             s1Rsrp = null, s1Sinr = null, s1Rssi = null,
             pusch = ordered?.toDouble() ?: gprs?.txDbm?.toDouble(), down = (gprs?.dlKbps ?: gprs?.dlRlcKbps)?.div(1000), up = (gprs?.ulKbps ?: gprs?.ulRlcKbps)?.div(1000), rbs = null,
-            mods = null, ulMods = null, ranks = null, rxQual = dedicated?.rxQualSub?.toDouble(), rat = Rat.GSM,
+            mods = null, ulMods = null, ranks = null, rxQual = dedicated?.rxQualSub?.toDouble(), rat = Rat.GSM, band = cell.band,
+        )
+    }
+    val nbiot = diag?.nbiot?.takeIf { carriers.isEmpty() }
+    if (nbiot != null) {
+        return Sample(
+            at = at, cellId = cell.cellId,
+            rsrp = cell.rsrp ?: nbiot.rsrp, rsrq = cell.rsrq ?: nbiot.rsrq,
+            sinr = cell.sinr ?: nbiot.snr, rssi = cell.rssi ?: nbiot.rssi,
+            s1Rsrp = null, s1Sinr = null, s1Rssi = null,
+            pusch = nbiot.uplink?.txPower,
+            down = nbiot.downlink?.kbps?.div(1000.0),
+            up = nbiot.uplink?.kbps?.div(1000.0),
+            rbs = nbiot.dci?.dlRepetitions ?: nbiot.uplink?.repetitions,
+            mods = null, ulMods = null, ranks = null,
+            rat = Rat.LTE, ta = cell.timingAdvance ?: nbiot.timingAdvance, band = bandOf(cell),
         )
     }
     return Sample(
         at = at, cellId = cell.cellId, rsrp = cell.rsrp, rsrq = cell.rsrq, sinr = cell.sinr, rssi = cell.rssi,
         s1Rsrp = second?.rsrp, s1Sinr = second?.sinr, s1Rssi = second?.let { rssiOf(it) },
-        pusch = first?.ulPower, down = diag?.totalMbps, up = diag?.totalUlMbps, rbs = first?.rbs,
+        pusch = first?.ulPower, down = diag?.takeIf { it.ratesMeasured }?.totalMbps, up = diag?.takeIf { it.ratesMeasured }?.totalUlMbps, rbs = first?.rbs,
         mods = sum(carriers.map { it.mods }), ulMods = sum(carriers.map { it.ulMods }), ranks = first?.ranks,
-        nrDown = diag?.nr?.takeIf { it.isNotEmpty() }?.sumOf { it.mbps },
-        nrUp = diag?.nr?.takeIf { it.isNotEmpty() }?.sumOf { it.ulMbps ?: 0.0 },
+        nrDown = diag?.takeIf { it.ratesMeasured }?.nr?.takeIf { it.isNotEmpty() }?.sumOf { it.mbps },
+        nrUp = diag?.takeIf { it.ratesMeasured }?.nr?.takeIf { it.isNotEmpty() }?.sumOf { it.ulMbps ?: 0.0 },
         nrRsrp = leg?.rsrp, nrSinr = leg?.sinr, nrRsrq = leg?.rsrq, nrRssi = leg?.rssi,
         // The leg's uplink: the cell group's PCell carrier, else any carrier that transmitted.
         nrPusch = leg?.let { diag?.nr?.let { nr -> (nr.firstOrNull { it.pcell == true && it.ulPower != null } ?: nr.firstOrNull { it.ulPower != null })?.ulPower } },
-        rat = cell.rat,
+        rat = cell.rat, ta = cell.timingAdvance.takeIf { cell.rat == Rat.LTE }, band = bandOf(cell), nrBand = leg?.let(::bandOf),
         rxDifferences = diag?.let { d -> d.caCarriers.ifEmpty { d.carriers.filter { it.slot == 0 } }.map(::rxDifference).takeIf { list -> list.any { it != null } } },
     )
 }

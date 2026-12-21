@@ -12,6 +12,7 @@ import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import cz.mroczis.netmonster.core.db.model.NetworkType
 import cz.mroczis.netmonster.core.factory.NetMonsterFactory
+import cz.mroczis.netmonster.core.model.cell.CellCdma
 import cz.mroczis.netmonster.core.model.cell.CellGsm
 import cz.mroczis.netmonster.core.model.cell.CellLte
 import cz.mroczis.netmonster.core.model.cell.CellNr
@@ -57,15 +58,20 @@ class AndroidSource(private val context: Context) {
      * A reading every [intervalMs] from the previous start, so downstream work (0.5 s or more for a root source on a
      * slow phone) doesn't stretch it; a change Android reports brings the next one forward.
      */
-    fun readings(intervalMs: Long = 1_500): Flow<Reading> = flow {
+    fun readings(intervalMs: Long = 1_500): Flow<Reading> = readings { intervalMs }
+
+    /** As [readings], with [intervalMs] asked each round: a root source's setting can change while it reads. */
+    fun readings(intervalMs: () -> Long): Flow<Reading> = flow {
         try {
             while (true) {
                 val started = android.os.SystemClock.elapsedRealtime()
                 emit(read())
-                val pause = (intervalMs - (android.os.SystemClock.elapsedRealtime() - started)).coerceAtLeast(MIN_GAP_MS)
-                // On a change, read again, but no sooner than [NUDGE_GAP_MS] after the previous reading started.
+                val interval = intervalMs()
+                val pause = (interval - (android.os.SystemClock.elapsedRealtime() - started)).coerceAtLeast(MIN_GAP_MS)
+                // On a change, read again, but no sooner than [NUDGE_GAP_MS] after the previous reading started (nor
+                // later than the interval).
                 if (withTimeoutOrNull(pause) { nudges.receive() } != null) {
-                    delay((NUDGE_GAP_MS - (android.os.SystemClock.elapsedRealtime() - started)).coerceAtLeast(0))
+                    delay((minOf(NUDGE_GAP_MS, interval) - (android.os.SystemClock.elapsedRealtime() - started)).coerceAtLeast(0))
                 }
             }
         } finally {
@@ -110,8 +116,8 @@ class AndroidSource(private val context: Context) {
             val mode = runCatching { netMonster.getNetworkType(sim.subscriptionId) }.getOrNull()
             val phone = manager.createForSubscriptionId(sim.subscriptionId)
             val serving = servingLte(phone)
-            val seen = bySim[sim.subscriptionId].orEmpty().mapNotNull(::toRadioCell).ordered()
-                .withServingSignal(serving?.sinr, serving?.cqi, serving?.rssi)
+            val (listed, simMode) = servingOf(bySim[sim.subscriptionId].orEmpty().mapNotNull(::toRadioCell), mode.toMode())
+            val seen = listed.withServingSignal(serving?.sinr, serving?.cqi, serving?.rssi)
             val connected = linkUp(phone, sim.subscriptionId, seen)
             linked[sim.subscriptionId] = connected
             val own = seen.withoutAdvanceUnless(connected)
@@ -119,7 +125,7 @@ class AndroidSource(private val context: Context) {
                 subscriptionId = sim.subscriptionId,
                 slot = sim.slot,
                 carrier = sim.carrier,
-                mode = modeOf(mode.toMode(), own.firstOrNull { it.role == CellRole.PRIMARY }),
+                mode = simMode,
                 cells = own,
                 // GSM: Android reports the packet bearer, GPRS or EDGE, as the network type; plain GSM without one.
                 packet = (mode as? NetworkType.Gsm)?.technology?.let { it == TelephonyManager.NETWORK_TYPE_GPRS || it == TelephonyManager.NETWORK_TYPE_EDGE },
@@ -336,6 +342,10 @@ private fun NetworkType?.toMode(): NetworkMode = when (this) {
     }
     is NetworkType.Lte -> if (technology == NetworkType.LTE_CA) NetworkMode.LTE_CA else NetworkMode.LTE
     is NetworkType.Wcdma -> NetworkMode.WCDMA
+    is NetworkType.Cdma -> when (technology) {
+        NetworkType.EVDO_0, NetworkType.EVDO_A, NetworkType.EVDO_B, NetworkType.EHRPD -> NetworkMode.EVDO
+        else -> NetworkMode.CDMA
+    }
     is NetworkType.Gsm -> NetworkMode.GSM
     else -> NetworkMode.NONE
 }
@@ -353,12 +363,37 @@ internal fun modeOf(told: NetworkMode, serving: RadioCell?): NetworkMode {
     }
 }
 
+/**
+ * A SIM's cells in order and its network mode, from Android's cells and network type ([told]): the serving cell is the
+ * first PRIMARY one left after [withoutSideLegs].
+ */
+internal fun servingOf(cells: List<RadioCell>, told: NetworkMode): Pair<List<RadioCell>, NetworkMode> {
+    val listed = cells.withoutSideLegs(told).ordered()
+    return listed to modeOf(told, listed.firstOrNull { it.role == CellRole.PRIMARY })
+}
+
+/**
+ * Leaves out a registered CDMA or 1xEV cell listed beside the technology Android registers the SIM on (a
+ * 1x voice leg beside LTE data): it would outrank that cell by level, which is measured differently. Kept when Android
+ * names its technology, or names none and no other cell is registered. Neighbours stay.
+ */
+internal fun List<RadioCell>.withoutSideLegs(told: NetworkMode): List<RadioCell> {
+    fun side(cell: RadioCell) = cell.role == CellRole.PRIMARY && (cell.rat == Rat.CDMA || cell.rat == Rat.EVDO)
+    if (none(::side)) return this
+    val alone = told == NetworkMode.NONE && none { it.role == CellRole.PRIMARY && !side(it) }
+    return filter { cell ->
+        !side(cell) || alone || told == NetworkMode.CDMA || told == NetworkMode.EVDO
+    }
+}
+
 /** A SIM's network mode from its serving cell alone, for when the network type is unknown. */
 internal fun modeOf(serving: RadioCell?): NetworkMode = when (serving?.rat) {
     Rat.GSM -> NetworkMode.GSM
     Rat.WCDMA -> NetworkMode.WCDMA
     Rat.LTE -> NetworkMode.LTE
     Rat.NR -> NetworkMode.NR_SA
+    Rat.CDMA -> NetworkMode.CDMA
+    Rat.EVDO -> NetworkMode.EVDO
     null -> NetworkMode.NONE
 }
 
@@ -368,7 +403,7 @@ private fun ICell.role(): CellRole = when (connectionStatus) {
     else -> CellRole.NEIGHBOUR
 }
 
-private fun toRadioCell(cell: ICell): RadioCell? = when (cell) {
+internal fun toRadioCell(cell: ICell): RadioCell? = when (cell) {
     is CellLte -> RadioCell(
         rat = Rat.LTE, role = cell.role(), mcc = cell.network?.mcc, mnc = cell.network?.mnc, tac = cell.tac,
         cellId = cell.eci?.toLong(), pci = cell.pci, arfcn = cell.band?.downlinkEarfcn, band = cell.band?.number,
@@ -393,6 +428,20 @@ private fun toRadioCell(cell: ICell): RadioCell? = when (cell) {
         cellId = cell.cid?.toLong(), pci = cell.bsic, arfcn = cell.band?.arfcn, band = cell.band?.number,
         rssi = cell.signal.rssi?.toDouble(), timingAdvance = cell.signal.timingAdvance,
     )
+    is CellCdma -> {
+        val evdo = cell.signal.cdmaRssi == null && (cell.signal.evdoRssi != null || cell.signal.evdoEcio != null || cell.signal.evdoSnr != null)
+        RadioCell(
+            rat = if (evdo) Rat.EVDO else Rat.CDMA,
+            role = cell.role(),
+            mcc = cell.network?.mcc,
+            mnc = cell.network?.mnc ?: cell.sid.toString(),
+            tac = cell.nid,
+            cellId = cell.bid?.toLong(),
+            rssi = (if (evdo) cell.signal.evdoRssi else cell.signal.cdmaRssi)?.toDouble() ?: cell.signal.dbm?.toDouble(),
+            rsrq = if (evdo) cell.signal.evdoEcio else cell.signal.cdmaEcio,
+            // getEvdoSnr is a 0–8 level, not dB: no SINR.
+        )
+    }
     else -> null
 }
 

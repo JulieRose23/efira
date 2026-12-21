@@ -138,15 +138,24 @@ class UeCapModule(private val context: Context) {
         // With Data preferences off, the installed file is the edited one without them; the edited one is kept for the
         // editor.
         val off = prefs(name)
-        if (off.isEmpty()) write(name, bytes, base, null, now) else write(name, UeCapPrefs.apply(bytes, off, UeCapPrefs.lteFile(name)), base, Prefs(bytes, off), now)
+        val limits = bandLimits(name)
+        if (off.isEmpty() && limits.isEmpty()) {
+            write(name, bytes, base, null, now)
+        } else {
+            write(name, UeCapPrefs.apply(bytes, off, UeCapPrefs.lteFile(name), limits), base, Prefs(bytes, off, limits), now)
+        }
     }
 
-    /** The file without the Data preferences, and which of them are off. */
-    private class Prefs(val file: ByteArray, val off: Set<UeCapPrefs.Pref>)
+    /** The file without the Data preferences, which of them are off, and any per-band NR limits. */
+    private class Prefs(
+        val file: ByteArray,
+        val off: Set<UeCapPrefs.Pref>,
+        val bandLimits: List<UeCapPrefs.BandLimit> = emptyList(),
+    )
 
     /**
-     * Installs [bytes] as [name] (see [save]); [prefs]: the preferences that are off and the file without them, kept in
-     * `prefs/` (null: none off, and `prefs/` drops the file).
+     * Installs [bytes] as [name] (see [save]); [prefs]: the preferences that are off, per-band limits, and the file
+     * without them, kept in `prefs/` (null: none off, and `prefs/` drops the file).
      */
     private fun write(name: String, bytes: ByteArray, base: ByteArray, prefs: Prefs?, now: Boolean) {
         val work = File(context.cacheDir, "uecap_$name").apply { writeBytes(bytes) }
@@ -155,7 +164,7 @@ class UeCapModule(private val context: Context) {
         val keep = if (prefs == null) "rm -f $PREFS/$name $PREFS/$name.off" else listOf(
             "mkdir -p $PREFS || exit 7",
             "cp '${own.absolutePath}' $PREFS/$name.part && cmp -s '${own.absolutePath}' $PREFS/$name.part && mv $PREFS/$name.part $PREFS/$name || exit 7",
-            "printf '%s\\n' ${UeCapPrefs.keys(prefs.off).lines().filter { it.matches(KEY) }.joinToString(" ") { "'$it'" }} > $PREFS/$name.off",
+            "printf '%s\\n' ${UeCapPrefs.format(prefs.off, prefs.bandLimits).lines().filter { it.matches(KEY) }.joinToString(" ") { "'$it'" }} > $PREFS/$name.off",
             "chmod 700 $PREFS; chmod 600 $PREFS/$name $PREFS/$name.off",
         ).joinToString("\n")
         val owners = owners(name)
@@ -203,9 +212,10 @@ class UeCapModule(private val context: Context) {
     fun remove(name: String) {
         require(safe(name))
         val off = prefs(name)
-        if (off.isNotEmpty()) {
+        val limits = bandLimits(name)
+        if (off.isNotEmpty() || limits.isNotEmpty()) {
             val base = load(name).base
-            write(name, UeCapPrefs.apply(base, off, UeCapPrefs.lteFile(name)), base, Prefs(base, off), name in state().live)
+            write(name, UeCapPrefs.apply(base, off, UeCapPrefs.lteFile(name), limits), base, Prefs(base, off, limits), name in state().live)
             return
         }
         drop(name)
@@ -274,7 +284,7 @@ class UeCapModule(private val context: Context) {
     fun modules(): Boolean = "yes" in root("[ -d /data/adb/modules ] && echo yes")
 
     /** The files the module keeps Data preferences for. */
-    fun prefsFiles(): List<String> = root("ls $PREFS 2>/dev/null").filter { safe(it) }
+    fun prefsFiles(): List<String> = root("ls $PREFS 2>/dev/null").filter { safe(it) && it != UeCapMapping.FILE_NAME }
 
     /** The Data preferences switched off for [name] (empty while the module keeps none). */
     fun prefs(name: String): Set<UeCapPrefs.Pref> {
@@ -282,17 +292,66 @@ class UeCapModule(private val context: Context) {
         return UeCapPrefs.parse(root("cat $PREFS/$name.off 2>/dev/null").joinToString("\n"))
     }
 
-    /**
-     * Applies the Data preferences [off] to [name] (empty: back to the edited file, or to the source if there are no
-     * edits). Installed from the next boot and, with [now], immediately; the modem takes it at its next
-     * restart ([platformStale]).
-     */
-    fun setPrefs(name: String, off: Set<UeCapPrefs.Pref>, now: Boolean) {
+    /** Per-band NR limits stored for [name] (empty while none are set). */
+    fun bandLimits(name: String): List<UeCapPrefs.BandLimit> {
         require(safe(name))
+        return UeCapPrefs.parseBandLimits(root("cat $PREFS/$name.off 2>/dev/null").joinToString("\n"))
+    }
+
+    /** True if `/vendor/firmware/uecapconfig/[name]` exists on this phone. */
+    fun hasFile(name: String): Boolean = safe(name) && "yes" in root("[ -f $VENDOR/$name ] && echo yes")
+
+    /** True if `/vendor/firmware/uecapconfig/ap_plmn_mapping.binarypb` exists on this phone. */
+    fun hasMappingFile(): Boolean = hasFile(UeCapMapping.FILE_NAME)
+
+    /** Available carrier UE capability profiles matching hardware [variant], `PLATFORM` first then sorted by name. */
+    fun profilesForVariant(variant: Long): List<UeCapMapping.Profile> {
+        val listing = root("ls -l $VENDOR 2>/dev/null")
+        val matching = listing.mapNotNull { line ->
+            val parts = line.trim().split(Regex("\\s+"))
+            val name = parts.lastOrNull()?.takeIf(::safe) ?: return@mapNotNull null
+            val carrier = UeCapConfig.carrierOf(name) ?: return@mapNotNull null
+            if (carrier == "lte" || UeCapConfig.variant(name) != variant) return@mapNotNull null
+            val size = parts.getOrNull(4)?.toLongOrNull() ?: 0L
+            Triple(carrier, name, size)
+        }
+        if (matching.isEmpty()) return emptyList()
+        val script = matching.joinToString("\n") { (_, name, _) ->
+            "echo \"$name \$(head -c 24 $VENDOR/$name | od -An -tx1 -v | tr -d ' \\n')\""
+        }
+        val ids = root(script, timeoutMs = 30_000).mapNotNull { line ->
+            val space = line.indexOf(' ')
+            if (space <= 0) return@mapNotNull null
+            val name = line.substring(0, space)
+            val hex = line.substring(space + 1).trim()
+            if (hex.length < 2 || hex.length % 2 != 0) return@mapNotNull null
+            val bytes = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+            UeCapConfig.header(bytes)?.id?.let { name to it.toInt() }
+        }.toMap()
+        return matching.mapNotNull { (carrier, name, size) ->
+            val id = ids[name] ?: return@mapNotNull null
+            UeCapMapping.Profile(carrier, id, name, size)
+        }.distinctBy { it.name }.sortedWith(compareBy({ it.name != "PLATFORM" }, { it.name }))
+    }
+
+    /**
+     * Applies Data preferences [off] and per-band NR limits [bandLimits] to [name] (empty: back to the edited file, or
+     * to the source if there are no edits). Installed from the next boot and, with [now], immediately; the modem takes
+     * it at its next restart ([platformStale]).
+     */
+    fun setPrefs(
+        name: String,
+        off: Set<UeCapPrefs.Pref>,
+        bandLimits: List<UeCapPrefs.BandLimit> = emptyList(),
+        now: Boolean = true,
+    ) {
+        require(safe(name))
+        val activeLimits = if (UeCapPrefs.lteFile(name)) emptyList() else bandLimits.filter { it.active }
         val loaded = load(name)
         val own = loaded.ours ?: loaded.base
         when {
-            off.isNotEmpty() -> write(name, UeCapPrefs.apply(own, off, UeCapPrefs.lteFile(name)), loaded.base, Prefs(own, off), now)
+            off.isNotEmpty() || activeLimits.isNotEmpty() ->
+                write(name, UeCapPrefs.apply(own, off, UeCapPrefs.lteFile(name), activeLimits), loaded.base, Prefs(own, off, activeLimits), now)
             loaded.ours == null || loaded.ours.contentEquals(loaded.base) -> if (name in state().files) drop(name)
             else -> write(name, own, loaded.base, null, now)
         }
@@ -386,7 +445,7 @@ class UeCapModule(private val context: Context) {
         private const val PLATFORM_NOW =
             "\$(p=\$(pidof shared_modem_platform | cut -d' ' -f1); [ -n \"\$p\" ] && echo \"\$p \$(sed 's/.*) //' /proc/\$p/stat | cut -d' ' -f20)\")"
         private const val PREFS = "$DIR/prefs"
-        private val KEY = Regex("[a-z0-9_]+")
+        private val KEY = Regex("[a-z0-9_:]+")
 
         private val NAME = Regex("""[A-Za-z0-9_]+\.binarypb""")
         private val MODULE = Regex("""[A-Za-z0-9._-]+""")

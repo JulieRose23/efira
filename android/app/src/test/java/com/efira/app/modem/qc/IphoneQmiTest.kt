@@ -86,7 +86,8 @@ class IphoneQmiTest {
         assertEquals(CellRole.PRIMARY, cell.role)
         assertEquals(431070, cell.arfcn)
         assertEquals(85, cell.pci)
-        assertEquals(1, cell.band)
+        // 431070 is n1, n65 and n66: QMI names no band, and none is picked.
+        assertNull(cell.band)
         assertEquals(20_000, cell.bandwidthKhz)
         assertEquals(31021, cell.tac)
         assertEquals(21252260864L, cell.cellId)

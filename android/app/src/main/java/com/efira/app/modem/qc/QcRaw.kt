@@ -83,15 +83,22 @@ object QcDecode {
         if (com.efira.app.modem.mtk.MtkSignal.isSignal(raw.code)) return com.efira.app.modem.mtk.MtkSignal.log(raw)?.from(raw.code, com.efira.app.modem.mtk.MtkSignal.head(raw))
         // Android telephony events and data connections seen by the shell user (no root, via Shizuku).
         if (ShellLogs.isShell(raw.code)) return ShellLogs.log(raw)
+        // The modem's own IMS call states (MediaTek).
+        if (raw.code == ImsCallLogs.CODE) return ImsCallLogs.log(raw)
         // Qualcomm event reports, which the helper mixes into the logs.
         if (raw.code == DiagEvents.CODE) return DiagEvents.parse(raw.number, raw.at, raw.sim, raw.payload)
         // Shannon signalling uses its own codes in the same log (Qualcomm's 3G NAS log code falls inside that range).
         if (raw.code != L3.UMTS_NAS_LOG && com.efira.app.modem.sec.SdmRaw.isSignal(raw.code)) {
-            return if (stream?.repeated(raw) == true) null else com.efira.app.modem.sec.SdmDecode.log(raw, shannon ?: com.efira.app.modem.sec.SdmState())
+            if (stream?.repeated(raw) == true) return null
+            return com.efira.app.modem.sec.SdmDecode.log(raw, shannon ?: com.efira.app.modem.sec.SdmState())?.takeUnless { stream?.twinned(it) == true }
         }
         val whole = if (stream != null) stream.next(raw) ?: return null else raw
-        return L3.parse(whole.number, whole.at, whole.sim, whole.code, whole.payload) ?: RachLogs.parse(whole.number, whole.at, whole.sim, whole.code, whole.payload)
+        return (L3.parse(whole.number, whole.at, whole.sim, whole.code, whole.payload) ?: RachLogs.parse(whole.number, whole.at, whole.sim, whole.code, whole.payload))
+            ?.takeUnless { stream?.twinned(it) == true }
     }
+
+    /** A NAS message's second copy ([L3Stream.twin]). */
+    private fun L3Stream.twinned(log: ModemLog): Boolean = log is L3Message && twin(log)
 
     /**
      * Merges diagnostics into the cells: the serving cell gets the CQI the phone last reported (QMI has none), an
@@ -108,12 +115,25 @@ object QcDecode {
         val measured = stats.withoutGoneLeg(sim).withNrPrimary(sim.cells).withHeldSinr(sim.cells)
         val filled = sim.cells.map { cell ->
             if (cell.rat == Rat.NR) return@map cell.withNr(measured)
+            if (cell.rat == Rat.WCDMA) return@map cell.withWcdma(measured)
+            if (cell.rat == Rat.CDMA) return@map cell.withCdma(measured)
+            if (cell.rat == Rat.EVDO) return@map cell.withEvdo(measured)
             if (cell.rat != Rat.LTE) return@map cell
             if (cell.role == CellRole.PRIMARY) {
-                val pcell = measured.forPcell((cell.arfcn ?: return@map cell).toLong(), cell.pci ?: return@map cell) ?: return@map cell
+                val pcell = measured.forPcell((cell.arfcn ?: return@map cell).toLong(), cell.pci ?: return@map cell)
+                if (pcell != null) {
+                    return@map cell.copy(
+                        cqi = pcell.cqi0?.let { Math.round(it).toInt() } ?: cell.cqi,
+                        sinr = pcell.sinr ?: cell.sinr,
+                    )
+                }
+                val nb = measured.nbiot?.takeIf { it.pci == null || it.pci == cell.pci } ?: return@map cell
                 return@map cell.copy(
-                    cqi = pcell.cqi0?.let { Math.round(it).toInt() } ?: cell.cqi,
-                    sinr = pcell.sinr ?: cell.sinr,
+                    rsrp = nb.rsrp ?: cell.rsrp,
+                    rsrq = nb.rsrq ?: cell.rsrq,
+                    rssi = nb.rssi ?: cell.rssi,
+                    sinr = nb.snr ?: cell.sinr,
+                    timingAdvance = cell.timingAdvance ?: nb.timingAdvance,
                 )
             }
             // Neighbours get no SINR: B193 has neighbour records only around a change (2–8 s after data starts on the
@@ -124,7 +144,11 @@ object QcDecode {
             if (cell.rsrp != null) cell.copy(sinr = carrier.sinr ?: cell.sinr)
             else cell.copy(rsrp = carrier.rsrp, rsrq = carrier.rsrq, sinr = carrier.sinr)
         }
-        return sim.copy(cells = filled.withNrCarriers(measured) + measured.nrNeighbourCells(), diag = measured)
+        return sim.copy(
+            cells = filled.withNrCarriers(measured).withWcdmaCells(measured).withNbiotCells(measured)
+                .withCdmaCells(measured).withEvdoCells(measured) + measured.nrNeighbourCells(),
+            diag = measured,
+        )
     }
 
     /**
@@ -153,7 +177,7 @@ object QcDecode {
         val carrier = configured.firstOrNull { it.pcell == true }
             ?: configured.filter { it.ulArfcn != null }.minByOrNull { it.cc }
             ?: configured.minBy { it.cc }
-        val leg = RadioCell(rat = Rat.NR, role = CellRole.SECONDARY, pci = carrier.pci, arfcn = carrier.arfcn.toInt(), band = carrier.band ?: nrBandForArfcn(carrier.arfcn))
+        val leg = RadioCell(rat = Rat.NR, role = CellRole.SECONDARY, pci = carrier.pci, arfcn = carrier.arfcn.toInt(), band = carrier.band ?: soleNrBand(carrier.arfcn))
         return copy(mode = NetworkMode.NR_NSA, cells = (cells + leg).ordered())
     }
 
@@ -240,12 +264,80 @@ object QcDecode {
         val more = measured.nr.filter { carrier -> carrier.pcell != true && listed.none { it === carrier } }.map { carrier ->
             RadioCell(
                 rat = Rat.NR, role = CellRole.SECONDARY, pci = carrier.pci, arfcn = carrier.arfcn.toInt(),
-                band = carrier.band ?: nrBandForArfcn(carrier.arfcn), bandwidthKhz = carrier.bandwidthMhz?.let { it * 1000 },
+                band = carrier.band ?: soleNrBand(carrier.arfcn), bandwidthKhz = carrier.bandwidthMhz?.let { it * 1000 },
                 rsrp = carrier.rsrp, rsrq = carrier.rsrq, sinr = carrier.sinr, beam = carrier.ssb,
             )
         }
         if (more.isEmpty()) return this
         return subList(0, last + 1) + more + subList(last + 1, size)
+    }
+
+    /**
+     * Enriches a QMI WCDMA serving cell with fresh diagnostics RSSI (0x4176), CQI (0x4222/0x421C) and RSCP / Ec/No
+     * (0x4179 / 0x4005) when QMI left them blank.
+     */
+    private fun RadioCell.withWcdma(measured: DiagStats): RadioCell {
+        val w = measured.wcdma ?: return this
+        if (role == CellRole.NEIGHBOUR) return this
+        val hit = w.cells.firstOrNull { it.uarfcn == arfcn && it.psc == pci }
+        val rssiVal = if (role == CellRole.PRIMARY) w.rssi else w.rssiSecondary
+        return copy(
+            rsrp = rsrp ?: hit?.rscp,
+            rsrq = rsrq ?: hit?.ecio,
+            rssi = rssiVal ?: rssi,
+            cqi = if (role == CellRole.PRIMARY) w.hsdpa?.cqi?.let { Math.round(it).toInt() } ?: cqi else cqi,
+        )
+    }
+
+    /**
+     * Appends WCDMA active-set / DC-HSDPA secondary cells and measured monitored/detected neighbours from 0x41AC,
+     * 0x4179 and 0x4005 that QMI did not list. Active only while WCDMA is the primary RAT.
+     */
+    private fun List<RadioCell>.withWcdmaCells(measured: DiagStats): List<RadioCell> {
+        val w = measured.wcdma ?: return this
+        if (none { it.rat == Rat.WCDMA && it.role == CellRole.PRIMARY } || w.cells.isEmpty()) return this
+        val extra = ArrayList<RadioCell>()
+        for (c in w.cells) {
+            if (any { it.rat == Rat.WCDMA && it.arfcn == c.uarfcn && it.pci == c.psc }) continue
+            val role = if (c.set <= 1) CellRole.SECONDARY else CellRole.NEIGHBOUR
+            extra += RadioCell(
+                rat = Rat.WCDMA, role = role, pci = c.psc, arfcn = c.uarfcn,
+                band = wcdmaBandForUarfcn(c.uarfcn),
+                rsrp = c.rscp, rsrq = c.ecio,
+                rssi = if (c.set == 1) w.rssiSecondary else null,
+            )
+        }
+        return if (extra.isEmpty()) this else (this + extra).ordered()
+    }
+
+    /**
+     * Appends NB-IoT serving cell (when QMI reported no serving cell) and measured NB-IoT neighbours from
+     * 0xB24E / 0xB24C.
+     */
+    private fun List<RadioCell>.withNbiotCells(measured: DiagStats): List<RadioCell> {
+        val nb = measured.nbiot ?: return this
+        val extra = ArrayList<RadioCell>()
+        if (none { it.role == CellRole.PRIMARY } && nb.earfcn != null && nb.pci != null) {
+            val earfcn = nb.earfcn.toInt()
+            extra += RadioCell(
+                rat = Rat.LTE, role = CellRole.PRIMARY, pci = nb.pci, arfcn = earfcn,
+                band = lteBandForEarfcn(earfcn), bandwidthKhz = 200,
+                rsrp = nb.rsrp, rsrq = nb.rsrq, rssi = nb.rssi, sinr = nb.snr,
+                timingAdvance = nb.timingAdvance,
+            )
+        }
+        val base = if (extra.isEmpty()) this else this + extra
+        if (base.none { it.rat == Rat.LTE && it.role == CellRole.PRIMARY } || nb.cells.isEmpty()) return base
+        val more = ArrayList<RadioCell>()
+        for (c in nb.cells) {
+            val earfcn = c.earfcn.toInt()
+            if (base.any { it.rat == Rat.LTE && it.arfcn == earfcn && it.pci == c.pci }) continue
+            more += RadioCell(
+                rat = Rat.LTE, role = CellRole.NEIGHBOUR, pci = c.pci, arfcn = earfcn,
+                band = lteBandForEarfcn(earfcn), rsrp = c.rsrp, rsrq = c.rsrq, rssi = c.rssi,
+            )
+        }
+        return if (extra.isEmpty() && more.isEmpty()) this else (base + more).ordered()
     }
 
     /**
@@ -256,4 +348,57 @@ object QcDecode {
     private fun DiagStats.nrNeighbourCells(): List<RadioCell> = nrNeighbours.orEmpty().map { beam ->
         RadioCell(rat = Rat.NR, role = CellRole.NEIGHBOUR, pci = beam.pci, arfcn = beam.arfcn.toInt(), rsrp = beam.rsrp, rsrq = beam.rsrq, sinr = beam.sinr, beam = beam.beam)
     }
+
+    private fun RadioCell.withCdma(measured: DiagStats): RadioCell {
+        val c = measured.cdma ?: return this
+        if (role == CellRole.NEIGHBOUR) return this
+        return copy(
+            pci = pci ?: c.pn, arfcn = arfcn ?: c.channel, band = band ?: c.band,
+            rssi = c.rssi ?: rssi, rsrq = c.ecio ?: rsrq,
+        )
+    }
+
+    private fun RadioCell.withEvdo(measured: DiagStats): RadioCell {
+        val e = measured.evdo ?: return this
+        if (role == CellRole.NEIGHBOUR) return this
+        return copy(
+            pci = pci ?: e.pn, arfcn = arfcn ?: e.channel, band = band ?: e.band,
+            rssi = e.rssi ?: rssi, rsrq = e.ecio ?: rsrq, sinr = e.sinr ?: sinr,
+        )
+    }
+
+    private fun List<RadioCell>.withCdmaCells(measured: DiagStats): List<RadioCell> {
+        val c = measured.cdma ?: return this
+        val extra = ArrayList<RadioCell>()
+        if (none { it.role == CellRole.PRIMARY } && (c.pn != null || c.rssi != null)) {
+            extra += RadioCell(rat = Rat.CDMA, role = CellRole.PRIMARY, pci = c.pn, arfcn = c.channel, band = c.band, rssi = c.rssi, rsrq = c.ecio)
+        }
+        val base = if (extra.isEmpty()) this else this + extra
+        if (base.none { it.rat == Rat.CDMA && it.role == CellRole.PRIMARY } || c.pilots.isEmpty()) return base
+        val more = ArrayList<RadioCell>()
+        for (p in c.pilots) {
+            if (base.any { it.rat == Rat.CDMA && it.pci == p.pn && (p.channel == null || it.arfcn == null || it.arfcn == p.channel) }) continue
+            val role = if (p.set == 0) CellRole.SECONDARY else CellRole.NEIGHBOUR
+            more += RadioCell(rat = Rat.CDMA, role = role, pci = p.pn, arfcn = p.channel ?: c.channel, band = p.band ?: c.band, rsrq = p.ecio)
+        }
+        return if (extra.isEmpty() && more.isEmpty()) this else (base + more).ordered()
+    }
+
+    private fun List<RadioCell>.withEvdoCells(measured: DiagStats): List<RadioCell> {
+        val e = measured.evdo ?: return this
+        val extra = ArrayList<RadioCell>()
+        if (none { it.role == CellRole.PRIMARY } && (e.pn != null || e.rssi != null)) {
+            extra += RadioCell(rat = Rat.EVDO, role = CellRole.PRIMARY, pci = e.pn, arfcn = e.channel, band = e.band, rssi = e.rssi, rsrq = e.ecio, sinr = e.sinr)
+        }
+        val base = if (extra.isEmpty()) this else this + extra
+        if (base.none { it.rat == Rat.EVDO && it.role == CellRole.PRIMARY } || e.pilots.isEmpty()) return base
+        val more = ArrayList<RadioCell>()
+        for (p in e.pilots) {
+            if (base.any { it.rat == Rat.EVDO && it.pci == p.pn && (p.channel == null || it.arfcn == null || it.arfcn == p.channel) }) continue
+            val role = if (p.set == 0) CellRole.SECONDARY else CellRole.NEIGHBOUR
+            more += RadioCell(rat = Rat.EVDO, role = role, pci = p.pn, arfcn = p.channel ?: e.channel, band = p.band ?: e.band, rsrq = p.ecio)
+        }
+        return if (extra.isEmpty() && more.isEmpty()) this else (base + more).ordered()
+    }
+
 }

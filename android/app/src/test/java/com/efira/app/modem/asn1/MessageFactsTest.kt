@@ -99,6 +99,87 @@ class MessageFactsTest {
         assertEquals(listOf(fact(FactKind.LOOK_FOR_NR, "n77/78")), facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", measuring))
     }
 
+    /** The cells of each fact as [NamedCell] writes them, with their names in its text. */
+    private fun cells(facts: List<MessageFact>): List<String> = facts.flatMap { it.cells }.map { listOfNotNull(it.toString(), it.named).joinToString(" ") }
+
+    @Test
+    fun aFactKnowsTheCellsItIsAbout() {
+        val sync = node(
+            "reconfigurationWithSync",
+            node(
+                "spCellConfigCommon", leaf("physCellId", "748"),
+                node("downlinkConfigCommon", node("frequencyInfoDL", leaf("absoluteFrequencySSB", "641760"), list("frequencyBandList", leaf("x", "78")))),
+            ),
+        )
+        val added = node(
+            "x", leaf("sCellIndex-r10", "2"), node("cellIdentification-r10", leaf("physCellId-r10", "55"), leaf("dl-CarrierFreq-r10", "65535")), leaf("dl-CarrierFreq-v1090", "66786"),
+        )
+        val tree = node(
+            "DL-DCCH-Message",
+            node("mobilityControlInfo", leaf("targetPhysCellId", "245"), node("carrierFreq", leaf("dl-CarrierFreq", "3050"))),
+            list("sCellToAddModList-r10", added),
+            node("nr-Config-r15", node("setup", node("nr-SecondaryCellGroupConfig-r15", node("rrcReconfiguration", node("secondaryCellGroup", node("spCellConfig", sync)))))),
+        )
+        val sim = MessageFacts()
+        val changed = facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", tree, facts = sim)
+        assertEquals(listOf("LTE(3050/245) PCI 245", "NR(641760/748) PCI 748", "LTE(66786/55) PCI 55"), cells(changed))
+        assertEquals("the band of a 5G cell as the message has it", 78, changed.first { it.kind == FactKind.NR_CELL }.cells.single().band)
+        // An EARFCN over 65535 has a field of its own.
+        val far = node("DL-DCCH-Message", node("mobilityControlInfo", leaf("targetPhysCellId", "7"), node("carrierFreq", leaf("dl-CarrierFreq", "65535")), node("carrierFreq-v9e0", leaf("dl-CarrierFreq-v9e0", "66786"))))
+        val handover = facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", far).single()
+        assertEquals("B66 · PCI 7", handover.args.single())
+        assertEquals(listOf("LTE(66786/7) PCI 7"), cells(listOf(handover)))
+        // A sync that does not name the cell again: the one of the last.
+        val resync = node("DL-DCCH-Message", node("nr-Config-r15", node("setup", node("secondaryCellGroup", node("spCellConfig", node("reconfigurationWithSync", leaf("newUE-Identity", "29227")))))))
+        assertEquals(listOf("NR(641760/748) PCI 748"), cells(facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", resync, facts = sim)))
+
+        // A report has its neighbours' channel from what it was told to measure, and all of them, though it writes two.
+        fun measured(id: Int, kind: String, field: String, channel: Int) = node("x", leaf("measObjectId", "$id"), node("measObject", node(kind, leaf(field, "$channel"))))
+        val config = node(
+            "DL-DCCH-Message",
+            node(
+                "rrcConnectionReconfiguration-r8",
+                node(
+                    "measConfig",
+                    list("measObjectToAddModList", measured(1, "measObjectEUTRA", "carrierFreq", 1300), measured(2, "measObjectNR-r15", "carrierFreq-r15", 372750)),
+                    list("reportConfigToAddModList", node("x", leaf("reportConfigId", "1"), node("reportConfig", node("triggerType", node("event", node("eventId", node("eventA3"))))))),
+                    list(
+                        "measIdToAddModList",
+                        node("x", leaf("measId", "1"), leaf("measObjectId", "1"), leaf("reportConfigId", "1")), node("x", leaf("measId", "2"), leaf("measObjectId", "2"), leaf("reportConfigId", "1")),
+                    ),
+                ),
+            ),
+        )
+        facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", config, facts = sim)
+        fun report(id: Int, list: AsnNode) = facts(
+            L3Layer.LTE_RRC, "Measurement Report",
+            node("UL-DCCH-Message", node("measResults", leaf("measId", "$id"), node("measResultPCell", leaf("rsrpResult", "40")), node("measResultNeighCells", list))), facts = sim, uplink = true,
+        )
+        fun lte(pci: Int, rsrp: Int) = node("x", leaf("physCellId", "$pci"), node("measResult", leaf("rsrpResult", "$rsrp")))
+        val heard = report(1, list("measResultListEUTRA", lte(42, 46), lte(429, 40), lte(7, 30)))
+        assertEquals("B3 · PCI 42 −95 dBm, PCI 429 −101 dBm +1", heard.single().args[0])
+        assertEquals(listOf("LTE(1300/42 -95) PCI 42", "LTE(1300/429 -101) PCI 429", "LTE(1300/7 -111) PCI 7"), cells(heard))
+        val nr = list("measResultNeighCellListNR-r15", node("x", leaf("pci-r15", "214"), node("measResultCell-r15", leaf("rsrpResult-r15", "50"))))
+        assertEquals(listOf("NR(372750/214 -107) PCI 214"), cells(report(2, nr)))
+        // Without its configuration, which carrier it measured is not known.
+        assertEquals(listOf("LTE(-1/42 -95) PCI 42"), cells(report(9, list("measResultListEUTRA", lte(42, 46)))))
+        // A cell whose identity the phone has read for the network.
+        val global = node("cellGlobalId", node("plmn-Identity", digits("mcc", "262"), digits("mnc", "02")), leaf("cellIdentity", bits(40374L * 256 + 21, 28)))
+        val told = report(1, list("measResultListEUTRA", node("x", leaf("physCellId", "324"), node("cgi-Info", global), node("measResult"))))
+        assertEquals("PCI 324 = eNB 40374/21", told.single().args.single())
+        assertEquals(listOf("LTE(-1/324 id ${40374L * 256 + 21})"), cells(told))
+        assertEquals(262_002, told.single().cells.single().network)
+
+        // 2G and 3G: a BSIC as one number, and scrambling codes on the message's own channel.
+        val older = facts(L3Layer.GSM_RR, "Handover Command", node("RR", node("cellDescription", leaf("ncc", "3"), leaf("bcc", "5"), leaf("bcchArfcn", "62"))))
+        assertEquals(listOf("GSM(62/29) BSIC 35"), cells(older))
+        val active = node(
+            "DL-DCCH-Message", list("rl-AdditionInformationList", node("x", leaf("primaryScramblingCode", "210"))), list("rl-RemovalInformationList", node("x", leaf("primaryScramblingCode", "21"))),
+        )
+        val soft = MessageFacts().of(L3Message(1, 0, 1, L3Layer.UMTS_RRC, false, "DL-DCCH", "Active Set Update", null, 5, 10663, ByteArray(0))) { active }
+        assertEquals(listOf("WCDMA(10663/210) PSC 210", "WCDMA(10663/21) PSC 21"), cells(soft))
+    }
+
     @Test
     fun aReleaseSaysWhereThePhoneGoesNext() {
         val tree = node(

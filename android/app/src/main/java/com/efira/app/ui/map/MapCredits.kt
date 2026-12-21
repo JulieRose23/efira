@@ -128,7 +128,7 @@ private fun acrossIcon(room: CreditsRoom, forGood: Boolean): Boolean = forGood |
 /** Info button position (left, top) in a [width] × [height] px box. */
 private fun Density.buttonAt(room: CreditsRoom, width: Int, height: Int): IntOffset {
     val size = BUTTON.roundToPx()
-    val x = if (room.left) room.side + EDGE.roundToPx() else width - room.side - EDGE.roundToPx() - size
+    val x = if (room.left) room.iconSide + EDGE.roundToPx() else width - room.iconSide - EDGE.roundToPx() - size
     // Level with the floating bar when beside it, else just above the panels.
     val bottom = room.icon?.let { it + OLD_ICON_HALF.roundToPx() - size / 2 } ?: (room.bottom + 8.dp.roundToPx())
     return IntOffset(x, height - bottom - size)

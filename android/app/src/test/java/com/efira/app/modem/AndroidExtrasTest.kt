@@ -15,7 +15,7 @@ class AndroidExtrasTest {
         voice = Registration("Home", "LTE", plmn = "26201", services = listOf("Voice", "SMS", "Video")),
         data = Registration("Home", "LTE", plmn = "26201", services = listOf("Data", "MMS"), rat = 13),
         nrState = "Connected", nrRange = "High", endc = true, nrAvailable = true, dcnrRestricted = false, vops = true, emergencyBearer = true,
-        emergencyOnly = false, caBands = listOf(3, 7, 20), bandwidthsKhz = listOf(20000, 20000, 20000, 90000, 10000, 20000), manual = false,
+        emergencyOnly = false, satellite = false, caBands = listOf(3, 7, 20), bandwidthsKhz = listOf(20000, 20000, 20000, 90000, 10000, 20000), manual = false,
         icon = "NR NSA", ims = true, imsVoice = true, config = CarrierFacts(nsa = true, sa = false, volte = true, vonr = false, vowifi = true),
     )
 

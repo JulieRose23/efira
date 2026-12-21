@@ -182,6 +182,7 @@
     <string name="modem_signalling_search_previous">Previous</string>
     <string name="modem_signalling_search_next">Next</string>
     <string name="modem_signalling_bytes">Bytes</string>
+    <string name="modem_signalling_bytes_copied">Bytes copied</string>
     <string name="modem_signalling_find">Search messages</string>
     <string name="modem_signalling_filter">Filter</string>
     <string name="modem_signalling_no_match">No matching messages.</string>
@@ -493,6 +494,8 @@
     <string name="modem_forcing_reading">Reading the modem\'s settings…</string>
     <string name="modem_forcing_unread">The modem did not answer about its settings.</string>
     <string name="modem_forcing_failed">The modem refused: %1$s</string>
+    <string name="modem_helper_silent">The modem helper did not answer: %1$s</string>
+    <string name="modem_not_reached">No access to the modem: %1$s</string>
     <string name="modem_usage_voice">Voice</string>
     <string name="modem_usage_data">Data</string>
     <string name="modem_usage_voice_note">Voice-centric: leaves LTE and 5G SA where calls cannot be made</string>
@@ -565,6 +568,7 @@
     <string name="modem_gsm_dedicated_none">No dedicated channel: there is one during a call.</string>
     <string name="modem_wcdma_rach_wait">No RRC connection request yet: one comes with a call or data.</string>
     <string name="modem_wcdma_dedicated_none">No dedicated channel (CELL_DCH): there is one during a call or a download.</string>
+    <string name="modem_cdma_wait">Waiting for CDMA and 1xEV diagnostics from the modem.</string>
     <string name="modem_gprs_idle">No data transfer: metrics show up while data moves.</string>
     <string name="modem_sessions_none">No sessions yet. Toggle airplane mode to register again.</string>
     <string name="modem_caps">Modem capabilities</string>
@@ -677,7 +681,33 @@
     <string name="modem_restart_blocked">Not on this phone: %1$s. Restart the phone instead.</string>
     <string name="modem_restart_hint_shannon">Modem reboot via telephony: a few seconds without service; locks apply after it.</string>
     <string name="modem_restart_waiting">Waiting for the modem…</string>
+    <string name="modem_restart_stage_sync">Syncing EFS to flash…</string>
+    <string name="modem_restart_stage_uecap">Reloading combination files…</string>
+    <string name="modem_restart_stage_crash">Restarting modem subsystem…</string>
+    <string name="modem_restart_stage_wait">Waiting for the modem…</string>
+    <string name="modem_restart_stage_reattach">Re-attaching to the network…</string>
+    <string name="modem_restart_kernel_mode">Kernel restart mode: %1$s</string>
     <string name="modem_restart_done">The modem answers again (%1$d s).</string>
+    <string name="modem_tools_group">Quick actions</string>
+    <string name="modem_radio_cycle">Radio off / on</string>
+    <string name="modem_radio_cycle_hint">Low power for 1.5 s, then online. Keeps Wi-Fi up and works under any kernel restart level.</string>
+    <string name="modem_radio_cycle_hint_shannon">Turns this SIM\'s radio off for 2 s, then back on. Keeps Wi-Fi and the other SIM up.</string>
+    <string name="modem_radio_cycle_action">Cycle</string>
+    <string name="modem_radio_cycling">Cycling…</string>
+    <string name="modem_radio_cycle_done">Radio online again (%1$d s).</string>
+    <string name="modem_efs_flush">Sync EFS to flash</string>
+    <string name="modem_efs_flush_hint">Commits pending NV/EFS changes before restarting the phone or modem.</string>
+    <string name="modem_efs_flush_action">Sync</string>
+    <string name="modem_efs_flushing">Syncing…</string>
+    <string name="modem_efs_flush_clean">EFS is already synced.</string>
+    <string name="modem_efs_flush_done">Synced to flash (%1$.1f s).</string>
+    <string name="modem_efs_flush_pending">Still writing to flash.</string>
+    <string name="modem_efs_flush_unknown">Sync sent (modem did not report status).</string>
+    <string name="shannon_platform_reload">Reload combination files</string>
+    <string name="shannon_platform_reload_hint">Restarts shared_modem_platform so it re-reads .binarypb files from /vendor/firmware/uecapconfig.</string>
+    <string name="shannon_platform_reloading">Reloading…</string>
+    <string name="shannon_platform_reload_action">Reload</string>
+    <string name="shannon_platform_reload_done">Combination files reloaded (%1$d s).</string>
     <string name="modem_radio_restart_note">Some changes apply only after «Restart the modem».</string>
     <string name="modem_radio_after_restart">after a modem restart</string>
     <string name="modem_radio_waits_on">On after a modem restart: the modem would not turn it on now.</string>
@@ -687,6 +717,38 @@
     <string name="modem_radio_default">Modem\'s own</string>
     <string name="modem_radio_on">On</string>
     <string name="modem_radio_off">Off</string>
+    <string name="modem_lte_category_uplink">Off, LTE is category %1$d: downlink up to %2$d Mbit/s, no 1K-QAM.</string>
+    <string name="modem_lte_category_downlink">Off, LTE is category %1$d: downlink up to %2$d Mbit/s.</string>
+    <string name="modem_rx_chains">LTE RX chains</string>
+    <string name="modem_rx_mask_summary">%1$s (%2$s)</string>
+    <string name="modem_rx_preset_4">4 Rx</string>
+    <string name="modem_rx_preset_2">2 Rx</string>
+    <string name="modem_rx_preset_1">1 Rx</string>
+    <string name="modem_rx_hint">At least one chain stays enabled. Turning off RX0 (PRx) can drop service or crash the modem on live networks.</string>
+    <string name="modem_nr_mimo_table">NR MIMO by band</string>
+    <string name="modem_nr_mimo_replaces_all">Adding a band replaces the all-band NR MIMO limit.</string>
+    <string name="modem_nr_mimo_ul">UL</string>
+    <string name="modem_nr_mimo_dl">DL</string>
+    <string name="modem_nr_mimo_layer_default">Auto</string>
+    <string name="modem_nr_mimo_layer_1">1L</string>
+    <string name="modem_nr_mimo_layer_2">2L</string>
+    <string name="modem_nr_mimo_band_hint">Band (e.g. 78)</string>
+    <string name="modem_nr_mimo_add">Add</string>
+    <string name="modem_nr_mimo_max">Up to %1$d bands.</string>
+    <string name="modem_nr_mimo_remove">Remove n%1$d</string>
+    <plurals name="modem_nr_mimo_bands_count">
+        <item quantity="one">%1$d band (%2$s)</item>
+        <item quantity="other">%1$d bands (%2$s)</item>
+    </plurals>
+    <string name="modem_active_limits_group">Active modem restrictions</string>
+    <string name="modem_active_limits_title">EFS capability limits</string>
+    <string name="modem_active_limits_hint">Read-only summary of vendor and custom EFS files currently limiting capabilities.</string>
+    <string name="shannon_active_limits_title">Modem &amp; NV limits</string>
+    <string name="shannon_active_limits_hint">Read-only summary of carrier config fallbacks, NV restrictions, and PLMN mapping overlays.</string>
+    <plurals name="modem_active_limits_count">
+        <item quantity="one">%1$d active restriction</item>
+        <item quantity="other">%1$d active restrictions</item>
+    </plurals>
     <string name="modem_caps_reread">Read again</string>
     <string name="modem_mbn_note">Carrier configurations (MBN) in the modem and the one each SIM uses. A new pick applies at once, a few seconds without service.</string>
     <string name="modem_mbn_in_use">In use</string>
@@ -784,6 +846,7 @@
     <string name="modem_caps_efs_empty">The folder is empty.</string>
     <string name="modem_caps_efs_absent">No such path.</string>
     <string name="modem_limited_service">Limited service</string>
+    <string name="modem_satellite">Satellite</string>
     <string name="modem_size">Size</string>
     <string name="modem_on_map">Lines on the map</string>
     <string name="modem_checks">Requirements</string>
@@ -824,8 +887,9 @@
     <string name="modem_source_qualcomm">Qualcomm</string>
     <string name="modem_source_shannon">Shannon</string>
     <string name="modem_source_mediatek">MediaTek</string>
-    <string name="mtk_not_tested">Not tested</string>
-    <string name="mtk_not_tested_note">Not tested on Dimensity. Helio without md_monitor: only signalling and L1 levels from the modem\'s classic trace.</string>
+    <string name="modem_source_unisoc">UNISOC</string>
+    <string name="modem_source_recorded">Values decoded by the recorder</string>
+    <string name="modem_source_unisoc_untested">UNISOC · Not tested</string>
     <string name="mtk_log">Modem log</string>
     <string name="mtk_log_way">From</string>
     <string name="mtk_log_bytes">Received</string>
@@ -840,6 +904,8 @@
     <string name="modem_source_shizuku">Android · Shizuku</string>
     <string name="modem_links_none">Android holds no data connection.</string>
     <string name="modem_shell_stats_none">No link statistics from the modem yet.</string>
+    <!-- SA session QoS flows. -->
+    <string name="modem_qos_flows">QoS Flows</string>
     <!-- Speed test. -->
     <string name="speed_start">Start</string>
     <string name="speed_stop">Stop</string>

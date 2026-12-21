@@ -1,5 +1,6 @@
 package com.efira.app.ui.modem
 
+import android.content.Context
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.layout.PaddingValues
 import com.efira.app.modem.SourceKind
@@ -57,6 +58,7 @@ import com.efira.app.modem.qc.CaComboSet
 import com.efira.app.modem.qc.ComboQuery
 import com.efira.app.modem.qc.ComboRate
 import com.efira.app.modem.qc.ComboSort
+import com.efira.app.modem.qc.RootFailure
 import com.efira.app.ui.components.AppTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -158,8 +160,8 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
     val colors = appColors
     val modem = services.modem
     val shannon = source == SourceKind.SHANNON
-    // MediaTek: the helper's modem log and AT channel status, and the SIM card, read by AT command (main SIM) or
-    // through Shizuku (the other).
+    // MediaTek: the helper's modem log and AT channel status, and the SIM cards, read by AT command (the other SIM's
+    // with the channel turned to its side).
     val mediatek = source == SourceKind.MEDIATEK
     // Root reads Qualcomm logs and services or Shannon files; without root, Shizuku (shell user) reads only the SIM.
     val shell = source == SourceKind.SHIZUKU && sim != null
@@ -245,11 +247,21 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
     }
     var simAsked by remember { mutableStateOf(0) }
     var detailsSlot by remember { mutableStateOf<Int?>(null) }
-    // Read when the part opens, another SIM is picked or the header asks; leaving cancels the wait.
-    LaunchedEffect(shannon && visible && shannonShown == CapsPart.SIM, slot, simAsked) {
-        if (!shannon || !visible || shannonShown != CapsPart.SIM || slot == null) return@LaunchedEffect
+    // Reads of the SIM part, counted ([0] the latest, [1] 1 while one holds [reading]): a read left running when another
+    // SIM is picked or the part is left can't be stopped midway, so it ends without touching the page.
+    val simRun = remember { intArrayOf(0, 0) }
+    // Shannon's and MediaTek's SIM part: read when the part opens, another SIM is picked or the header asks.
+    val simShown = visible && ((shannon && shannonShown == CapsPart.SIM) || (mediatek && part == CapsPart.SIM))
+    LaunchedEffect(simShown, slot, simAsked) {
+        val run = ++simRun[0]
+        if (simRun[1] == 1) {
+            reading = false
+            simRun[1] = 0
+        }
+        if (!simShown || slot == null) return@LaunchedEffect
         if (detailsSlot != slot) details = null
         reading = true
+        simRun[1] = 1
         readError = null
         try {
             details = modem.details(slot)
@@ -259,27 +271,10 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
         } catch (failure: Exception) {
             readError = failure.message ?: failure.javaClass.simpleName
         } finally {
-            reading = false
-        }
-    }
-    // MediaTek's AT channel serves only the main SIM; the other card is read through Shizuku once allowed (asked
-    // here, polled every 2 s until then).
-    val mainSlot = remember(mediatek) { if (mediatek) com.efira.app.modem.mtk.MediatekSource.mainSlot() else 0 }
-    var shizukuAllowed by remember { mutableStateOf(com.efira.app.modem.shizuku.ShizukuAccess.allowed()) }
-    var shizukuRunning by remember { mutableStateOf(com.efira.app.modem.shizuku.ShizukuAccess.running()) }
-    val waitsForShizuku = mediatek && slot != null && slot != mainSlot && !shizukuAllowed
-    LaunchedEffect(waitsForShizuku) {
-        while (waitsForShizuku) {
-            shizukuRunning = com.efira.app.modem.shizuku.ShizukuAccess.running()
-            shizukuAllowed = com.efira.app.modem.shizuku.ShizukuAccess.allowed()
-            kotlinx.coroutines.delay(2_000)
-        }
-    }
-    // MediaTek: read the card when the SIM part opens or another SIM is picked.
-    LaunchedEffect(mediatek, part == CapsPart.SIM, slot, waitsForShizuku) {
-        if (mediatek && part == CapsPart.SIM && slot != null && !waitsForShizuku) {
-            details = null
-            read()
+            if (simRun[0] == run) {
+                reading = false
+                simRun[1] = 0
+            }
         }
     }
     // Shannon files aren't per SIM, so a SIM change doesn't reread them.
@@ -329,13 +324,18 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
         }
     }
 
-    // The EFS lock closes whenever its part is left.
+    // The EFS lock closes whenever its part is left; so does the NVRAM lock (MediaTek).
     val efsLock = remember { EfsLock() }
     val efsPlace = remember { EfsPlace() }
+    val nvramLock = remember { EfsLock() }
     LaunchedEffect(visible, part) {
         if (!visible || part != CapsPart.EFS) {
             efsLock.open = false
             efsLock.asking = false
+        }
+        if (!visible || part != CapsPart.NV) {
+            nvramLock.open = false
+            nvramLock.asking = false
         }
     }
     // Series files: a new answer may come with a new log of the modem's, so the files are read again.
@@ -386,7 +386,8 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
         val line = listOf(sourceTitle(source), simLine(sim.takeIf { perSim })).filter { it.isNotEmpty() }.joinToString(" · ")
         ModemTitleBar(AnnotatedString(stringResource(R.string.nav_modem_info)), line, sims, picked, onSim, simSwitch = perSim, leading = {
             if (fishing || reading || readingFiles) Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { Spinner(colors.mutedForeground) }
-            if (mediatek && part == CapsPart.SIM && !waitsForShizuku) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { read() }
+            if (mediatek && part == CapsPart.SIM) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { if (!reading) simAsked++ }
+            if (visible && mediatek && part == CapsPart.NV) EfsLockButton(nvramLock)
             if (visible && !mediatek) {
                 if (shannon) {
                     if (shannonShown == CapsPart.CA && (if (sentMode) sent != null || modemLte != null else set != null && !set.empty)) HeaderIcon(R.drawable.ic_share, stringResource(R.string.modem_caps_share)) { sharing = true }
@@ -423,9 +424,12 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                     SourceChecksList(services, source, sim?.sim?.slot, bottom)
                 }
             } else if (mediatek) {
-                val mediatekPart = if (part == CapsPart.SIM) CapsPart.SIM else CapsPart.MODEM
+                val mediatekPart = when (part) {
+                    CapsPart.SIM, CapsPart.NV -> part
+                    else -> CapsPart.MODEM
+                }
                 Segmented(
-                    listOf(Segment(CapsPart.MODEM, stringResource(R.string.modem_caps_modem)), Segment(CapsPart.SIM, "SIM")),
+                    listOf(Segment(CapsPart.MODEM, stringResource(R.string.modem_caps_modem)), Segment(CapsPart.SIM, "SIM"), Segment(CapsPart.NV, "NVRAM")),
                     mediatekPart, { part = it }, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
                 )
                 Hairline(colors.border)
@@ -433,21 +437,11 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                 if (shownPart == CapsPart.SIM) {
                     val simScroll = rememberScrollState()
                     Column(Modifier.weight(1f).verticalScroll(simScroll).padding(bottom = LocalCapsBottom.current)) {
-                        if (waitsForShizuku) {
-                            Text(stringResource(R.string.shizuku_mtk_sim_other, (slot ?: 0) + 1), style = AppType.sm, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp))
-                            when {
-                                shizukuRunning -> AppButton(stringResource(R.string.shizuku_allow_reading), {
-                                    scope.launch { shizukuAllowed = com.efira.app.modem.shizuku.ShizukuAccess.ask() }
-                                }, Modifier.padding(16.dp), height = 36.dp)
-                                com.efira.app.modem.shizuku.ShizukuAccess.managerVersion(context) != null ->
-                                    AppButton(stringResource(R.string.shizuku_open), { openShizuku(context) }, Modifier.padding(16.dp), height = 36.dp)
-                                else -> Text(stringResource(R.string.shizuku_not_installed), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                            }
-                        } else {
-                            readError?.let { Problem(stringResource(R.string.modem_caps_read_failed, it)) }
-                            SimPart(details?.sim, reading, simScroll)
-                        }
+                        readError?.let { Problem(stringResource(R.string.modem_caps_read_failed, it)) }
+                        SimPart(details?.sim, reading, simScroll)
                     }
+                } else if (shownPart == CapsPart.NV) {
+                    Column(Modifier.weight(1f)) { MediatekNvramPart(modem, visible, nvramLock) }
                 } else {
                     Column(Modifier.weight(1f)) { MediatekModemPart(modem) }
                 }
@@ -598,6 +592,16 @@ private fun HeaderIcon(icon: Int, description: String, tint: Color? = null, onCl
 @Composable
 internal fun Problem(text: String) {
     Text(text, style = AppType.xs, color = appColors.destructive, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+}
+
+/** The line for a failed modem request: the modem's refusal, or what kept the request from reaching the modem. */
+internal fun modemFailure(context: Context, caught: Throwable): String {
+    val said = caught.message ?: caught.javaClass.simpleName
+    return when ((caught as? RootFailure)?.reason) {
+        null -> context.getString(R.string.modem_forcing_failed, said)
+        RootFailure.Reason.NO_HELPER -> context.getString(R.string.modem_helper_silent, said)
+        else -> context.getString(R.string.modem_not_reached, said)
+    }
 }
 
 @Composable
