@@ -4,7 +4,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
@@ -22,6 +24,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 
 /**
  * The logs being looked at: each read by a {@link Worker} process of its own, from its plain copy in the runtime
@@ -40,6 +43,11 @@ final class Workers {
     /** How many logs may be open at once (EFIRA_MLOG_MOST_OPEN), whatever their heaps leave of the budget. */
     private static final int MOST_OPEN = Integer.parseInt(System.getenv().getOrDefault("EFIRA_MLOG_MOST_OPEN", "8"));
     private static final long MOST_FRAME = 256L << 20;
+    /**
+     * What a killed service leaves in the runtime folder: open logs' copies and the folders of traces being read
+     * ({@link Iphone}). The last three were left by older versions, where such a folder was the converter's own.
+     */
+    private static final Pattern LEFT = Pattern.compile(".+\\.mlog|iphone-.+|(?:log-|trp-|efira-raw)[0-9]+");
     private static final SecureRandom RANDOM = new SecureRandom();
 
     /** A log open in its worker. */
@@ -153,11 +161,7 @@ final class Workers {
             if (dead) return;
             dead = true;
             process.destroyForcibly();
-            try {
-                Files.deleteIfExists(plain);
-            } catch (IOException failed) {
-                System.out.println("could not delete " + plain.getFileName() + ": " + failed.getMessage());
-            }
+            delete(plain);
             synchronized (Workers.this) {
                 if (open.get(key) == this) open.remove(key);
             }
@@ -197,12 +201,9 @@ final class Workers {
         this.java = ProcessHandle.current().info().command().orElse("java");
         this.classPath = System.getProperty("java.class.path");
         Files.createDirectories(run);
-        // A copy left by a service that was killed: nobody can ask about it any more.
-        try (var left = Files.newDirectoryStream(run, "*.mlog")) {
-            for (Path file : left) Files.deleteIfExists(file);
-        }
-        try (var left = Files.newDirectoryStream(run, "iphone-*")) {
-            for (Path file : left) Files.deleteIfExists(file);
+        // Nobody can ask about them any more.
+        try (var left = Files.newDirectoryStream(run, path -> LEFT.matcher(path.getFileName().toString()).matches())) {
+            for (Path path : left) delete(path);
         }
         clock.scheduleWithFixedDelay(this::sweep, 1, 1, TimeUnit.MINUTES);
     }
@@ -241,22 +242,23 @@ final class Workers {
         try {
             makeRoom(heapMb);
             Path file = run.resolve(random(12) + ".mlog");
-            try (var out = Files.newOutputStream(file)) {
-                out.write(plain, offset, length);
-            }
-            try {
-                Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
-            } catch (UnsupportedOperationException noPosix) {
-                // Windows: the folder is the OS account's own.
-            }
             Process process;
             try {
+                try (var out = Files.newOutputStream(file)) {
+                    out.write(plain, offset, length);
+                }
+                try {
+                    Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
+                } catch (UnsupportedOperationException noPosix) {
+                    // Windows: the folder is the OS account's own.
+                }
                 process = new ProcessBuilder(java, "-Xmx" + heapMb + "m", "-Xss4m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
                         "-Djava.io.tmpdir=" + run, "-cp", classPath, Worker.class.getName(), file.toString())
                         .redirectError(ProcessBuilder.Redirect.INHERIT)
                         .start();
             } catch (IOException failed) {
-                Files.deleteIfExists(file);
+                // A copy cut short (the file system full) goes too.
+                delete(file);
                 throw failed;
             }
             Opened opened = new Opened(key, name, file, length, heapMb, process);
@@ -352,6 +354,31 @@ final class Workers {
 
     synchronized int count() {
         return open.size();
+    }
+
+    /** The service is being stopped: the open logs' copies go with it, not when it starts again. */
+    void stopAll() {
+        List<Opened> all;
+        synchronized (this) {
+            all = new ArrayList<>(open.values());
+        }
+        for (Opened opened : all) opened.stop();
+    }
+
+    /** [path] deleted, a folder with all that is in it (a link as itself); what could not be is said, the rest goes. */
+    static void delete(Path path) {
+        if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            try (var inside = Files.newDirectoryStream(path)) {
+                for (Path file : inside) delete(file);
+            } catch (IOException | DirectoryIteratorException unread) {
+                // Said below: a folder with something left in it is not deleted.
+            }
+        }
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException failed) {
+            System.out.println("could not delete " + path.getFileName() + ": " + failed.getMessage());
+        }
     }
 
     static String random(int bytes) {

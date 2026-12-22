@@ -14,6 +14,7 @@ import com.efira.app.modem.Rat;
 import com.efira.app.modem.Reading;
 import com.efira.app.modem.Sample;
 import com.efira.app.modem.SimRadio;
+import com.efira.app.modem.SourceKind;
 import com.efira.app.modem.LinkHoldKt;
 import com.efira.app.modem.AndroidSide;
 import com.efira.app.modem.RachAccess;
@@ -23,6 +24,7 @@ import com.efira.app.modem.RachAttempt;
 import com.efira.app.modem.VendorTracker;
 import com.efira.app.modem.VolteCall;
 import com.efira.app.modem.qc.ChannelBandsKt;
+import com.efira.app.modem.qc.DiagStats;
 import com.efira.app.modem.log.IndoorDot;
 import com.efira.app.modem.log.IndoorPin;
 import com.efira.app.modem.log.IndoorStep;
@@ -42,9 +44,12 @@ import com.efira.app.modem.qc.L3Kinds;
 import com.efira.app.modem.qc.L3Layer;
 import com.efira.app.modem.qc.L3Message;
 import com.efira.app.modem.qc.MessageHeaders;
+import com.efira.app.ui.modem.LastFigures;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -131,6 +136,8 @@ final class Export {
                 kindsSeen.put(kind.getId(), kind);
             }
             row.put(at);
+            String other = otherNames(message);
+            if (!other.isEmpty()) row.put(other);
             rows.put(row);
         }
         out.put("m", rows);
@@ -140,9 +147,7 @@ final class Export {
         for (L3FilterGroup group : L3Kinds.INSTANCE.tree(kindsSeen.values())) {
             JSONArray subs = new JSONArray();
             for (L3FilterSub sub : group.getSubs()) {
-                JSONArray names = new JSONArray();
-                for (L3Kind kind : sub.getKinds()) names.put(kind.getName());
-                subs.put(new JSONArray().put(sub.getTitle()).put(names));
+                subs.put(kinds(sub));
             }
             tree.put(new JSONArray().put(group.getGroup().name()).put(group.getGroup().getTitle()).put(subs));
         }
@@ -167,6 +172,27 @@ final class Export {
         return out;
     }
 
+    /** A protocol or channel of the filter's tree: {@code [title, names, other names]}, the last as {@link #otherNames}. */
+    static JSONArray kinds(L3FilterSub sub) {
+        JSONArray names = new JSONArray();
+        JSONArray others = new JSONArray();
+        for (L3Kind kind : sub.getKinds()) {
+            names.put(kind.getName());
+            others.put((L3Kinds.INSTANCE.otherNames(kind.getName()) + " " + L3Kinds.INSTANCE.otherLabel(sub.getTitle())).trim());
+        }
+        return new JSONArray().put(sub.getTitle()).put(names).put(others);
+    }
+
+    /**
+     * What else a search finds the message by, lower case, for its name and the message inside ("mib" for a Master
+     * Information Block, as {@link L3Kinds#otherNames}) and for its protocol ("5gmm"); empty if nothing.
+     */
+    static String otherNames(L3Message message) {
+        String name = L3Kinds.INSTANCE.otherNames(message.getName());
+        String inside = message.getInside() == null ? "" : L3Kinds.INSTANCE.otherNames(message.getInside());
+        return ((name + " " + inside).trim() + " " + L3Kinds.INSTANCE.otherLabel(message.getLayer().getLabel())).trim();
+    }
+
     /**
      * The charts' numbers a SIM at a time — every reading the session kept for them (Sample: what Cell Graphing, Data
      * Metrics, the modulation and rank pages draw) as columns, null where a reading has none, a column only where any
@@ -175,48 +201,11 @@ final class Export {
     static JSONObject series(ModemSession session) {
         JSONObject sims = new JSONObject();
         JSONObject cells = new JSONObject();
+        Known known = Known.of(session);
         for (int slot = 0; slot < 2; slot++) {
             List<Sample> samples = session.samplesUpTo(slot, Long.MAX_VALUE);
             if (samples.isEmpty()) continue;
-            Columns c = new Columns();
-            for (Sample s : samples) {
-                c.put("t", s.getAt());
-                c.put("cell", s.getCellId());
-                c.put("rat", s.getRat() == null ? null : s.getRat().name().substring(0, 1));
-                // The serving cell's band and the NR leg's, for the statistics by band (Summary, its CSV and report).
-                c.put("band", s.getBand());
-                c.put("nrband", s.getNrBand());
-                c.put("rsrp", tenths(s.getRsrp()));
-                c.put("rsrq", tenths(s.getRsrq()));
-                c.put("sinr", tenths(s.getSinr()));
-                c.put("rssi", tenths(s.getRssi()));
-                c.put("s1rsrp", tenths(s.getS1Rsrp()));
-                c.put("s1sinr", tenths(s.getS1Sinr()));
-                c.put("s1rssi", tenths(s.getS1Rssi()));
-                c.put("pusch", tenths(s.getPusch()));
-                c.put("down", hundredths(s.getDown()));
-                c.put("up", hundredths(s.getUp()));
-                c.put("nrdown", hundredths(s.getNrDown()));
-                c.put("nrup", hundredths(s.getNrUp()));
-                c.put("nrrsrp", tenths(s.getNrRsrp()));
-                c.put("nrsinr", tenths(s.getNrSinr()));
-                c.put("nrrsrq", tenths(s.getNrRsrq()));
-                c.put("nrrssi", tenths(s.getNrRssi()));
-                c.put("nrpusch", tenths(s.getNrPusch()));
-                c.put("rbs", tenths(s.getRbs()));
-                // As the app's charts take them (Matrix.share): DL QPSK, 16, 64, 256, 1024QAM; UL from π/2-BPSK.
-                c.put("dl64", tenths(share(s.getMods(), 2)));
-                c.put("dl256", tenths(share(s.getMods(), 3)));
-                c.put("dl1024", tenths(share(s.getMods(), 4)));
-                c.put("ul64", tenths(share(s.getUlMods(), 3)));
-                c.put("ul256", tenths(share(s.getUlMods(), 4)));
-                for (int rank = 0; rank < 4; rank++) c.put("rank" + (rank + 1), tenths(share(s.getRanks(), rank)));
-                c.put("rxqual", tenths(s.getRxQual()));
-                // How far apart the first two receive chains hear each LTE carrier (the MIMO page's chart), a column a carrier.
-                List<Double> rx = s.getRxDifferences();
-                for (int k = 0; k < 4; k++) c.put("rxd" + (k + 1), rx != null && k < rx.size() ? tenths(rx.get(k)) : null);
-            }
-            sims.put(String.valueOf(slot + 1), c.json());
+            sims.put(String.valueOf(slot + 1), columns(samples, slot, known));
             cells.put(String.valueOf(slot + 1), servedCells(session, slot, samples));
         }
         JSONArray places = new JSONArray();
@@ -229,6 +218,54 @@ final class Export {
         JSONObject indoor = indoor(session);
         if (indoor != null) out.put("indoor", indoor);
         return out;
+    }
+
+    /**
+     * [samples] of the SIM in [slot] as columns, one a figure; those that stay empty all through are left out. A live log's
+     * pieces ({@code LiveFeed.piece}) are made of the same: glued together they are the finished log's.
+     */
+    static JSONObject columns(List<Sample> samples, int slot, Known known) {
+        Columns c = new Columns();
+        for (Sample s : samples) {
+            c.put("t", s.getAt());
+            c.put("cell", s.getCellId());
+            c.put("rat", s.getRat() == null ? null : s.getRat().name().substring(0, 1));
+            // The serving cell's band and the NR leg's, for the statistics by band (Summary, its CSV and report).
+            c.put("band", s.getBand());
+            c.put("nrband", s.getNrBand());
+            c.put("rsrp", tenths(s.getRsrp()));
+            c.put("rsrq", tenths(s.getRsrq()));
+            c.put("sinr", tenths(s.getSinr()));
+            c.put("rssi", tenths(s.getRssi()));
+            c.put("s1rsrp", tenths(s.getS1Rsrp()));
+            c.put("s1sinr", tenths(s.getS1Sinr()));
+            c.put("s1rssi", tenths(s.getS1Rssi()));
+            c.put("pusch", tenths(s.getPusch()));
+            c.put("down", hundredths(s.getDown()));
+            c.put("up", hundredths(s.getUp()));
+            c.put("nrdown", hundredths(s.getNrDown()));
+            c.put("nrup", hundredths(s.getNrUp()));
+            c.put("nrrsrp", tenths(s.getNrRsrp()));
+            c.put("nrsinr", tenths(s.getNrSinr()));
+            c.put("nrrsrq", tenths(s.getNrRsrq()));
+            c.put("nrrssi", tenths(s.getNrRssi()));
+            c.put("nrpusch", tenths(s.getNrPusch()));
+            c.put("rbs", tenths(s.getRbs()));
+            // As the app's charts take them (Matrix.share): DL QPSK, 16, 64, 256, 1024QAM; UL from π/2-BPSK.
+            c.put("dl64", tenths(share(s.getMods(), 2)));
+            c.put("dl256", tenths(share(s.getMods(), 3)));
+            c.put("dl1024", tenths(share(s.getMods(), 4)));
+            c.put("ul64", tenths(share(s.getUlMods(), 3)));
+            c.put("ul256", tenths(share(s.getUlMods(), 4)));
+            for (int rank = 0; rank < 4; rank++) c.put("rank" + (rank + 1), tenths(share(s.getRanks(), rank)));
+            c.put("rxqual", tenths(s.getRxQual()));
+            // How far apart the first two receive chains hear each LTE carrier (the MIMO page's chart), a column a carrier.
+            List<Double> rx = s.getRxDifferences();
+            for (int k = 0; k < 4; k++) c.put("rxd" + (k + 1), rx != null && k < rx.size() ? tenths(rx.get(k)) : null);
+            // A source with only some of the modem's figures: what it had for whole pages (Known's bits).
+            c.put("partial", known.partial(slot, s.getAt()));
+        }
+        return c.json();
     }
 
     /**
@@ -413,15 +450,15 @@ final class Export {
             out.put("source", snapshot.getSource().name());
             JSONArray sims = new JSONArray();
             for (SimRadio sim : snapshot.getSims()) {
-                SimRadio shownSim = framed(sim, view);
-                JSONObject shown = sim(shownSim);
+                SimRadio shownSim = framed(lastFigures(session, snapshot, sim), view);
+                JSONObject shown = sim(shownSim, session);
                 if (sim.getPrimary() == null && sim.getSlot() >= 0) {
                     Long served = session.lastServedAt(sim.getSlot(), at);
                     if (served != null && session.readingAt(served).getFirst() instanceof Reading.Cells then) {
                         for (SimRadio before : then.getSnapshot().getSims()) {
                             if (before.getSlot() == sim.getSlot() && before.getPrimary() != null) {
                                 shownSim = framed(before, view);
-                                shown = sim(shownSim).put("staleAt", served);
+                                shown = sim(shownSim, session).put("staleAt", served);
                             }
                         }
                     }
@@ -453,14 +490,48 @@ final class Export {
     static SimRadio framed(SimRadio sim, SessionView view) {
         // Without RRC too: the band by a serving cell's and by the country, as the app does.
         NrFrame frame = sim.getSlot() >= 0 ? view.getFrames().get(sim.getSlot()) : null;
-        RadioCell serving = sim.getPrimary();
-        ResolvedSim resolved = new ResolvedSim(sim, null, serving != null ? new ResolvedCell(serving, null, null) : null, List.of(), List.of());
-        ResolvedSim held = LinkHoldKt.withHeld(resolved, view.getLinkHeld());
+        ResolvedSim held = LinkHoldKt.withHeld(resolved(sim), view.getLinkHeld());
         ResolvedSim told = RachKt.withAccessTa(CsiPortsKt.withPorts(held, view.getCsiPorts()), view.getRach());
         ResolvedSim banded = LteBandsKt.withLteBands(NrBandsKt.withPscell(NrBandsKt.withNrBands(told, frame), frame), frame);
         ResolvedSim uplinked = NrBandsKt.withNrUplinks(NrBandsKt.withNrWidths(banded, frame), frame);
         ResolvedSim powered = NrBandsKt.withNrMaxPower(uplinked, sim.getSlot() >= 0 ? view.getBands().get(sim.getSlot()) : null);
         return NrBandsKt.withNrPowerLimit(powered, frame).getSim();
+    }
+
+    static ResolvedSim resolved(SimRadio sim) {
+        RadioCell serving = sim.getPrimary();
+        return new ResolvedSim(sim, null, serving != null ? new ResolvedCell(serving, null, null) : null, List.of(), List.of());
+    }
+
+    /** How far back a SIM's last figures are looked for: LastFigures keeps them less than four seconds. */
+    private static final long LAST_FIGURES_MS = 4_000;
+
+    /**
+     * [sim] of a reading without root, its figures and its call those it last had where the reading lacks them (the app's
+     * LastFigures): a text screen's come beside Android's cells and only while both name the same cell, which after a
+     * handover takes a second or two. A counting modem's are shown as logged.
+     */
+    private static SimRadio lastFigures(ModemSession session, RadioSnapshot snapshot, SimRadio sim) {
+        if (snapshot.getSource() != SourceKind.SHIZUKU) return sim;
+        DiagStats own = sim.getDiag();
+        if (own != null && (own.getRatesMeasured() || own.getSpeech() != null)) return sim;
+        long now = snapshot.getTakenAt();
+        // The readings to keep from, back to the last one with a call.
+        Deque<Map.Entry<Long, SimRadio>> kept = new ArrayDeque<>();
+        steps:
+        for (Long at = session.stepFrom(now, -1); at != null && now - at <= LAST_FIGURES_MS; at = session.stepFrom(at, -1)) {
+            if (!(session.readingAt(at).getFirst() instanceof Reading.Cells cells)) continue;
+            for (SimRadio before : cells.getSnapshot().getSims()) {
+                if (before.getSlot() != sim.getSlot() || before.getDiag() == null) continue;
+                if (before.getDiag().getRatesMeasured()) break steps;
+                kept.push(Map.entry(at, before));
+                if (before.getDiag().getSpeech() != null) break steps;
+            }
+        }
+        if (kept.isEmpty()) return sim;
+        LastFigures figures = new LastFigures();
+        for (Map.Entry<Long, SimRadio> before : kept) figures.fill(resolved(before.getValue()), before.getKey());
+        return figures.fill(resolved(sim), now).getSim();
     }
 
     /** The accesses a page lists: the last one and the ones before it (the app's tracker keeps more). */
@@ -526,7 +597,7 @@ final class Export {
         return out;
     }
 
-    private static JSONObject sim(SimRadio sim) {
+    private static JSONObject sim(SimRadio sim, ModemSession session) {
         JSONObject out = new JSONObject()
                 .put("slot", sim.getSlot())
                 .put("carrier", sim.getCarrier())
@@ -540,6 +611,7 @@ final class Export {
         for (RadioCell cell : sim.getCells()) cells.put(cell(cell));
         out.put("cells", cells);
         Object diag = Dump.of(sim.getDiag());
+        if (diag instanceof JSONObject told && !sim.getDiag().getRatesMeasured()) Known.tell(told, sim, session);
         if (diag != null) out.put("diag", diag);
         return out;
     }

@@ -37,9 +37,11 @@ jar runs on Java 17 or newer: `java -jar viewer/build/efira-mlog.jar` (`--no-bro
 | `EFIRA_MLOG_PORT` | `8792` | The port |
 | `EFIRA_MLOG_HOST` | `127.0.0.1` | `0.0.0.0` to reach it from other machines (no password on the page: only on a network you trust) |
 | `EFIRA_MLOG_BUDGET_MB` | `3072` | Memory for open logs together; a log takes about nine times its size while it is read |
+| `EFIRA_MLOG_TRACE_SECONDS` | `90` | How long an iPhone trace or a field-test log may take to read; more on a slow computer |
 | `EFIRA_MLOG_BROWSER` | | `0`: do not open the browser |
 
-Its files are in `~/.efira-viewer`: open logs in `open/`, deleted when they are closed.
+Its files are in `~/.efira-viewer`: open logs in `open/`, deleted when they are closed or the viewer is stopped. A log
+that could not be read leaves nothing there (`test_leftovers.py` checks it on the built jar).
 
 ## iPhone traces and field-test logs
 

@@ -85,8 +85,21 @@
   // Each change worth knowing of gets a version and its lines here. The pill in the window (and the link under the
   // page before a log) opens the list; a browser that had seen an older version gets a dot on the pill until the list
   // is opened. Nothing opens by itself.
-  const VIEWER = '0.6-alpha';
+  const VIEWER = '0.7-alpha';
   const NEWS = [
+    ['0.7-alpha', '22 Dec 2026', [
+      '«NSA CA Matrix DL» instead of Dual Connectivity: every 5G carrier with beam, CSI-RSRP, CSI-SINR, grants and modulation, next to LTE.',
+      'Dedicated Mode, Qualcomm 5G: PDCCH aggregation levels and DCI formats, DRX, SS-SINR and CSI-SINR per antenna.',
+      'Dedicated Mode: CSI-RSRP and CSI-SINR are the CSI values themselves, a dash where the modem gives none.',
+      'Logs of phones with Snapdragon 855 and a separate X50 modem: 5G next to LTE.',
+      'Samsung logs without root (*#0011#): speeds, power and «VxLTE / VoNR Analysis» with the codec; no rows for what the log doesn’t have.',
+      'Signalling search: short names (mib, sib1, tau, smc), PCI and channel (PCI 245, EARFCN 1300), words in any order; message fields by short names too.',
+      'Signalling filter: a search of message types with «Only these».',
+      'Signalling: more hints for 5G, LTE, 3G and 2G; position, speed and GNSS time in measurement reports as fields.',
+      '5G uplink: carriers the network gave an uplink, silent ones too; no more false second carrier.',
+      'Qualcomm .trp and raw logs: right LTE uplink rate when the log holds only part of the uplink records; a damaged time stamp no longer moves the log days ahead.',
+      'Your own copy of the viewer: a log that could not be read leaves no files behind.',
+    ]],
     ['0.6-alpha', '21 Dec 2026', [
       'Opens field-test logs, .log and .log.gz.',
       'Opens a .trp without the modem’s own packets, from the values its recorder decoded.',
@@ -958,7 +971,7 @@
         grip.setAttribute('aria-hidden', 'true');
         grip.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg>';
         const name = el('span', 't', pageTitle(page, set));
-        const tabName = { ch: 'Charts', mod: 'Modem', sig: 'Signalling', ev: 'Events' }[APP_TABS[page]] || (pageOf(APP_TABS[page]) || {}).label;
+        const tabName = { ch: 'Charts', mod: 'Modem', sig: 'Signalling', ev: 'Events' }[APP_TABS[page]] || (page === 'rach' && l1() ? 'Call' : (pageOf(APP_TABS[page]) || {}).label);
         if (tabName) name.append(el('small', null, tabName));
         const arrow = (cls, label, by) => {
           const b = el('button', 'mv ' + cls);
@@ -2273,7 +2286,8 @@
    * 2020 to 2023), 10 a DIAG log, 16 a SIP message,
    * 18 a DM frame, 19 the MediaTek logger's stream, 30 a GPS sentence, 35 Android's ([kind][JSON], kind 40…44; binary
    * 00/05/20 in logs of 2021).
-   * The modem's records are those of its module (the head's index, 1): another processor's (module FF) are not sent.
+   * The modem's records are those of its module (the head's index, 1). Of module FF (the other processors) only the DIAG
+   * logs of NR (0xB800–0xBFFF) are sent: a Snapdragon 855's 5G modem, an X50, is there.
    * Out: { body: gzip("EFIRADG1" [u32 meta length][meta JSON]) + gzip(the log), modem }; or an Error to show.
    */
   async function fieldLogTrace(file, told) {
@@ -2563,7 +2577,9 @@
         const when = (start >= 0 ? start : Math.max(0, headStart)) + us[0];
         // 03: a DIAG log behind a mask (efira.raw.FieldLog takes it off).
         const modems = (type === modemType || (type === 0x03 && modemType === 0x10)) && buf[at] === modemModule;
-        if (type === 0x00 || modems) {
+        const second = type === 0x10 && modemType === 0x10 && buf[at] === 0xFF && modemModule !== 0xFF && length[0] >= 12
+            && (buf[q + 2] | buf[q + 3] << 8) >>> 11 === 0xB800 >>> 11;
+        if (type === 0x00 || modems || second) {
           await put(buf.subarray(at, end));
           if (modems) modemRecords++;
         } else if (type === 0x16 && buf[at] !== 0xFF && length[0] >= 16) {
@@ -3705,6 +3721,7 @@
       read = await ask('/api/mlog/log');
       if (opening.shown) stageOpening(1);
       figured = null;
+      called = null;
       if (read.readings || read.places || read.indoor) series = await ask('/api/mlog/series');
     } catch (failed) {
       if (opening.shown) hideOpening(true);
@@ -4056,8 +4073,8 @@
     rows = (log.m || []).map((m, i) => {
       const layer = layers[m[2]] || '?';
       const facts = m[8] || [];
-      const hay = [m[5], m[4] || '', m[6] != null ? 'pci ' + m[6] : '', m[7] != null ? String(m[7]) : '', layer, ...facts.map((f) => f[0])].join(' ').toLowerCase();
-      return { i, at: m[0], sim: m[1], layer, dir: m[3], ch: m[4], line: m[5], pci: m[6], arfcn: m[7], facts, hay, k: m[9] == null ? -1 : m[9] };
+      const hay = [m[5], m[4] || '', SEARCH.cell(m[6], m[7], layer === 'UMTS'), layer, ...facts.map((f) => f[0]), m[10] || ''].join(' ').toLowerCase();
+      return { i, at: m[0], sim: m[1], layer, dir: m[3], ch: m[4], line: m[5], pci: m[6], arfcn: m[7], facts, hay, runs: SEARCH.runs(m[5], m[10]), k: m[9] == null ? -1 : m[9] };
     });
     readKinds();
     events = (log.e || []).map((e) => ({ at: e[0], sim: e[1], title: e[2], detail: e[3] }));
@@ -5123,7 +5140,7 @@
         const b = menuItem(phoneTitle(key), count != null ? count.toLocaleString('en') : null, () => showTab(key));
         const app = TAB_APPS[key];
         b.classList.toggle('cur', key === tab);
-        b.classList.toggle('off', !!set && !!app && !there.has(app));
+        b.classList.toggle('off', !!set && !!app && (!there.has(app) || callOver(app, dataSim, moment)));
         return b;
       });
       menu.replaceChildren(...items);
@@ -5883,6 +5900,146 @@
     return el('p', 'empty', text);
   }
 
+  // ── The searches' words, as the app's (SearchWords, L3Kinds, FieldSearch). Windows takes it whole (playback/search.js) ──
+  const SEARCH = (() => {
+    const LABELLED = /^(pci|psc|nr-?arfcn|[eu]?arfcn)[:=#]?(\d+)?$/;
+    const TOGETHER_MIN = 5;
+    // Short names by the fields that hold them.
+    const FIELDS = {
+      pci: ['physCellId'], psc: ['primaryScramblingCode'], tac: ['trackingAreaCode'], lac: ['locationAreaCode'], eci: ['cellIdentity'], nci: ['cellIdentity'],
+      arfcn: ['carrierFreq', 'absoluteFrequencySSB', 'absoluteFrequencyPointA', 'ssbFrequency'], earfcn: ['carrierFreq'], scs: ['subcarrierSpacing'],
+    };
+    const digit = (c) => c >= '0' && c <= '9';
+    const apart = (c) => c === ' ' || c === '\t' || c === ':' || c === '-' || c === '_';
+
+    /** Lower-case words of a search; a cell's code or channel with its number is one: «PCI 245», «earfcn:1300» → «arfcn 1300». */
+    function words(query) {
+      const parts = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const out = [];
+      for (let i = 0; i < parts.length; i++) {
+        const label = LABELLED.exec(parts[i]);
+        if (!label) {
+          out.push(parts[i]);
+          continue;
+        }
+        const number = label[2] || (/^\d+$/.test(parts[i + 1] || '') ? parts[++i] : '');
+        const name = label[1] === 'pci' || label[1] === 'psc' ? label[1] : 'arfcn';
+        out.push(number ? name + ' ' + number : name);
+      }
+      return out;
+    }
+
+    /** A cell as words() writes it, for the text searched; in UMTS its code also as «psc». */
+    function cell(pci, arfcn, umts) {
+      return [pci != null ? 'pci ' + pci : '', pci != null && umts ? 'psc ' + pci : '', arfcn != null ? 'arfcn ' + arfcn : ''].filter(Boolean).join(' ');
+    }
+
+    /** Whether [word] is in [text] (lower case), with [start] at a word's start; the number of a block, code or channel whole: «sib1» is not SIB13. */
+    function holds(text, word, start) {
+      const whole = digit(word.slice(-1)) && (word.startsWith('si') || word.includes(' '));
+      for (let at = text.indexOf(word); at >= 0; at = text.indexOf(word, at + 1)) {
+        if ((!whole || !digit(text.charAt(at + word.length))) && (!start || at === 0 || !/[\p{L}\p{N}]/u.test(text[at - 1]))) return true;
+      }
+      return false;
+    }
+
+    /** The names of a message's line («Name//Inside : detail») and its [others] without spaces and hyphens from each word on, each after a bar. */
+    const known = new Map();
+    function runs(line, others) {
+      const names = line.split(' : ')[0];
+      const key = names + '\n' + (others || '');
+      let out = known.get(key);
+      if (out == null) {
+        out = '';
+        for (const name of [...names.split('//'), others || '']) {
+          const parts = name.toLowerCase().split(' ').map((p) => p.replace(/[^\p{L}\p{N}]/gu, '')).filter(Boolean);
+          parts.forEach((_, i) => { out += '|' + parts.slice(i).join(''); });
+        }
+        known.set(key, out);
+      }
+      return out;
+    }
+
+    /** Whether [word] begins one of runs(): «rrcreconfiguration», «securitymode». */
+    function together(joined, word) {
+      if (word.includes(' ')) return false;
+      const run = word.replace(/[^\p{L}\p{N}]/gu, '');
+      if (run.length < TOGETHER_MIN) return false;
+      const whole = digit(run.slice(-1));
+      for (let at = joined.indexOf('|' + run); at >= 0; at = joined.indexOf('|' + run, at + 1)) {
+        if (!whole || !digit(joined.charAt(at + 1 + run.length))) return true;
+      }
+      return false;
+    }
+
+    // A minus before a number and after a space.
+    const signed = (text, at) => text[at] === '-' && at > 0 && text[at - 1] === ' ' && at + 1 < text.length && digit(text[at + 1]);
+
+    /** The end of [name] in [text] from [at] (both lower case), −1 if not there: separators typed stand for any or none, a hyphen not typed is passed over. */
+    function looseEnd(text, at, name) {
+      let i = at;
+      let j = 0;
+      while (j < name.length) {
+        if (apart(name[j]) && !signed(name, j)) {
+          if (i === at) return -1;
+          while (j < name.length && apart(name[j]) && !signed(name, j)) j++;
+          if (j === name.length) return i;
+          while (i < text.length && apart(text[i]) && !(signed(name, j) && signed(text, i))) i++;
+          continue;
+        }
+        if (i >= text.length) return -1;
+        if (text[i] !== name[j]) {
+          if (i === at || (text[i] !== '-' && text[i] !== '_')) return -1;
+          i++;
+          if (i >= text.length || text[i] !== name[j]) return -1;
+        }
+        i++;
+        j++;
+      }
+      return i;
+    }
+
+    /**
+     * What a search finds in a decoded message's [texts], case aside: per text the [from, to] pairs, in order and apart. The
+     * query as typed; the field a short name stands for («pci 245»: «physCellId : 245»); where no text has it as typed, the
+     * query with separators aside («qrxlevmin»).
+     */
+    function fields(texts, query) {
+      const asked = query.trim().toLowerCase();
+      if (!asked) return texts.map(() => []);
+      const lower = texts.map((t) => t.toLowerCase());
+      const typed = lower.some((t) => t.includes(asked));
+      const name = asked.split(/\s/, 1)[0];
+      const names = (Object.hasOwn(FIELDS, name) ? FIELDS[name] : []).map((f) => f.toLowerCase() + asked.slice(name.length));
+      // Digits alone are left as typed: apart they would join numbers.
+      if (!typed && (asked.match(/[\p{L}\p{N}]/gu) || []).length >= 3 && /\p{L}/u.test(asked)) names.push(asked);
+      return lower.map((text) => {
+        const seek = [];
+        if (typed) seek.push((from) => { const at = text.indexOf(asked, from); return at < 0 ? null : [at, at + asked.length]; });
+        for (const n of names) {
+          seek.push((from) => {
+            for (let at = text.indexOf(n[0], from); at >= 0; at = text.indexOf(n[0], at + 1)) {
+              const to = looseEnd(text, at, n);
+              if (to >= 0) return [at, to];
+            }
+            return null;
+          });
+        }
+        const next = seek.map((find) => find(0));
+        const out = [];
+        for (;;) {
+          let best = null;
+          for (const n of next) if (n && (!best || n[0] < best[0])) best = n;
+          if (!best) return out;
+          out.push(best);
+          seek.forEach((find, i) => { if (next[i] && next[i][0] < best[1]) next[i] = find(best[1]); });
+        }
+      });
+    }
+
+    return { words, cell, holds, runs, together, fields };
+  })();
+
   // ── The app's «Filter»: the kinds of messages by group, channel (protocol) and name, each on or off ──
   // Kept as the app keeps it (its «modemSignallingHidden»): kinds' ids «GROUP|channel|name», «GROUP|channel|*» for a
   // whole channel, «GROUP|*» for a group — a kind first met in another log stays off with its channel.
@@ -5901,7 +6058,8 @@
     });
     sfTree = (log.kindTree || []).map(([name, title, subs]) => {
       const group = { name, title, wild: name + '|*', subs: [] };
-      group.subs = subs.map(([sub, names]) => ({ title: sub, wild: name + '|' + sub + '|*', kinds: names.map((n) => ({ id: name + '|' + sub + '|' + n, group: name, sub, name: n })) }));
+      // [others]: more names a search finds the kinds by; none from an older engine.
+      group.subs = subs.map(([sub, names, others]) => ({ title: sub, wild: name + '|' + sub + '|*', kinds: names.map((n, i) => ({ id: name + '|' + sub + '|' + n, group: name, sub, name: n, others: (others && others[i]) || '' })) }));
       group.kinds = group.subs.flatMap((s) => s.kinds);
       return group;
     });
@@ -5960,16 +6118,52 @@
   }
 
   function sfToggleKind(group, sub, kind) {
-    let next = [...sfHidden];
-    if (!sfHides(kind)) {
-      next.push(kind.id);
-      sfSet(sfCollapsed(group, next));
-      return;
-    }
+    sfSet(sfHides(kind) ? sfShown([...sfHidden], group, sub, kind) : sfCollapsed(group, [...sfHidden, kind.id]));
+  }
+
+  /** What is hidden, [next], with the kind out of it: a channel or group off as a whole becomes its other kinds or channels. */
+  function sfShown(next, group, sub, kind) {
     next = next.filter((id) => id !== kind.id);
     if (next.includes(group.wild)) next = next.filter((id) => id !== group.wild).concat(group.subs.filter((s) => s !== sub).map((s) => s.wild), [sub.wild]);
     if (next.includes(sub.wild)) next = next.filter((id) => id !== sub.wild).concat(sub.kinds.filter((k) => k.id !== kind.id).map((k) => k.id));
+    return next;
+  }
+
+  // ── The search of the kinds (the app's KindSearch): found by the starts of words in their group, channel and name ──
+  // Names a group's kinds are found by besides its title.
+  const SF_WORDS = { LTE_RRC: 'lte', IMS: 'sip', POSITIONING: 'lpp ulp supl', PC5: 'pc5 v2x sidelink' };
+  let sfQuery = [];
+
+  /** The kinds found, in the tree's order, each with its channel and group. */
+  function sfFound() {
+    const out = [];
+    for (const group of sfTree) {
+      for (const sub of group.subs) {
+        const where = [group.title, SF_WORDS[group.name] || '', sub.title, ''].join(' ');
+        for (const kind of sub.kinds) {
+          const text = (where + kind.name + ' ' + kind.others).toLowerCase();
+          const runs = SEARCH.runs(kind.name, kind.others);
+          if (sfQuery.every((w) => SEARCH.holds(text, w, true) || SEARCH.together(runs, w))) out.push({ group, sub, kind });
+        }
+      }
+    }
+    return out;
+  }
+
+  function sfShowFound(found, from) {
+    sfSet(found.reduce((next, { group, sub, kind }) => sfShown(next, group, sub, kind), from));
+  }
+
+  function sfHideFound(found) {
+    let next = [...new Set([...sfHidden, ...found.filter((f) => !sfHides(f.kind)).map((f) => f.kind.id)])];
+    for (const group of new Set(found.map((f) => f.group))) next = sfCollapsed(group, next);
     sfSet(next);
+  }
+
+  /** Whether the kinds shown are exactly the [found]. */
+  function sfOnly(found) {
+    const ids = new Set(found.map((f) => f.kind.id));
+    return sfTree.every((group) => group.kinds.every((k) => ids.has(k.id) !== sfHides(k)));
   }
 
   function sfCollapsed(group, list) {
@@ -6189,9 +6383,13 @@
   const SF_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
   const SF_MINUS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 12h12"/></svg>';
 
-  /** The filter's lines as the app's sheet: the groups, a group open its channels, a channel open its kinds; counted in the list. */
-  function sfDraw() {
+  /**
+   * The filter's lines as the app's sheet: the groups, a group open its channels, a channel open its kinds; counted in the list.
+   * While searching, the kinds found instead; [glide]: rows that stay move to their new places, those gone fade.
+   */
+  function sfDraw(glide = false) {
     const list = $('sf-list');
+    const was = glide && !matchMedia('(prefers-reduced-motion: reduce)').matches ? { rows: sfPlaces(list), height: list.offsetHeight } : null;
     const before = new Set([...list.children].map((n) => n.dataset.key));
     const counts = new Map();
     for (const r of rows) {
@@ -6212,7 +6410,7 @@
         row.append(cv);
       }
       row.append(el('span', 'nm', title));
-      if (count > 0) row.append(el('span', 'ct', count.toLocaleString('en')));
+      if (count > 0) row.append(el('span', 'sf-c', count.toLocaleString('en')));
       const box = el('button', 'tb');
       box.type = 'button';
       box.setAttribute('role', 'checkbox');
@@ -6233,6 +6431,40 @@
       sfOpen.has(id) ? sfOpen.delete(id) : sfOpen.add(id);
       sfDraw();
     };
+    if (sfQuery.length) {
+      const found = sfFound();
+      sfCount(found.length);
+      if (found.length) {
+        const kinds = found.map((f) => f.kind);
+        const tick = sfTick(kinds);
+        const all = () => (tick === 'on' ? sfHideFound(found) : sfShowFound(found, [...sfHidden]));
+        line('found', 0, 'All found', 0, tick, null, all, all);
+        const only = el('button', 'sf-only', 'Only these');
+        only.type = 'button';
+        only.disabled = sfOnly(found);
+        only.addEventListener('click', (e) => {
+          e.stopPropagation();
+          sfShowFound(found, sfTree.map((g) => g.wild));
+        });
+        lines[0].querySelector('.nm').after(only);
+      } else {
+        const none = el('div', 'sf-none', 'No matching message types');
+        none.dataset.key = 'none';
+        lines.push(none);
+      }
+      for (const { group, sub, kind } of found) {
+        const toggle = () => sfToggleKind(group, sub, kind);
+        line('found|' + kind.id, 0, kind.name, counts.get(kind.id) || 0, sfHides(kind) ? 'off' : 'on', null, toggle, toggle);
+        const row = lines[lines.length - 1];
+        row.classList.replace('l0', 'l2');
+        row.classList.add('two');
+        row.querySelector('.nm').append(el('small', null, [group.title, sub.title].filter(Boolean).join(' · ')));
+      }
+      list.replaceChildren(...lines);
+      if (was) sfGlide(list, was);
+      return;
+    }
+    sfCount(null);
     for (const group of sfTree) {
       const groupOpen = sfOpen.has(group.name);
       line(group.name, 0, group.title, sum(group.kinds), sfTick(group.kinds), groupOpen, () => flip(group.name), () => sfToggleGroup(group));
@@ -6250,7 +6482,70 @@
       }
     }
     list.replaceChildren(...lines);
+    list.style.removeProperty('--rest');
+    if (was) sfGlide(list, was);
   }
+
+  /** The rows in sight and where they are in the list. */
+  function sfPlaces(list) {
+    const from = list.scrollTop;
+    const to = from + list.clientHeight;
+    return new Map([...list.children].filter((n) => !n.classList.contains('leaving') && n.offsetTop + n.offsetHeight > from && n.offsetTop < to).map((n) => [n.dataset.key, { node: n, top: n.offsetTop - from }]));
+  }
+
+  function sfGlide(list, was) {
+    const motion = { duration: 180, easing: 'cubic-bezier(.2, 0, 0, 1)' };
+    list.scrollTop = 0;
+    if (list.offsetHeight !== was.height) list.animate([{ height: was.height + 'px' }, { height: list.offsetHeight + 'px' }], motion);
+    const rows = new Map([...list.children].map((n) => [n.dataset.key, n]));
+    for (const [key, { node, top }] of was.rows) {
+      const now = rows.get(key);
+      if (now) {
+        const by = top - now.offsetTop;
+        if (by) now.animate([{ transform: 'translateY(' + by + 'px)' }, { transform: 'none' }], motion);
+      } else {
+        node.classList.remove('new');
+        node.classList.add('leaving');
+        node.style.top = top + 'px';
+        node.setAttribute('aria-hidden', 'true');
+        node.inert = true;
+        list.append(node);
+        // By the clock: a page in the background runs no animation to its end.
+        setTimeout(() => node.remove(), 150);
+      }
+    }
+  }
+
+  /** How many kinds the search finds; null without one. */
+  function sfCount(n) {
+    const count = $('sf-n');
+    count.classList.toggle('shown', n != null);
+    // The last number stays while it fades.
+    if (n == null) return;
+    count.textContent = String(n);
+    count.classList.toggle('none', n === 0);
+  }
+
+  /** The search as typed. While it is on, the list keeps the height it had, so that the panel does not jump. */
+  function sfSearch() {
+    const next = SEARCH.words($('sf-q').value);
+    $('sf-qx').classList.toggle('shown', $('sf-q').value.length > 0);
+    $('sf-qx').tabIndex = $('sf-q').value ? 0 : -1;
+    if (next.join('\n') === sfQuery.join('\n')) return;
+    const list = $('sf-list');
+    if (!sfQuery.length) {
+      for (const motion of list.getAnimations()) motion.cancel();
+      list.style.setProperty('--rest', Math.max(0, list.offsetHeight - 6) + 'px');
+    }
+    sfQuery = next;
+    sfDraw(true);
+  }
+  $('sf-q').addEventListener('input', sfSearch);
+  $('sf-qx').addEventListener('click', () => {
+    $('sf-q').value = '';
+    sfSearch();
+    $('sf-q').focus();
+  });
 
   let sfTimer = 0;
   function sfPanel(open) {
@@ -6260,6 +6555,8 @@
     clearTimeout(sfTimer);
     if (show) {
       $('sf-list').replaceChildren();
+      $('sf-q').value = '';
+      sfSearch();
       sfDraw();
       $('sf-chips').dataset.settled = '0';
       sfNaming = null;
@@ -6304,6 +6601,12 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !$('sigfilter').hidden) {
       e.stopImmediatePropagation();
+      // In the search: what is typed goes first.
+      if (e.target === $('sf-q') && $('sf-q').value) {
+        $('sf-q').value = '';
+        sfSearch();
+        return;
+      }
       sfPanel(false);
       $('sig-filter').focus();
     }
@@ -6464,7 +6767,7 @@
     $('q').addEventListener('input', () => {
       clearTimeout(typing);
       typing = setTimeout(() => {
-        query = $('q').value.toLowerCase().split(/\s+/).filter(Boolean);
+        query = SEARCH.words($('q').value);
         filter();
       }, 120);
     });
@@ -6473,7 +6776,7 @@
   }
 
   function filter() {
-    shown = rows.filter((r) => (!sigSim || r.sim === sigSim) && (!picked.size || picked.has(r.layer)) && !(r.k >= 0 && sfOff[r.k]) && query.every((term) => r.hay.includes(term)));
+    shown = rows.filter((r) => (!sigSim || r.sim === sigSim) && (!picked.size || picked.has(r.layer)) && !(r.k >= 0 && sfOff[r.k]) && query.every((term) => SEARCH.holds(r.hay, term) || SEARCH.together(r.runs, term)));
     $('count').textContent = shown.length === rows.length ? rows.length.toLocaleString('en') + ' messages' : shown.length.toLocaleString('en') + ' of ' + rows.length.toLocaleString('en') + ' messages';
     sigList.set(shown);
   }
@@ -6699,7 +7002,8 @@
   function nrHead(s, leg, anchor) {
     const legs = (s.diag && s.diag.nr) || [];
     const carrier = legs.find((x) => x.pcell !== false) || legs[0] || null;
-    const modem = !!s.diag;
+    const shown = shownRows(s);
+    const modem = !!s.diag && shown.all;
     const frequency = leg.arfcn != null ? nrArfcnMhz(leg.arfcn).toFixed(2).replace('.', ',') + ' MHz' : null;
     const width = carrier && carrier.bandwidthMhz != null ? carrier.bandwidthMhz + ' MHz' : leg.bandwidthKhz != null ? leg.bandwidthKhz / 1000 + ' MHz' : null;
     const band = leg.band ? bandFrequency(leg.band) || bandLabel(leg.band) : null;
@@ -6711,6 +7015,17 @@
     const out = [top];
     const steps = (s.diag && s.diag.nrTimingAdvance) ?? (anchor.rat === 'NR' ? anchor.ta : null);
     const ta = steps != null ? String(steps) : leg.taUs != null ? leg.taUs + ' µs' : null;
+    // Of a source with only some of the figures, the bars its log has.
+    const bars = !s.diag || modem ? [] : [
+      shown.nr('ulPucch') && ['PUCCH Tx', tableBar('TX_POWER', carrier && carrier.ulPucch, 'NR', ' dBm')],
+      shown.nr('ulPower') && ['PUSCH Tx', tableBar('TX_POWER', carrier && carrier.ulPower, 'NR', ' dBm')],
+      shown.totals('nrTxPower') && ['TxPower', tableBar('TX_POWER', totalsOf(s.diag).nrTxPower, 'NR', ' dBm')],
+      shown.nr('bler') && ['BLER', tableBar('BLER', carrier && carrier.bler, 'NR', ' %')],
+    ].filter(Boolean);
+    if (bars.length) {
+      out.push(weighed(facts(...bars.flat(), 'TA', ta), [...bars.map(() => 1), 0.5]));
+      return out;
+    }
     if (!modem && ta == null) return out;
     out.push(modem
       ? weighed(facts('PUCCH Tx', tableBar('TX_POWER', carrier && carrier.ulPucch, 'NR', ' dBm'), 'PUSCH Tx', tableBar('TX_POWER', carrier && carrier.ulPower, 'NR', ' dBm'),
@@ -6739,13 +7054,16 @@
       if (mhz2) band.append(el('small', null, ' ' + mhz2));
     } else band.append(DASH);
     const lines = [['LTE Band', band]];
-    if (s.diag) lines.push(['eNB Tx/Dev. Rx', first ? antennaPair(first) || '– x –' : '– x –']);
+    const shown = shownRows(s);
+    if (s.diag && shown.lte('txAntennas', 'rxAntennas')) lines.push(['eNB Tx/Dev. Rx', first ? antennaPair(first) || '– x –' : '– x –']);
     const dl = c.arfcn != null ? lteDownlinkMhz(c.arfcn) : null;
     lines.push(['EARFCN/Freq DL', c.arfcn != null ? [String(c.arfcn), dl != null ? dl.toFixed(1).replace('.', ',') + ' MHz' : null].filter(Boolean).join(' / ') : null]);
     lines.push(['Bandwidth', mhz(c.bandwidthKhz)]);
     lines.push(['Carrier RSSI', tableBar('RSSI', c.rssi, 'LTE', ' dBm')]);
     lines.push(['RSRQ', tableBar('RSRQ', c.rsrq, 'LTE', ' dB')]);
-    if (s.diag) {
+    if (s.diag && !shown.all) {
+      if (shown.totals('lteTxPower')) lines.push(['TxPower', tableBar('TX_POWER', totalsOf(s.diag).lteTxPower, 'LTE', ' dBm')]);
+    } else if (s.diag) {
       lines.push(['PUSCH / PUCCH', tableBar('TX_POWER', first && first.ulPower, 'LTE', ' dBm'), tableBar('TX_POWER', first && first.ulPucch, 'LTE', ' dBm')]);
       lines.push(['PDSCH BLER', tableBar('BLER', first && first.bler, 'LTE', ' %')]);
     }
@@ -7013,11 +7331,14 @@
     const carriers = diag ? [...(diag.carriers || []).map((x) => ['LTE', x]), ...(diag.nr || []).map((x) => ['NR', x])] : [];
     if (carriers.length) {
       card.append(el('h4', null, 'Carriers · from the modem'));
-      card.append(carrierTable(carriers));
+      const shown = shownRows(s);
+      card.append(carrierTable(carriers, shown));
+      const [goesDown, goesUp] = waysOf(shown);
       const sum = el('p', 'dsum');
-      const total = (v) => (v == null ? '—' : v.toFixed(2));
-      sum.append('Down ', el('b', null, total(diag.totalMbps) + ' Mbps'), ' · Up ', el('b', null, total(diag.totalUlMbps) + ' Mbps'));
-      card.append(sum);
+      const total = (v) => el('b', null, (v == null ? '—' : shown.all ? v.toFixed(2) : trim(v)) + ' Mbps');
+      if (goesDown) sum.append('Down ', total(diag.totalMbps));
+      if (goesUp) sum.append(goesDown ? ' · Up ' : 'Up ', total(diag.totalUlMbps));
+      if (goesDown || goesUp) card.append(sum);
     }
     return card;
   }
@@ -7105,25 +7426,32 @@
     return bar2;
   }
 
-  function carrierTable(list) {
+  function carrierTable(list, shown) {
     const fixed = (v, digits) => (v == null ? null : number(v, digits));
-    return table(['', 'Band', 'Channel', 'PCI', 'BW', 'DL Mbps', 'UL Mbps', 'MCS', 'BLER %', 'Mod', 'Layers', 'RB'], list.map(([rat, x]) => {
+    // The columns the log has (all of them from a modem that counts), each by its place in the row below.
+    const either = (...names) => shown.lte(...names) || shown.nr(...names);
+    const heads = [
+      ['', true], ['Band', true], ['Channel', true], ['PCI', true], ['BW', either('bandwidthMhz')], ['DL Mbps', either('downMbps')], ['UL Mbps', either('upMbps')],
+      ['MCS', either('mcs')], ['BLER %', either('bler')], ['Mod', either('modulation')], ['Layers', either('layers')], ['RB', either('rbs')],
+    ];
+    const kept = (cells) => cells.filter((_, k) => heads[k][1]);
+    return table(kept(heads).map(([head]) => head), list.map(([rat, x]) => {
       const tr = el('tr');
-      tr.append(
+      tr.append(...kept([
         td(rat + (x.pcell ? ' P' : ''), 'r'),
         td(x.band != null ? (rat === 'NR' ? 'n' : 'B') + x.band : null),
         td(x.earfcn != null ? x.earfcn : x.arfcn),
         td(x.pci),
         td(x.bandwidthMhz != null ? x.bandwidthMhz + ' MHz' : null),
-        td(fixed(x.mbps, 2)),
-        td(fixed(x.ulMbps, 2)),
+        td(shown.all ? fixed(x.mbps, 2) : trim(x.downMbps)),
+        td(shown.all ? fixed(x.ulMbps, 2) : trim(x.upMbps)),
         // As the app's CA tables: MCS and RB blue bars (31; 100 RB on LTE, 273 on NR), BLER the legend's.
         td(amt(x.mcs, 31, 1)),
         td(x.bler != null ? lvl(Math.round(x.bler * 10) / 10, 'bler', '', rat === 'NR' ? 'NR' : 'LTE', dataSim) : null),
         td(x.modulation),
         td(fixed(x.layers, 1)),
         td(amt(x.rbs, rat === 'NR' ? 273 : 100, 0)),
-      );
+      ]));
       return tr;
     }));
   }
@@ -7168,14 +7496,15 @@
     const mode = { 'nr-nsa': 'NSA', 'nr-sa': 'SA', gsm: 'GSM', wcdma: 'WCDMA' }[set] || 'LTE';
     switch (page) {
       case 'graph': return plain ? 'Cell Graphing' : mode + ' Cell Graphing';
-      case 'rach': return { 'nr-sa': 'SA Access Channel', 'nr-nsa': 'NSA Access Channel', gsm: 'GSM RACH Analysis', wcdma: 'WCDMA RACH Analysis' }[set] || 'LTE RACH Analysis';
+      // Without the signalling it holds the call alone.
+      case 'rach': return l1() ? (set === 'nr-sa' ? 'VoNR Analysis' : 'VxLTE Analysis') : { 'nr-sa': 'SA Access Channel', 'nr-nsa': 'NSA Access Channel', gsm: 'GSM RACH Analysis', wcdma: 'WCDMA RACH Analysis' }[set] || 'LTE RACH Analysis';
       case 'sessions': return plain ? 'Sessions' : { 'nr-sa': 'SA Sessions', gsm: 'GPRS Data PDP Context', wcdma: 'WCDMA UTRA Sessions' }[set] || 'EUTRA Sessions';
       case 'mimo': return 'LTE MIMO';
       case 'ca-ul': return mode + ' CA Matrix UL';
       case 'spatial': return 'LTE MIMO Spatial';
       case 'ca-dl': return { 'nr-nsa': 'EUTRA CA Matrix', 'nr-sa': 'SA CA Matrix DL' }[set] || 'LTE CA Matrix DL';
       case 'lte-ul': return 'LTE CA Matrix UL';
-      case 'dual': return 'NSA Dual Connectivity';
+      case 'dual': return 'NSA CA Matrix DL';
       case 'cells': return 'Cell Table';
       case 'config': return set === 'gsm' ? 'GSM Cell Config' : plain ? 'Cell Configurations' : mode + ' Cell Configurations';
       case 'data': return plain ? 'Data Metrics' : set === 'gsm' ? 'GPRS Data Metrics' : mode + ' Data Metrics';
@@ -7202,14 +7531,33 @@
   }
 
   /**
-   * A set's pages for this log: PageOrder.defaultPages — a MediaTek modem's L1 read without root (through the RIL) has the
-   * pages of its mode as with root, but never the signalling, the random access or Dedicated Mode.
+   * A set's pages for this log: PageOrder.defaultPages — figures read without root (a MediaTek modem's L1 through the RIL, the
+   * *#0011# menu) have the pages of their mode as with root, but never the signalling, the random access or Dedicated Mode;
+   * the random access's page is the call's there, in a log with one, on LTE and NR.
    */
   function setPages(set) {
-    return l1() && set !== 'plain' ? SET_PAGES[set].filter((page) => !L1_LESS.includes(page)) : SET_PAGES[set];
+    if (!l1() || set === 'plain') return SET_PAGES[set];
+    return SET_PAGES[set].filter((page) => !L1_LESS.includes(page) || (page === 'rach' && set !== 'wcdma' && set !== 'gsm' && hadCall()));
   }
 
   const L1_LESS = ['rach', 'signalling', 'dedicated'];
+
+  /** Some SIM of the log had a call its source told of by the codec alone. */
+  function hadCall() {
+    if (called == null) called = !!(series && series.sims) && Object.values(series.sims).some((c) => partialOf(c) & PARTIAL.call);
+    return called;
+  }
+
+  /** The SIM was in such a call at [at]. */
+  function callAt(sim, at) {
+    const c = columns(sim);
+    return !!(c && c.partial && c.t.length) && !!(c.partial[Math.max(0, upTo(c.t, at) - 1)] & PARTIAL.call);
+  }
+
+  /** The page [app] is the call's and the SIM has none at [at]: the app takes the page away then. */
+  function callOver(app, sim, at) {
+    return app === 'rach' && l1() && !callAt(sim, at);
+  }
 
   /**
    * With root, the log has its signalling and the modem's own figures; a MediaTek modem's L1 read without root (Shizuku,
@@ -7225,14 +7573,36 @@
     return rows.length === 0 && modemFigures();
   }
 
-  /** The charts' columns the app fills from the modem's own figures alone (sampleOf: RBs, modulations, ranks, power, rates). */
-  const FIGURE_COLUMNS = ['rbs', 'pusch', 'nrpusch', 'down', 'up', 'nrdown', 'nrup', 'dl64', 'dl256', 'dl1024', 'ul64', 'ul256', 'rank1', 'rank2', 'rank3', 'rank4', 'rxd1'];
+  /**
+   * The charts' columns the app fills from the modem's own figures alone (sampleOf: RBs, modulations, ranks, power, rates), and
+   * "partial": a reading of a source with only some of them, bits for what it had.
+   */
+  const FIGURE_COLUMNS = ['rbs', 'pusch', 'nrpusch', 'down', 'up', 'nrdown', 'nrup', 'dl64', 'dl256', 'dl1024', 'ul64', 'ul256', 'rank1', 'rank2', 'rank3', 'rank4', 'rxd1', 'partial'];
+  /** Known.java's bits: levels per receive antenna, a rank or a transmission mode, a transmit power with no channel named, a call. */
+  const PARTIAL = { antennas: 1, rank: 2, power: 4, call: 8 };
   let figured = null;
+  let called = null;
 
   /** Some reading of the log had the modem's own figures (DiagStats): a column of them in any SIM's charts. */
   function modemFigures() {
     if (figured == null) figured = !!(series && series.sims) && Object.values(series.sims).some((c) => FIGURE_COLUMNS.some((key) => c[key]));
     return figured;
+  }
+
+  /** The bits of "partial" the readings of [c] had together; null for a SIM without such readings. */
+  function partialOf(c) {
+    return c && c.partial ? c.partial.reduce((all, bits) => all | (bits || 0), 0) : null;
+  }
+
+  /**
+   * The app's pages the SIM's source never had a figure for (ShownRows.missing): MIMO without levels per antenna, Spatial without
+   * a rank or a transmission mode. None where a source that counts gave some of the readings (a rate without "partial").
+   */
+  function missingPages(sim) {
+    const c = columns(sim);
+    const had = partialOf(c);
+    if (had == null || c.t.some((_, i) => c.partial[i] == null && c.down && c.down[i] != null)) return [];
+    return [had & PARTIAL.antennas ? null : 'mimo', had & PARTIAL.rank ? null : 'spatial'].filter(Boolean);
   }
 
   /** The mode of the SIM's reading [i]: NR alone, LTE with an NR leg beside it, LTE, 3G, 2G; null without one. */
@@ -7290,20 +7660,21 @@
   function markTabModes() {
     if (!hasReadings) return;
     const set = setAt(dataSim, moment);
-    if (set === tabsSet) return;
-    tabsSet = set;
+    const over = !!set && callOver('rach', dataSim, moment);
+    const state = over ? set + ' no call' : set;
+    if (state === tabsSet) return;
+    tabsSet = state;
     const there = new Set(set ? setPages(set) : []);
+    const away = (app) => !!set && !!app && (!there.has(app) || (over && app === 'rach'));
     for (const b of $('tabs').children) {
       const app = TAB_APPS[b.dataset.tab];
-      const off = !!set && !!app && !there.has(app);
+      const off = away(app);
       b.classList.toggle('off', off);
-      if (off) b.title = 'Not a page of ' + SET_NAMES[set] + ', the mode at this moment: the SIM is in its mode at other moments';
-      else b.removeAttribute('title');
+      if (!off) b.removeAttribute('title');
+      else if (there.has(app)) b.title = 'No call at this moment: the SIM is in one at other moments';
+      else b.title = 'Not a page of ' + SET_NAMES[set] + ', the mode at this moment: the SIM is in its mode at other moments';
     }
-    for (const dot of $('dcap').children) {
-      const app = TAB_APPS[dot.dataset.tab];
-      dot.classList.toggle('off', !!set && !!app && !there.has(app));
-    }
+    for (const dot of $('dcap').children) dot.classList.toggle('off', away(TAB_APPS[dot.dataset.tab]));
     if (layout === 'narrow') pageHeading(0);
   }
 
@@ -7314,7 +7685,7 @@
     { key: 'p-cadl', label: 'CA DL', draw: caDownPage, figures: true, modes: ['LTE', 'NSA', 'SA'] },
     { key: 'p-caul', label: 'CA UL', draw: caUpPage, figures: true, modes: ['LTE', 'NSA', 'SA'] },
     { key: 'p-lteul', label: 'LTE UL', draw: lteUpPage, figures: true, modes: ['NSA'] },
-    { key: 'p-dual', label: 'Dual', draw: dualPage, figures: true, modes: ['NSA'] },
+    { key: 'p-dual', label: 'NR DL', draw: nrLegDownPage, figures: true, modes: ['NSA'] },
     { key: 'p-mimo', label: 'MIMO', draw: mimoPage, figures: true, modes: ['LTE'], charts: ['eNB TX antenna differences'] },
     { key: 'p-spat', label: 'Spatial', draw: spatialPage, figures: true, modes: ['LTE'], charts: ['Rank'] },
     { key: 'p-data', label: 'Data', draw: dataPage, charts: ['Throughput'] },
@@ -7333,13 +7704,16 @@
 
   /**
    * The pages this log has for the SIM picked: with readings; those of the signalling (the random access, Dedicated
-   * Mode) only where it was read (root), those of the modem's own figures where they were (root, or a MediaTek modem's L1
-   * read without it); those of some modes only where the SIM was in one of them.
+   * Mode) only where it was read (root) — without it the random access's is the call's, where the SIM had one —, those of the
+   * modem's own figures where they were (root, or a MediaTek modem's L1 read without it) and not those its source never had
+   * one for; those of some modes only where the SIM was in one of them.
    */
   function pageTabs() {
     if (!hasReadings) return [];
     const modes = simModes(dataSim);
-    return PAGES.filter((p) => (!p.signalled || rows.length > 0) && (!p.figures || rooted()) && (!p.modes || p.modes.some((m) => modes.has(m))));
+    const missing = missingPages(dataSim);
+    const call = l1() && !!(partialOf(columns(dataSim)) & PARTIAL.call);
+    return PAGES.map((p) => (call && p.key === 'p-rach' ? { ...p, label: 'Call', signalled: false } : p)).filter((p) => (!p.signalled || rows.length > 0) && (!p.figures || rooted()) && (!p.modes || p.modes.some((m) => modes.has(m))) && !missing.includes(TAB_APPS[p.key]));
   }
 
   /** The modes the SIM was in through the log, by its readings: NR alone, LTE with an NR leg beside it, LTE, 3G, 2G. */
@@ -7833,7 +8207,8 @@
     const first = (c) => (c.pcell === true ? 0 : 1);
     if (nr.some((c) => c.pcell === true)) return nr.slice().sort((a, b) => first(a) - first(b));
     const primary = nr.findIndex((c) => c.pcell !== false);
-    return nr.map((c, index) => ({ ...c, pcell: index === primary })).sort((a, b) => first(a) - first(b));
+    // The primary cell has an uplink always (DiagNrCarrier.goesUp).
+    return nr.map((c, index) => ({ ...c, pcell: index === primary, goesUp: index === primary || c.goesUp })).sort((a, b) => first(a) - first(b));
   }
 
   /** LTE's carriers of the aggregation the modem names: the primary one, then the secondary ones in use. */
@@ -7841,6 +8216,57 @@
     const diag = s.diag;
     if (!diag) return [];
     return (diag.caCarriers || []).length ? diag.caCarriers : (diag.carriers || []).filter((c) => c.slot === 0);
+  }
+
+  /**
+   * The lines, columns and parts of a page there are for [s] (the app's ShownRows): all of them from a modem that counts its
+   * carriers' blocks, a dash for what a second lacks. A source with only some of the figures (a text screen, a few AT answers) says
+   * which its log has at some moment ("known": the names of the fields of its LTE carriers, NR carriers and totals), and only those
+   * are there: [lte], [nr] and [totals] take the names of the fields a line is made of.
+   */
+  function shownRows(s) {
+    const known = (s.diag && s.diag.known) || null;
+    const has = (part) => (...names) => !known || names.some((name) => known[part].includes(name));
+    return { all: !known, lte: has('lte'), nr: has('nr'), totals: has('totals') };
+  }
+
+  /** What such a source gives for LTE and NR as a whole: rates, Mbit/s, and the transmit power of no named channel, dBm. */
+  function totalsOf(diag) {
+    return diag.totals || {};
+  }
+
+  /** Each technology's rates and both together: the carriers' added up where the modem counts them, else the source's; null for not given. */
+  function ratesOf(diag) {
+    if (diag.known) {
+      const { lteDown = null, lteUp = null, nrDown = null, nrUp = null } = totalsOf(diag);
+      return { lteDown, lteUp, nrDown, nrUp, down: diag.totalMbps ?? null, up: diag.totalUlMbps ?? null };
+    }
+    const sum = (list, key) => (list || []).reduce((a, c) => a + (c[key] || 0), 0);
+    const lteDown = sum(diag.carriers, 'mbps');
+    const lteUp = sum(diag.carriers, 'ulMbps');
+    const nrDown = sum(diag.nr, 'mbps');
+    const nrUp = sum(diag.nr, 'ulMbps');
+    return { lteDown, lteUp, nrDown, nrUp, down: lteDown + nrDown, up: lteUp + nrUp };
+  }
+
+  /** Whether the log has a rate of all together, down and up. */
+  function waysOf(shown) {
+    return [shown.totals('lteDown', 'nrDown'), shown.totals('lteUp', 'nrUp')];
+  }
+
+  /** A rate of [diag]'s: two decimals where the modem counted it, as given where the source has whole Mbit/s. */
+  function rateOf(diag, v) {
+    return diag.known ? trim(v) : rate(v);
+  }
+
+  function rateLine(diag, label, down, up) {
+    const text = (v) => (v == null ? null : rateOf(diag, v) + ' Mbps');
+    return cellsLine(label, [text(down), text(up)]);
+  }
+
+  /** The transmit power a source names no channel for, under «Uplink». */
+  function powerLine(dbm2, rat) {
+    return cellsLine('TxPower', [null, levelBar('TX_POWER', dbm2, dbm2 != null ? trim(dbm2) + ' dBm' : null, rat)]);
   }
 
   function signalledBy(d) {
@@ -7891,48 +8317,54 @@
     )));
   }
 
-  // Session cards coming and going (the app's SessionsShape: in 200 ms after 70, out in 120, the height following);
-  // values of the same sessions change in place, and the hint of none comes and goes as a card would. The page is drawn
-  // anew on every reading, so a card still moving is drawn on from where it was (a negative delay). Kept by page and
-  // SIM; the first drawing of a page moves nothing.
-  const SESSION_IN_MS = 200;
-  const SESSION_IN_DELAY_MS = 70;
-  const SESSION_OUT_MS = 120;
-  const sessionsDrawn = new Map();
+  // Session cards, and Dedicated Mode's blocks some modems say, coming and going (the app's SessionsShape: in 200 ms after
+  // 70, out in 120, the height following); values of the same parts change in place, and the hint of no sessions comes and
+  // goes as a card would. The page is drawn anew on every reading, so a part still moving is drawn on from where it was (a
+  // negative delay). Kept by page and SIM; the first drawing of a page moves nothing.
+  const PART_IN_MS = 200;
+  const PART_IN_DELAY_MS = 70;
+  const PART_OUT_MS = 120;
+  const partsDrawn = new Map();
+
+  /** [items]' cards by [draw] (item, index), keyed by [idOf], or the hint of none. */
+  function sessionCards(page, items, idOf, draw) {
+    // The hint stands for an item of its own: null, under the id ''.
+    return movingParts(page, items.length ? items : [null], (item) => (item == null ? '' : idOf(item)),
+      (item, index) => (item == null ? hint(NO_SESSIONS) : draw(item, index)), 'pc-list');
+  }
 
   /**
-   * [items]' cards by [draw] (item, index), keyed by [idOf], or the hint of none — new ones growing in, gone ones still
-   * going in their place — in a list of their own: the page's grid gap could not shrink with a card, a margin can.
+   * [items]' parts by [draw] (item, index), keyed by [idOf] — new ones growing in, gone ones still going in their place —
+   * in a box of their own: cards in a 'pc-list', as the page's grid gap could not shrink with a card, a margin can.
    */
-  function sessionCards(page, items, idOf, draw) {
+  function movingParts(page, items, idOf, draw, className) {
     const now = performance.now();
     const key = page + dataSim;
-    const last = sessionsDrawn.get(key);
-    // The hint stands for an item of its own: null, under the id ''.
-    const shown = items.length ? items : [null];
-    const ids = shown.map((item) => (item == null ? '' : idOf(item)));
-    const drawOne = (item, index) => (item == null ? hint(NO_SESSIONS) : draw(item, index));
-    const state = { ids, items: new Map(shown.map((item, index) => [ids[index], item])), came: new Map(), went: [] };
-    const out = shown.map((item, index) => {
+    // Only over what the page shows now: one opened at another moment, or without these parts until now, moves nothing.
+    const drawn = partsDrawn.get(key);
+    const last = drawn && drawn.box.isConnected ? drawn : null;
+    const ids = items.map(idOf);
+    const list = el('div', className);
+    const state = { box: list, ids, items: new Map(items.map((item, index) => [ids[index], item])), came: new Map(), went: [] };
+    const out = items.map((item, index) => {
       const id = ids[index];
       const since = !last ? null : last.came.has(id) ? last.came.get(id) : last.items.has(id) ? null : now;
-      const box = drawOne(item, index);
-      if (since == null || now - since >= SESSION_IN_DELAY_MS + SESSION_IN_MS) return box;
+      const box = draw(item, index);
+      if (since == null || now - since >= PART_IN_DELAY_MS + PART_IN_MS) return box;
       state.came.set(id, since);
       return movingCard('pc-come', box, now - since);
     });
     if (last) {
-      const going = last.went.filter((gone) => now - gone.since < SESSION_OUT_MS && !state.items.has(gone.id));
+      const going = last.went.filter((gone) => now - gone.since < PART_OUT_MS && !state.items.has(gone.id));
       last.ids.forEach((id, index) => {
         if (!state.items.has(id)) going.push({ id, index, item: last.items.get(id), since: now });
       });
       for (const gone of going) {
         state.went.push(gone);
-        out.splice(Math.min(gone.index, out.length), 0, movingCard('pc-go', drawOne(gone.item, gone.index), now - gone.since));
+        out.splice(Math.min(gone.index, out.length), 0, movingCard('pc-go', draw(gone.item, gone.index), now - gone.since));
       }
     }
-    sessionsDrawn.set(key, state);
-    const list = el('div', 'pc-list');
+    partsDrawn.set(key, state);
     list.append(...out);
     return list;
   }
@@ -7941,7 +8373,7 @@
     const box = el('div', kind);
     box.style.animationDelay = -elapsed + 'ms';
     // The card's fade waits; its padding goes with the height.
-    card.style.animationDelay = kind === 'pc-come' ? SESSION_IN_DELAY_MS - elapsed + 'ms, ' + -elapsed + 'ms' : -elapsed + 'ms';
+    card.style.animationDelay = kind === 'pc-come' ? PART_IN_DELAY_MS - elapsed + 'ms, ' + -elapsed + 'ms' : -elapsed + 'ms';
     if (kind === 'pc-go') {
       box.setAttribute('aria-hidden', 'true');
       // Gone once it has gone: a paused page keeps no hidden copy.
@@ -7973,14 +8405,16 @@
     const links = (sessions && sessions.links) || [];
     if (!links.length) return out.concat(hint('Android held no data connection at this moment.'));
     links.forEach((link, index) => {
-      const state = link.state === 'CONNECTED' ? 'Active' : link.state === 'DISCONNECTED' ? 'Failed' : link.state.charAt(0) + link.state.slice(1).toLowerCase();
+      // A connection moving between LTE and Wi-Fi: Android's own name does not fit the column.
+      const state = link.state === 'CONNECTED' ? 'Active' : link.state === 'DISCONNECTED' ? 'Failed' : /^HANDOVER_?IN_?PROGRESS$/.test(link.state) ? 'Handover' : link.state.charAt(0) + link.state.slice(1).toLowerCase();
       const types = link.types || [];
       const use = MAIN_USES.find((u) => types.includes(u)) || types[0] || null;
       const rate = (guaranteed, most) => (guaranteed ?? most) != null ? (guaranteed ?? most) + ' kbps' : null;
       // NrQos carries a 5QI, EpsQos a QCI; where the log doesn't say (older logs), the connection's RAT decides.
       const nr = link.nrQos ?? link.network === 'NR';
       const qosClass = (nrQos) => nrQos ? '5QI' : 'QCI';
-      const parts = [titleChip('Session #' + (index + 1), 'second'), facts('Type', use, qosClass(nr), link.qci, 'RAT', ratNow(link, dataRat) ? ratNow(link, dataRat).replace('_', ' ') : null, 'State', state)];
+      // Older logs keep the 0 a radio gives for no class.
+      const parts = [titleChip('Session #' + (index + 1), 'second'), facts('Type', use, qosClass(nr), link.qci === '0' ? null : link.qci, 'RAT', ratNow(link, dataRat) ? ratNow(link, dataRat).replace('_', ' ') : null, 'State', state)];
       if (link.apn != null) parts.push(facts('APN', link.apn));
       for (const flow of link.flows || []) parts.push(facts('Dedicated', '#' + flow.id, qosClass(flow.nrQos ?? nr), flow.qci, 'DL', rate(flow.guaranteedDownKbps, flow.maxDownKbps), 'UL', rate(flow.guaranteedUpKbps, flow.maxUpKbps)));
       if (link.ipv4 != null || link.ipv6 != null) parts.push(namedLines('IP Addresses', [['IPv4', link.ipv4], ['IPv6', link.ipv6]]));
@@ -8024,11 +8458,19 @@
 
   // ── RACH: the last random access (and the call over it), as RachPage.kt ──
   const NO_RACH = 'No random access at this moment of the log yet.';
+  const NO_CALL = 'No call at this moment of the log.';
   const TA_STEP_M = 78.12;
 
   function rachPage(s, d) {
     const p = s.pages || {};
     const mode = modeOf(s);
+    // A source without root tells of a call by its codec alone, and of no random access: the page is the call's there.
+    const speech = d.source === 'SHIZUKU' && !s.staleAt && s.diag ? s.diag.speech : null;
+    if (speech) {
+      const link = s.diag.callLink || null;
+      return callPage({ speech, link, technology: callTechnology(link && link.access, null, p.ims, mode === 'SA') }, mode);
+    }
+    if (l1()) return callPage(null, mode);
     if (mode === 'GSM') return gsmRachPage(s);
     if (mode === 'WCDMA') return wcdmaRachPage(s);
     const diag = s.diag || {};
@@ -8037,7 +8479,7 @@
     const ours = !!(call && call.live);
     const down = ours ? diag.rtpDown : null;
     const up = ours ? diag.rtpUp : null;
-    const speech = ours ? diag.speech : null;
+    const spoken = ours ? diag.speech : null;
     // Its RTCP's round trip, the headers' compression and the RAT of its RTP (Qualcomm, helper efira-71 / 81 on): the
     // app's CallLink.
     const link = ours ? diag.callLink || null : null;
@@ -8058,9 +8500,9 @@
       const other = to != null && pcell != null && to !== pcell.pci;
       const cell = other ? (diag.nr || []).find((c) => c.pci === to) : pcell;
       const cellBand = cell && cell.band != null ? cell.band : (!other ? band : null);
-      return saAccessPage(accessed, diag.nrRrcState, cellBand, cell ? cell.scsKhz : null, call, down, up, standalone, speech, diag.nrPrachPower ?? null, link, registered);
+      return saAccessPage(accessed, diag.nrRrcState, cellBand, cell ? cell.scsKhz : null, call, down, up, standalone, spoken, diag.nrPrachPower ?? null, link, registered);
     }
-    return lteRachPage(mine.filter((a) => a.nr == null), call, down, up, speech, link, registered);
+    return lteRachPage(mine.filter((a) => a.nr == null), call, down, up, spoken, link, registered);
   }
 
   function radioTick(t) {
@@ -8260,6 +8702,27 @@
     return band ? codec.replace(/^EVS(?=$| (?!IO))/, 'EVS-' + band) : codec;
   }
 
+  function callHeading(technology) {
+    return heading(technology === 'NR' ? 'VoNR Analysis' : 'VxLTE Analysis');
+  }
+
+  /**
+   * An IMS call as a source without its SIP and RTP tells of it (no root): the app's CallPage. [call]: its speech, link and
+   * technology, or null, when the page says there is none. The card comes and goes as a session's does.
+   */
+  function callPage(call, mode) {
+    const drawCall = ({ speech, link, technology }) => {
+      const codecLine = matrixLine('Codec', [speech.down, speech.up].map((name) => (name ? kbpsNamed(name) : null)));
+      codecLine.classList.add('fit');
+      const way = link && link.outgoing != null ? (link.outgoing ? 'Outgoing' : 'Incoming') : null;
+      return card(facts('Technology', VOICE_OVER[technology], way && 'Direction', way), partLine(), matrixTitles(['Downlink', 'Uplink']), codecLine);
+    };
+    return [
+      callHeading(call ? call.technology : mode === 'SA' ? 'NR' : 'LTE'),
+      movingParts('call', [call], (item) => (item ? 'call' : ''), (item) => (item ? drawCall(item) : hint(NO_CALL)), 'pc-list'),
+    ];
+  }
+
   /** «VxLTE Analysis» («VoNR Analysis» for VoNR): the call's SIP dialog and its RTP each way over the last second. */
   function volteSection(call, down, up, speech, link, nr, registered) {
     const technology = callTechnology(link && link.access, call && call.access, registered, nr);
@@ -8298,7 +8761,7 @@
     ];
     // The modem's own count of what it received (Shannon): dropped and late.
     if (down && down.modemDropped != null) parts.push(matrixLine('Dropped / Late', [down.modemDropped + ' / ' + (down.modemLate ?? 0), null]));
-    return [heading(technology === 'NR' ? 'VoNR Analysis' : 'VxLTE Analysis'), card(parts)];
+    return [callHeading(technology), card(parts)];
   }
 
   /**
@@ -8573,7 +9036,7 @@
     return out;
   }
 
-  // ── The modem's diagnostics pages: Dedicated Mode, the CA matrices, Dual Connectivity, MIMO, Data Metrics ──
+  // ── The modem's diagnostics pages: Dedicated Mode, the CA matrices, MIMO, Data Metrics ──
   // As DiagPages.kt draws them: the levels as bars in the app's five steps (Level, LevelBar), amounts as blue bars
   // (AmountBar), shares of a hundred, each SCell in its own step of the app's gradient (carrierInk), the matrices'
   // names at the left and a column a carrier — two a column from three carriers on (MatrixPairs).
@@ -8888,20 +9351,25 @@
   }
 
   // ── The carriers' layouts as the app's «Carrier layout»: tables a kind of value and a carrier a row, or a card a carrier ──
-  /** A table: its name, its heads with their weights, a carrier a row named «P», «S1»… in its ink. */
+  /**
+   * A table: its name, its heads with their weights, a carrier a row named «P», «S1»… in its ink. A head's third, false: the log has
+   * no such column ([shownRows]); null for a table without any.
+   */
   function caTable(title, heads, items, nameOf, inkOf, cells) {
+    const kept = (list) => list.filter((_, k) => heads[k][2] !== false);
+    if (!kept(heads).length) return null;
     const box = card(cardSection(title));
-    const columns = '24px ' + heads.map(([, weight]) => 'minmax(0, ' + weight + 'fr)').join(' ');
+    const columns = '24px ' + kept(heads).map(([, weight]) => 'minmax(0, ' + weight + 'fr)').join(' ');
     const head = el('div', 'ct ct-h');
     head.style.gridTemplateColumns = columns;
-    head.append(el('span'), ...heads.map(([text]) => el('span', null, text)));
+    head.append(el('span'), ...kept(heads).map(([text]) => el('span', null, text)));
     box.append(head);
     items.forEach((item, index) => {
       const row = el('div', 'ct' + (index ? ' ct-r' : ''));
       row.style.gridTemplateColumns = columns;
       const name = el('b', 'ct-n', nameOf(item));
       if (inkOf(item)) name.dataset.ink = inkOf(item);
-      row.append(name, ...cells(item).map((cell) => (cell instanceof Node ? cell : plain(cell, inkOf(item)))));
+      row.append(name, ...kept(cells(item)).map((cell) => (cell instanceof Node ? cell : plain(cell, inkOf(item)))));
       box.append(row);
     });
     return box;
@@ -8914,16 +9382,16 @@
     return box;
   }
 
-  /** A carrier's card: its name, what it is, its rate; rows of bars; a muted line of the rest. */
+  /** A carrier's card: its name, what it is, its rate (undefined: the log has none); rows of bars; a muted line of the rest. */
   function carrierCard(name, ink, what, speed, barRows, rest) {
     const box = card();
     box.classList.add('cc');
     const top = el('div', 'cc-t');
     const named = el('b', 'cc-n', name);
     if (ink) named.dataset.ink = ink;
-    top.append(named, plain(what, ink), plain(speed, ink));
+    top.append(named, plain(what, ink), ...(speed === undefined ? [] : [plain(speed, ink)]));
     box.append(top);
-    for (const bars of barRows) {
+    for (const bars of barRows.map((row) => row.filter(Boolean)).filter((row) => row.length)) {
       const line = el('div', 'cc-b');
       line.append(...bars);
       box.append(line);
@@ -8932,8 +9400,8 @@
     return box;
   }
 
-  /** The LTE carriers as the layout picked lays them out. */
-  function lteCaLayout(list) {
+  /** The LTE carriers as the layout picked lays them out; [shares]: with their blocks' 256QAM and 64QAM. */
+  function lteCaLayout(list, shown, shares) {
     const ink = (c) => sccInk(c.slot);
     const name = (c) => (c.slot === 0 ? 'P' : 'S' + c.slot);
     const thput = (c) => (c.transportBlocks > 0 || c.mbps > 0 ? rate(c.mbps) : null);
@@ -8943,29 +9411,36 @@
       const rest = list.length % 2 === 1 ? list.slice(1) : list;
       for (let i = 0; i < rest.length; i += 2) groups.push(rest.slice(i, i + 2));
       const blocks = [];
-      for (let i = 0; i < groups.length; i += 2) blocks.push(caMatrix(groups.slice(i, i + 2).flat()));
+      for (let i = 0; i < groups.length; i += 2) blocks.push(caMatrix(groups.slice(i, i + 2).flat(), shown, shares));
       return blocks;
     }
     if (looks.ca === 'tables') {
       return [
-        caTable('Radio', [['Band', 0.6], ['BW', 0.55], ['EARFCN', 1], ['PCI', 0.7], ['RSRP', 1.1], ['SINR', 1]], list, name, ink, (c) => [
+        caTable('Radio', [['Band', 0.6], ['BW', 0.55, shown.lte('bandwidthMhz')], ['EARFCN', 1], ['PCI', 0.7], ['RSRP', 1.1], ['SINR', 1, shown.lte('sinr')]], list, name, ink, (c) => [
           c.band != null ? String(c.band).padStart(2, '0') : null, c.bandwidthMhz != null ? trim(c.bandwidthMhz) : null, c.earfcn != null ? String(c.earfcn) : null,
           c.pci != null ? String(c.pci) : null, levelBar('RSRP', c.rsrp, level(c.rsrp)), levelBar('SINR', c.sinr, level(c.sinr)),
         ]),
-        caTable('Scheduling', [['MIMO', 0.75], ['TM', 0.45], ['Rank', 0.5], ['Mod', 1], ['RB', 0.95], ['MCS', 0.9]], list, name, ink, (c) => [
+        caTable('Scheduling', [
+          ['MIMO', 0.75, shown.lte('txAntennas', 'rxAntennas')], ['TM', 0.45, shown.lte('transmissionMode')], ['Rank', 0.5, shown.lte('rank')],
+          ['Mod', 1, shown.lte('cwModulation', 'modulation')], ['RB', 0.95, shown.lte('rbs')], ['MCS', 0.9, shown.lte('mcs')],
+        ], list, name, ink, (c) => [
           (antennaPair(c) || '– x –').replace(/ /g, ''), c.transmissionMode != null ? String(c.transmissionMode) : null, c.rank != null ? String(c.rank) : null,
           codewordModulation(c, '/', true), amountBar(c.rbs, 100), amountBar(c.mcs, 31),
         ]),
-        caTable('Codewords', [['BLER', 1], ['CQI 0/1', 1.15], ['MCS 0/1', 1.15], ['Thput', 1]], list, name, ink, (c) => [
+        caTable('Codewords', [
+          ['BLER', 1, shown.lte('bler')], ['CQI 0/1', 1.15, shown.lte('cqi0', 'cqi1')], ['MCS 0/1', 1.15, shown.lte('cwMcs')], ['Thput', 1, shown.all],
+        ], list, name, ink, (c) => [
           levelBar('BLER', c.bler, c.bler != null ? trim(c.bler) + ' %' : null),
           twoBarsOf(amountBar(c.cqi0, 31, undefined, CQI_AMBER), amountBar(c.cqi1, 31, undefined, CQI_AMBER)),
           twoBarsOf(amountBar(c.cwMcs ? c.cwMcs[0] : null, 31), amountBar(c.cwMcs ? c.cwMcs[1] : null, 31)), thput(c),
         ]),
-        caTable('Ranks', [['Layers', 0.8], ['Rank3', 1], ['Rank4', 1], ['Cwd0', 0.9], ['Cwd1', 0.9]], list, name, ink, (c) => [
+        // A source with the rank alone says it under Scheduling.
+        shown.all && caTable('Ranks', [['Layers', 0.8], ['Rank3', 1], ['Rank4', 1], ['Cwd0', 0.9], ['Cwd1', 0.9]], list, name, ink, (c) => [
           c.layers != null ? trim(c.layers) : null, shareBar(share(c.ranks, 2)), shareBar(share(c.ranks, 3)),
           c.cwMbps ? rate(c.cwMbps[0]) : null, c.cwMbps ? rate(c.cwMbps[1]) : null,
         ]),
-      ];
+        shares && shown.lte('mods') ? caTable('Modulation', [['256Q', 1], ['64Q', 1]], list, name, ink, (c) => [3, 2].map((k) => shareBar(share(c.mods, k)))) : null,
+      ].filter(Boolean);
     }
     if (looks.ca === 'cards') {
       return list.map((c) => {
@@ -8973,17 +9448,17 @@
         const cqi = [c.cqi0, c.cqi1].filter((v) => v != null).map(whole).join(' / ') || DASH;
         return carrierCard(c.slot === 0 ? 'PCC' : 'SCC ' + c.slot, ink(c),
           [c.band != null ? 'B' + c.band : null, c.earfcn != null ? c.earfcn + ' / ' + (c.pci ?? DASH) : null, c.bandwidthMhz != null ? trim(c.bandwidthMhz) + ' MHz' : null].filter(Boolean).join('  ·  '),
-          thput(c) != null ? thput(c) + ' Mbps' : null,
+          !shown.all ? undefined : thput(c) != null ? thput(c) + ' Mbps' : null,
           [
-            [levelBar('RSRP', c.rsrp, 'RSRP ' + (level(c.rsrp) ?? DASH)), levelBar('SINR', c.sinr, 'SINR ' + (level(c.sinr) ?? DASH)), levelBar('BLER', c.bler, 'BLER ' + (c.bler != null ? trim(c.bler) + ' %' : DASH))],
-            [amountBar(c.rbs, 100, 'RB ' + (c.rbs != null ? whole(c.rbs) : DASH)), amountBar(c.mcs, 31, 'MCS ' + (mcs ?? DASH)), amountBar(c.cqi0, 31, 'CQI ' + cqi, CQI_AMBER)],
+            [levelBar('RSRP', c.rsrp, 'RSRP ' + (level(c.rsrp) ?? DASH)), shown.lte('sinr') && levelBar('SINR', c.sinr, 'SINR ' + (level(c.sinr) ?? DASH)), shown.lte('bler') && levelBar('BLER', c.bler, 'BLER ' + (c.bler != null ? trim(c.bler) + ' %' : DASH))],
+            [shown.lte('rbs') && amountBar(c.rbs, 100, 'RB ' + (c.rbs != null ? whole(c.rbs) : DASH)), shown.lte('mcs') && amountBar(c.mcs, 31, 'MCS ' + (mcs ?? DASH)), shown.lte('cqi0') && amountBar(c.cqi0, 31, 'CQI ' + cqi, CQI_AMBER)],
           ],
-          [antennaPair(c) || '– x –', c.transmissionMode != null ? 'TM' + c.transmissionMode : null, c.rank != null ? 'Rank ' + c.rank : null, codewordModulation(c, ' / ')]);
+          [antennaPair(c) || (shown.all ? '– x –' : null), c.transmissionMode != null ? 'TM' + c.transmissionMode : null, c.rank != null ? 'Rank ' + c.rank : null, codewordModulation(c, ' / ')]);
       });
     }
     // «One block»: up to three carriers a column each («PCell», «SCell 1», «SCell 2»), as the SA matrix.
     const blocks = carrierBlocks(list);
-    return blocks.map((block) => caMatrix(block, true, Math.max(2, blocks[0].length)));
+    return blocks.map((block) => caMatrix(block, shown, shares, true, Math.max(2, blocks[0].length)));
   }
 
   /** «Rank 2 [1.9 L]»: the rank, and the layers the carrier was sent on in a chip of its ink; short where columns are many. */
@@ -9058,19 +9533,6 @@
     return name;
   }
 
-  /** A name, one value in the first column, and in the second a value for each of [count] items one over the other. */
-  function matrixStack(label, count, first, item) {
-    const line = el('div', 'mx mxp');
-    line.style.setProperty('--n', '2');
-    line.append(el('span', 'mx-n', label));
-    const one = el('div', 'mx-s');
-    one.append(first);
-    const many = el('div', 'mx-s');
-    for (let i = 0; i < count; i++) many.append(item(i));
-    line.append(one, many);
-    return line;
-  }
-
   /** A column left empty on a matrix's line (not a dash: the app draws nothing there). */
   const EMPTY = Object.freeze({});
 
@@ -9124,17 +9586,25 @@
     return c.csiPorts == null && c.rxAntennas == null ? null : (c.csiPorts ?? '-') + ' x ' + (c.rxAntennas ?? '-');
   }
 
-  function nrTitle(c, index) {
-    return c.pcell === true ? 'PCell' : 'SCell ' + index;
+  /** An NR carrier's CSI-RSRP: Android's of the serving cell for the PCell, else the modem's. */
+  function nrCsiRsrp(s, c) {
+    const serving = primaryOf(s);
+    const own = serving && serving.rat === 'NR' && c.pcell === true && (serving.pci == null || serving.pci === c.pci) ? serving.csiRsrp : null;
+    return own ?? c.csiRsrp ?? null;
+  }
+
+  /** [leg]: the carriers are an NR leg beside LTE, whose first one is the PSCell. */
+  function nrTitle(c, index, leg) {
+    return c.pcell !== true ? 'SCell ' + index : leg ? 'PSCell' : 'PCell';
   }
 
   /**
    * nrTitles: the NR carriers' titles in their order — «PCell», NR-DC's «PSCell» (the secondary group's carrier the RRC made its
    * SpCell: "pscell", marked by the server as the app's screen marks it), «SCell 1», «SCell 2»… for the others.
    */
-  function nrTitles(list) {
+  function nrTitles(list, leg) {
     let scell = 0;
-    return list.map((c) => (c.pcell === true ? 'PCell' : c.pscell ? 'PSCell' : 'SCell ' + ++scell));
+    return list.map((c) => (c.pcell === true ? nrTitle(c, 0, leg) : c.pscell ? 'PSCell' : 'SCell ' + ++scell));
   }
 
   /** Most carriers on one line of a matrix with a column each. */
@@ -9202,13 +9672,23 @@
       parts.push(matrixTitles(['DL', 'UL']));
       if (nr.dlGrants != null || nr.ulGrants != null) parts.push(cellsLine('Grants', [grants(nr.dlGrants), grants(nr.ulGrants)]));
       parts.push(cellsLine('RBs', [amountBar(nr.rbs, 273), amountBar(nr.ulRbs, 273)]));
-      const csiSinr = nr.csiSinr ?? nr.sinr;
-      parts.push(cellsLine('CSI RSRP / SINR', [levelBar('RSRP', nr.rsrp, nr.rsrp != null ? level(nr.rsrp) + ' dBm' : null, 'NR'), levelBar('SINR', csiSinr, csiSinr != null ? level(csiSinr) + ' dB' : null, 'NR')]));
-      parts.push(cellsLine('PUSCH / PUCCH', [levelBar('TX_POWER', nr.ulPower, nr.ulPower != null ? trim(nr.ulPower) + ' dBm' : null, 'NR'), levelBar('TX_POWER', nr.ulPucch, nr.ulPucch != null ? trim(nr.ulPucch) + ' dBm' : null, 'NR')]));
+      // Each value under its direction: the CSI levels are downlink measurements, the transmit powers uplink.
+      const csiRsrp = nrCsiRsrp(s, nr);
+      parts.push(cellsLine('CSI RSRP / PUSCH', [levelBar('RSRP', csiRsrp, csiRsrp != null ? level(csiRsrp) + ' dBm' : null, 'NR'), levelBar('TX_POWER', nr.ulPower, nr.ulPower != null ? trim(nr.ulPower) + ' dBm' : null, 'NR')]));
+      parts.push(cellsLine('CSI SINR / PUCCH', [levelBar('SINR', nr.csiSinr, nr.csiSinr != null ? level(nr.csiSinr) + ' dB' : null, 'NR'), levelBar('TX_POWER', nr.ulPucch, nr.ulPucch != null ? trim(nr.ulPucch) + ' dBm' : null, 'NR')]));
       parts.push(partLine(), ...modulationLines(nr.mods, nr.ulMods, false));
       // The bandwidth parts are on the SA page only.
       if (isSa(s)) parts.push(partLine(), ...bwpLines(nr.bwps || [], nr.arfcn >= 2016667 || (nr.band || 0) >= 257 ? 2 : 1));
-      if (debug) parts.push(...pdcchLines((debug.carriers || []).find((c) => c.cc === nr.cc)));
+      if (debug) {
+        const told = (debug.carriers || []).find((c) => c.cc === nr.cc);
+        parts.push(...pdcchLines(told && told.levels, told && told.formats));
+      } else {
+        parts.push(movingParts('dci', nr.dciLevels ? [nr] : [], () => 'dci', (c) => {
+          const box = el('div');
+          box.append(...pdcchLines(c.dciLevels, c.dciFormats));
+          return box;
+        }));
+      }
     } else {
       // How the modem's searches found the cell's downlink prefix; the uplink's as the modem set it up, else as the cell said.
       const extended = first && first.ulExtendedPrefix != null ? first.ulExtendedPrefix : (s.pages || {}).ulExtended ?? null;
@@ -9221,6 +9701,15 @@
       const mods = sumCounts((s.diag.carriers || []).map((c) => c.mods));
       const ulMods = sumCounts((s.diag.carriers || []).map((c) => c.ulMods));
       parts.push(partLine(), ...modulationLines(mods, ulMods, true));
+    }
+    if (nr && !debug) {
+      // Qualcomm: with its DCI log, which tells such a modem from the others with an SINR per antenna.
+      const list = nrCarriers(s);
+      const cards = [['page', () => card(parts)]];
+      if (nr.dciLevels && list.some((c) => antennasOf(c) > 0)) cards.push(['antennas', () => antennaSinrCard(list, !isSa(s))]);
+      if (s.diag.drx) cards.push(['drx', () => drxCard(s.diag.drx)]);
+      out.push(movingParts('dedicated', cards, ([id]) => id, ([, draw]) => draw(), 'pc-list'));
+      return out;
     }
     out.push(card(parts));
     if (debug && nr) {
@@ -9293,10 +9782,11 @@
     return all > 0 ? Math.round((counts[kind] || 0) * 1000 / all) / 10 : null;
   }
 
-  /** The PDCCHs of a carrier: their aggregation levels' shares and their DCIs' formats (a modem that says them). */
-  function pdcchLines(told) {
-    const levels = told ? told.levels : null;
-    const formats = told ? told.formats : null;
+  /**
+   * The PDCCHs of a carrier (a modem that says them): the shares of their aggregation levels ([levels], counts of 1, 2, 4,
+   * 8, 16) and of their DCIs' formats ([formats], counts of 0_0, 0_1, 1_0, 1_1).
+   */
+  function pdcchLines(levels, formats) {
     return [
       partLine(),
       matrixTitles(['AL 1', 'AL 2', 'AL 4']), cellsLine('PDCCH', [0, 1, 2].map((k) => shareBar(portion(levels, k)))),
@@ -9305,6 +9795,35 @@
       cellsLine('Downlink', [2, 3].map((k) => shareBar(portion(formats, k)))),
       cellsLine('Uplink', [0, 1].map((k) => shareBar(portion(formats, k)))),
     ];
+  }
+
+  /** «RX0», «RX1»… over the columns of an NR carrier's antennas, its title in the names' place. */
+  function antennaTitles(c, index, antennas, leg) {
+    const name = el('span', null, nrTitle(c, index, leg));
+    const ink = sccInk(index);
+    if (ink) name.dataset.ink = ink;
+    return titlesWith(Array.from({ length: antennas }, (_, k) => 'RX' + k), name);
+  }
+
+  /** How many antennas an NR carrier has an SINR for, up to the last one with a value. */
+  function antennasOf(c) {
+    const last = (values) => (values || []).findLastIndex((v) => v != null);
+    return Math.max(last(c.sinrRx), last(c.csiSinrRx)) + 1;
+  }
+
+  /**
+   * Each NR carrier's SINR per receive antenna, measured on the SSB and on the tracking signal. Six antennas leave no room
+   * for the unit.
+   */
+  function antennaSinrCard(list, leg) {
+    const antennas = list.some((c) => antennasOf(c) > 4) ? 6 : 4;
+    const line = (label, values) => cellsLine(label, Array.from({ length: antennas }, (_, k) => {
+      const v = values ? values[k] : null;
+      return levelBar('SINR', v, v == null ? null : antennas > 4 ? whole(v) : level(v) + ' dB', 'NR');
+    }));
+    return card(list.map((c, index) => [
+      index > 0 ? partLine() : null, antennaTitles(c, index, antennas, leg), line('SS SINR', c.sinrRx), line('CSI SINR', c.csiSinrRx),
+    ]));
   }
 
   /** Each NR carrier's four receive antennas, a column each (a modem that says them). */
@@ -9316,11 +9835,7 @@
       if (index > 0) parts.push(partLine());
       const ink = sccInk(index);
       const told = (debug.carriers || []).find((x) => x.cc === c.cc) || null;
-      const head = matrixTitles(['RX0', 'RX1', 'RX2', 'RX3']);
-      const name = el('span', null, nrTitle(c, index));
-      if (ink) name.dataset.ink = ink;
-      head.firstChild.append(name);
-      parts.push(head);
+      parts.push(antennaTitles(c, index, 4, !isSa(s)));
       const at = (list2, k) => (list2 ? list2[k] : null);
       parts.push(cellsLine('DMRS SNR', [0, 1, 2, 3].map((k) => { const v = at(told && told.snr, k); return levelBar('SINR', v, v != null ? trim(v) + ' dB' : null, 'NR'); })));
       parts.push(cellsLine('Timing Error', [0, 1, 2, 3].map((k) => plain(at(told && told.timingError, k) != null ? trim(told.timingError[k]) : null, ink))));
@@ -9339,49 +9854,6 @@
       facts('On Duration', drx.onDurationMs != null ? trim(drx.onDurationMs) + ' ms' : null, 'Inactivity', ms(drx.inactivityMs), 'Short Cycle', drx.shortCycleMs != null ? (drx.shortCycles > 0 ? drx.shortCycleMs + ' ms × ' + drx.shortCycles : drx.shortCycleMs + ' ms') : null),
       facts('Retx DL', slots(drx.retransmissionDown), 'Retx UL', slots(drx.retransmissionUp), '', ''),
     );
-  }
-
-  // ── Dual Connectivity: the LTE anchor (Master) beside the NR leg (Secondary) ──
-  function dualPage(s) {
-    if (modeOf(s) !== 'NSA') return notHere('NSA Dual Connectivity', s, ['NSA']);
-    const out = [heading('NSA Dual Connectivity')];
-    const diag = s.diag;
-    if (!diag) return out.concat(hint(DIAG_NONE));
-    const legs = (diag.nr || []).slice().sort((a, b) => (a.pcell !== false ? 0 : 1) - (b.pcell !== false ? 0 : 1));
-    if (!legs.length) return out.concat(hint('No NR leg: LTE only.'));
-    const lte = lteCarriers(s)[0] || null;
-    const layers = diag.nrLayers || null;
-    const ink = (i) => sccInk(i + 1);
-    const dc = (label, master, leg) => matrixStack(label, legs.length, master, (i) => leg(i, legs[i]));
-    const parts = [
-      matrixTitles(['Master', 'Secondary']),
-      cellsLine('Technology', [plain('LTE'), plain('NR', 'scc1')]),
-      dc('B/W', plain(lte && lteBand(lte) ? 'B' + lteBand(lte) : null), (i, c) => plain(nrBandText(c), ink(i))),
-      dc('Cell', plain(lte && lte.earfcn != null ? lte.earfcn + ' / ' + lte.pci : null), (i, c) => plain(c.arfcn + ' / ' + c.pci, ink(i))),
-      dc('SINR', levelBar('SINR', lte && lte.sinr, lte && lte.sinr != null ? level(lte.sinr) + ' dB' : null), (i, c) => levelBar('SINR', c.sinr, c.sinr != null ? level(c.sinr) + ' dB' : null)),
-      dc('RSRP', levelBar('RSRP', lte && lte.rsrp, lte && lte.rsrp != null ? level(lte.rsrp) + ' dBm' : null), (i, c) => levelBar('RSRP', c.rsrp, c.rsrp != null ? level(c.rsrp) + ' dBm' : null)),
-      dc('BLER', levelBar('BLER', lte && lte.bler, lte && lte.bler != null ? trim(lte.bler) + ' %' : null), (i, c) => levelBar('BLER', c.bler, c.bler != null ? trim(c.bler) + ' %' : null)),
-      // NR's: CSI-RS ports × receive antennas (covers 6Rx too).
-      dc('MIMO', plain(lte ? antennaPair(lte) : null), (i, c) => plain(nrPortsMimo(c), ink(i))),
-      dc('Rank/Layers', rankLayers(lte && lte.rank, lte && lte.layers, null), (i, c) => rankLayers(c.ri, c.layers, ink(i))),
-      // In the CA matrices' scales: LTE's to 100 blocks (20 MHz), NR's to 273 (100 MHz at 30 kHz).
-      dc('RBs', amountBar(lte && lte.rbs, 100), (i, c) => amountBar(c.rbs, 273)),
-      dc('MCS', amountBar(lte && lte.mcs, 31), (i, c) => amountBar(c.mcs, 31)),
-      dc('CQI', amountBar(lte && lte.cqi0, 31, undefined, CQI_AMBER), (i, c) => amountBar(c.cqi, 31, undefined, CQI_AMBER)),
-      dc('Modulation', plain(lte && lte.modulation), (i, c) => plain(c.modulation, ink(i))),
-      dc('256Q Util.', shareBar(share(lte && lte.mods, 3)), (i, c) => shareBar(share(c.mods, 3))),
-      dc('64Q Util.', shareBar(share(lte && lte.mods, 2)), (i, c) => shareBar(share(c.mods, 2))),
-      partLine(),
-      // LTE's PHY rate every LTE carrier's together; NR's carrier by carrier (one alone: the group's, as the modem counts it).
-      dc('Phy. Thput', plain(mbpsText((diag.carriers || []).reduce((a, c) => a + (c.mbps || 0), 0))), (i, c) => plain(mbpsText(legs.length > 1 ? (c.transportBlocks > 0 || c.mbps > 0 ? c.mbps : null) : layers && layers.phyDown != null ? layers.phyDown : layers == null ? c.mbps : null), ink(i))),
-    ];
-    // The layers above the PHY count the whole group: one value; LTE's where the modem counts LTE's layers too.
-    const master = diag.lteLayers || null;
-    for (const [label, key] of [['MAC Thput', 'macDown'], ['RLC Thput', 'rlcDown'], ['PDCP Thput', 'pdcpDown']]) {
-      parts.push(cellsLine(label, [plain(mbpsText(master ? master[key] : null)), plain(mbpsText(layers ? layers[key] : null), 'scc1')]));
-    }
-    out.push(card(parts));
-    return out;
   }
 
   // ── CA Matrix DL / UL ──
@@ -9404,18 +9876,21 @@
   }
 
   /** The head over both LTE matrices: the traffic each way, LTE's alone. */
-  function caHead(s, list, lead) {
+  function caHead(s, list, lead, shown) {
     const diag = s.diag;
     const first = list[0] || null;
-    const down = lteDownOf(lteCarriers(s));
-    const sum = (key) => (diag.carriers || []).reduce((a, c) => a + (c[key] || 0), 0);
+    // A mean over the carriers takes figures of each: a source with only some has the primary cell's.
+    const all = lteCarriers(s);
+    const down = shown.all ? lteDownOf(all) : all.find((c) => c.slot === 0) || {};
+    const rates = ratesOf(diag);
     return card(
       titlesWith(['Downlink', 'Uplink'], lead),
-      cellsLine('Throughput', [rate(sum('mbps')) + ' Mbps', rate(sum('ulMbps')) + ' Mbps']),
-      cellsLine('RB', [amountBar(down.rbs, 100), amountBar(first && first.ulRbs, 100)]),
-      cellsLine('MCS', [amountBar(down.mcs, 31), amountBar(first && first.ulMcs, 31)]),
-      cellsLine('Modulation', [down.modulation, first && first.ulModulation]),
-      cellsLine('Rx/Tx Error', [levelBar('BLER', down.bler, down.bler != null ? trim(down.bler) + ' %' : null), levelBar('BLER', first && first.ulBler, first && first.ulBler != null ? trim(first.ulBler) + ' %' : null)]),
+      shown.totals('lteDown', 'lteUp') && rateLine(diag, 'Throughput', rates.lteDown, rates.lteUp),
+      shown.lte('rbs', 'ulRbs') && cellsLine('RB', [amountBar(down.rbs, 100), amountBar(first && first.ulRbs, 100)]),
+      shown.lte('mcs', 'ulMcs') && cellsLine('MCS', [amountBar(down.mcs, 31), amountBar(first && first.ulMcs, 31)]),
+      shown.lte('modulation', 'ulModulation') && cellsLine('Modulation', [down.modulation, first && first.ulModulation]),
+      shown.lte('bler', 'ulBler') && cellsLine('Rx/Tx Error', [levelBar('BLER', down.bler, down.bler != null ? trim(down.bler) + ' %' : null), levelBar('BLER', first && first.ulBler, first && first.ulBler != null ? trim(first.ulBler) + ' %' : null)]),
+      !shown.all && shown.totals('lteTxPower') && powerLine(totalsOf(diag).lteTxPower, 'LTE'),
     );
   }
 
@@ -9440,8 +9915,10 @@
     const out = [heading(mode === 'NSA' ? 'EUTRA CA Matrix' : prefixOf(s) + ' CA Matrix DL')];
     const list = lteCarriers(s);
     if (!s.diag || !list.length) return out.concat(hint(DIAG_NONE));
-    out.push(caHead(s, list, chipLine(carriersWord(list.length), 'green')));
-    out.push(...lteCaLayout(list));
+    const shown = shownRows(s);
+    out.push(caHead(s, list, chipLine(carriersWord(list.length), 'green'), shown));
+    // On LTE alone Dedicated Mode has the shares; beside NR it has NR's.
+    out.push(...lteCaLayout(list, shown, mode === 'NSA'));
     return out;
   }
 
@@ -9456,7 +9933,7 @@
    * The LTE carriers' matrix: with [columnEach] a carrier a column ([columns] more than the carriers stay empty), else two a
    * column. As the SA matrix: from four columns the width goes without «MHz» and the PCI stands under the channel.
    */
-  function caMatrix(list, columnEach = list.length <= 2, columns = 2) {
+  function caMatrix(list, shown, shares, columnEach = list.length <= 2, columns = 2) {
     const slash = columns >= 3 ? '/' : ' / ';
     const narrow = columns >= 4;
     const single = list.length === 1 && list[0].slot === 0;
@@ -9494,20 +9971,24 @@
       }),
       line('Band/Width', '– / –', (i) => fitPlain(lteBand(list[i], narrow) ? lteBand(list[i], narrow).replace(' / ', slash) : null, ink(i))),
       line(unitName('RSRP', 'RSRP dBm'), DASH, (i) => levelBar('RSRP', list[i].rsrp, withUnit(level(list[i].rsrp), ' dBm'))),
-      line('SINR', DASH, (i) => levelBar('SINR', list[i].sinr, list[i].sinr != null ? level(list[i].sinr) + ' dB' : null)),
-      line('Ant. eNB Tx/Dev. Rx', '– x –', (i) => plain(antennaPair(list[i]) || '– x –', antennaPair(list[i]) ? ink(i) : 'muted')),
-      line('Trans. Mode', DASH, (i) => fitPlain(mode(list[i]), ink(i))),
-      line('BLER', DASH, (i) => levelBar('BLER', list[i].bler, list[i].bler != null ? trim(list[i].bler) + ' %' : null)),
-      line('Rank/Layers', DASH, (i) => rankLayers(list[i].rank, list[i].layers, ink(i))),
-      line('Rank3 Usage', DASH, (i) => shareBar(share(list[i].ranks, 2))),
-      line('Rank4 Usage', DASH, (i) => shareBar(share(list[i].ranks, 3))),
-      line(unitName('Thput Cwd0', 'Cwd0 Mbps'), DASH, (i) => speed(i, list[i].cwMbps ? list[i].cwMbps[0] : null)),
-      line(unitName('Thput Cwd1', 'Cwd1 Mbps'), DASH, (i) => speed(i, list[i].cwMbps ? list[i].cwMbps[1] : null)),
-      line('RB', DASH, (i) => amountBar(list[i].rbs, 100)),
-      line('CQI Cwd0/1', DASH, (i) => twoBars(amountBar(list[i].cqi0, 31, undefined, CQI_AMBER), amountBar(list[i].cqi1, 31, undefined, CQI_AMBER))),
-      line('MCS Cwd0/1', DASH, (i) => twoBars(amountBar(list[i].cwMcs ? list[i].cwMcs[0] : null, 31), amountBar(list[i].cwMcs ? list[i].cwMcs[1] : null, 31))),
-      line('Mod. 0/1', DASH, modulation),
-      line(unitName('Thput', 'Thput Mbps'), DASH, (i) => speed(i, list[i].transportBlocks > 0 || list[i].mbps > 0 ? list[i].mbps : null)),
+      shown.lte('sinr') && line('SINR', DASH, (i) => levelBar('SINR', list[i].sinr, list[i].sinr != null ? level(list[i].sinr) + ' dB' : null)),
+      shown.lte('txAntennas', 'rxAntennas') && line('Ant. eNB Tx/Dev. Rx', '– x –', (i) => plain(antennaPair(list[i]) || '– x –', antennaPair(list[i]) ? ink(i) : 'muted')),
+      shown.lte('transmissionMode') && line('Trans. Mode', DASH, (i) => fitPlain(mode(list[i]), ink(i))),
+      shown.lte('bler') && line('BLER', DASH, (i) => levelBar('BLER', list[i].bler, list[i].bler != null ? trim(list[i].bler) + ' %' : null)),
+      // Without layers beside it a rank stands alone, and says what its usage lines would.
+      shown.lte('layers') ? line('Rank/Layers', DASH, (i) => rankLayers(list[i].rank, list[i].layers, ink(i)))
+        : shown.lte('rank') && line('Rank', DASH, (i) => value2(i, list[i].rank != null ? 'Rank ' + list[i].rank : null)),
+      shown.all && line('Rank3 Usage', DASH, (i) => shareBar(share(list[i].ranks, 2))),
+      shown.all && line('Rank4 Usage', DASH, (i) => shareBar(share(list[i].ranks, 3))),
+      shown.lte('cwMbps') && line(unitName('Thput Cwd0', 'Cwd0 Mbps'), DASH, (i) => speed(i, list[i].cwMbps ? list[i].cwMbps[0] : null)),
+      shown.lte('cwMbps') && line(unitName('Thput Cwd1', 'Cwd1 Mbps'), DASH, (i) => speed(i, list[i].cwMbps ? list[i].cwMbps[1] : null)),
+      shown.lte('rbs') && line('RB', DASH, (i) => amountBar(list[i].rbs, 100)),
+      shown.lte('cqi0', 'cqi1') && line('CQI Cwd0/1', DASH, (i) => twoBars(amountBar(list[i].cqi0, 31, undefined, CQI_AMBER), amountBar(list[i].cqi1, 31, undefined, CQI_AMBER))),
+      shown.lte('cwMcs') && line('MCS Cwd0/1', DASH, (i) => twoBars(amountBar(list[i].cwMcs ? list[i].cwMcs[0] : null, 31), amountBar(list[i].cwMcs ? list[i].cwMcs[1] : null, 31))),
+      shown.lte('cwModulation', 'modulation') && line('Mod. 0/1', DASH, modulation),
+      shares && shown.lte('mods') && line('256Q Util.', DASH, (i) => shareBar(share(list[i].mods, 3))),
+      shares && shown.lte('mods') && line('64Q Util.', DASH, (i) => shareBar(share(list[i].mods, 2))),
+      shown.all && line(unitName('Thput', 'Thput Mbps'), DASH, (i) => speed(i, list[i].transportBlocks > 0 || list[i].mbps > 0 ? list[i].mbps : null)),
     );
     box.classList.add('cols-' + columns);
     return box;
@@ -9530,24 +10011,69 @@
     );
   }
 
+  /** NR's rate and transmit power as a whole, from a source that has them by no layer and no carrier; null where the log has neither. */
+  function nrTotals(diag, shown) {
+    const lines = [
+      shown.totals('nrDown', 'nrUp') && rateLine(diag, 'Throughput', totalsOf(diag).nrDown, totalsOf(diag).nrUp),
+      shown.totals('nrTxPower') && powerLine(totalsOf(diag).nrTxPower, 'NR'),
+    ];
+    return lines.some(Boolean) ? card(matrixTitles(['Downlink', 'Uplink']), lines) : null;
+  }
+
+  /** [legRates] of a source with one rate and one power for each technology ([nrTotals]). */
+  function legTotals(diag, shown) {
+    const rates = ratesOf(diag);
+    const { lteTxPower, nrTxPower } = totalsOf(diag);
+    const lines = [
+      shown.totals('lteDown', 'nrDown') && rateLine(diag, 'Thput DL', rates.lteDown, rates.nrDown),
+      shown.totals('lteUp', 'nrUp') && rateLine(diag, 'Thput UL', rates.lteUp, rates.nrUp),
+      shown.totals('lteTxPower', 'nrTxPower') && cellsLine('TxPower', [[lteTxPower, 'LTE'], [nrTxPower, 'NR']].map(([v, rat]) => levelBar('TX_POWER', v, v != null ? trim(v) + ' dBm' : null, rat))),
+    ];
+    return lines.some(Boolean) ? card(matrixTitles(['LTE', 'NR']), lines) : null;
+  }
+
   /**
-   * «SA CA Matrix DL»: the throughput by layer, then the NR carriers a column each (the app's default layout), five on a line
-   * and the rest (NR-DC: an n77 PCell and seven n261) in a block below, which keeps the first's columns. From four columns a line
-   * on the width goes without «MHz» and the ARFCN stands over its PCI and beam: FR2's seven digits with them would run into the
-   * next column.
+   * In NSA, each technology's downlink by layer. LTE's PHY rate is every LTE carrier's; its PDCP is LTE-only traffic: the split
+   * bearer's, carrying both legs, counts as NR's.
+   */
+  function legRates(diag) {
+    const lte = diag.lteLayers || {};
+    const nr = diag.nrLayers || {};
+    const phy = (diag.carriers || []).reduce((a, c) => a + (c.mbps || 0), 0);
+    return card(
+      matrixTitles(['LTE', 'NR']),
+      cellsLine('PDCP Thput', [mbpsText(lte.pdcpDown), mbpsText(nr.pdcpDown)]),
+      cellsLine('RLC Thput', [mbpsText(lte.rlcDown), mbpsText(nr.rlcDown)]),
+      cellsLine('MAC Thput', [mbpsText(lte.macDown), mbpsText(nr.macDown)]),
+      cellsLine('Phy. Thput', [mbpsText(phy), mbpsText(diag.nrPhyDown ?? null)]),
+    );
+  }
+
+  /** The NR leg's downlink beside LTE. In SA the same matrix, so a log that moves there keeps it. */
+  function nrLegDownPage(s) {
+    const mode = modeOf(s);
+    return mode === 'NSA' || mode === 'SA' ? nrCaDownPage(s) : notHere('NSA CA Matrix DL', s, ['NSA']);
+  }
+
+  /**
+   * «SA CA Matrix DL», «NSA CA Matrix DL» beside LTE: the throughput by layer, then the NR carriers a column each (the app's
+   * default layout), five on a line and the rest (NR-DC: an n77 PCell and seven n261) in a block below, which keeps the first's
+   * columns. From four columns a line on the width goes without «MHz» and the ARFCN stands over its PCI and beam: FR2's seven
+   * digits with them would run into the next column.
    */
   function nrCaDownPage(s) {
-    const out = [heading('SA CA Matrix DL')];
+    const leg = !isSa(s);
+    const out = [heading(leg ? 'NSA CA Matrix DL' : 'SA CA Matrix DL')];
     const list = nrCarriers(s);
-    if (!s.diag || !list.length) return out.concat(hint(DIAG_NONE));
+    if (!s.diag || (!list.length && !leg)) return out.concat(hint(DIAG_NONE));
+    if (!list.length) return out.concat(hint('No NR leg: LTE only.'));
+    const groupNote = 'Throughput and grants are per cell group, shown on the ' + (leg ? 'PSCell' : 'PCell') + '.';
     const byCarrier = !!(s.diag.nrRatesByCarrier || s.diag.nrDownByCarrier);
-    out.push(layerRates(s.diag));
-    const serving = primaryOf(s);
-    const titles = nrTitles(list);
-    const shown = list.map((c, index) => {
-      const own = serving && serving.rat === 'NR' && c.pcell === true && (serving.pci == null || serving.pci === c.pci) ? serving.csiRsrp : null;
-      return { c, index, title: titles[index], csiRsrp: own ?? c.csiRsrp, primary: c.pcell === true };
-    });
+    const known = shownRows(s);
+    if (known.all) out.push(leg ? legRates(s.diag) : layerRates(s.diag));
+    else out.push(leg ? legTotals(s.diag, known) : nrTotals(s.diag, known));
+    const titles = nrTitles(list, leg);
+    const shown = list.map((c, index) => ({ c, index, title: titles[index], csiRsrp: nrCsiRsrp(s, c), primary: c.pcell === true }));
     const single = shown.length === 1;
     const pairs = looks.ca === 'columns2' && shown.length > 2;
     const columns = pairs || single ? 2 : Math.min(CARRIERS_PER_LINE, shown.length);
@@ -9564,46 +10090,53 @@
     const ports = (c) => (c.csiPorts == null && c.rxAntennas == null ? null : (c.csiPorts ?? '-') + ' x ' + (c.rxAntennas ?? '-'));
     const phy = (x) => (own(x) && own(x).dlPhyMbps != null ? rate(own(x).dlPhyMbps) : null);
     const mac = (x) => (own(x) ? rate(own(x).dlMacMbps ?? own(x).mbps) : null);
-    const name = (x) => (x.primary ? 'P' : x.title === 'PSCell' ? 'PS' : 'S' + x.title.replace('SCell ', ''));
+    const name = (x) => (x.title === 'PSCell' ? 'PS' : x.primary ? 'P' : 'S' + x.title.replace('SCell ', ''));
     const chip = () => chipLine(carriersWord(shown.length), 'green');
     if (looks.ca === 'tables') {
       out.push(
-        caTable('Radio', [['Band', 0.6], ['BW', 0.55], ['ARFCN', 1.15], ['PCI', 0.65], ['Beam', 0.55], ['SCS', 0.55]], shown, name, ink, (x) => [
+        caTable('Radio', [
+          ['Band', 0.6, known.nr('band')], ['BW', 0.55, known.nr('bandwidthMhz')], ['ARFCN', 1.15], ['PCI', 0.65], ['Beam', 0.55, known.nr('ssb')], ['SCS', 0.55, known.nr('scsKhz')],
+        ], shown, name, ink, (x) => [
           x.c.band != null ? 'n' + x.c.band : null, x.c.bandwidthMhz != null ? String(x.c.bandwidthMhz) : null, String(x.c.arfcn),
           x.c.pci != null ? String(x.c.pci) : null, x.c.ssb != null ? String(x.c.ssb) : null, x.c.scsKhz != null ? String(x.c.scsKhz) : null,
         ]),
-        caTable('Levels', [['SS-RSRP', 1], ['CSI-RSRP', 1], ['SS-SINR', 1], ['CSI-SINR', 1]], shown, name, ink, (x) => [
+        caTable('Levels', [['SS-RSRP', 1], ['CSI-RSRP', 1, known.nr('csiRsrp')], ['SS-SINR', 1, known.nr('sinr')], ['CSI-SINR', 1, known.nr('csiSinr')]], shown, name, ink, (x) => [
           levelBar('RSRP', x.c.rsrp, level(x.c.rsrp), 'NR'), levelBar('RSRP', x.csiRsrp, level(x.csiRsrp), 'NR'),
           levelBar('SINR', x.c.sinr, level(x.c.sinr), 'NR'), levelBar('SINR', x.c.csiSinr, level(x.c.csiSinr), 'NR'),
         ]),
-        caTable('Scheduling', [['MIMO', 0.8], ['Rank', 0.5], ['Layers', 0.6], ['Mod', 0.9], ['RBs', 1], ['MCS', 0.9]], shown, name, ink, (x) => [
+        caTable('Scheduling', [
+          ['MIMO', 0.8, known.nr('csiPorts', 'rxAntennas')], ['Rank', 0.5, known.nr('ri')], ['Layers', 0.6, known.nr('layers')], ['Mod', 0.9, known.nr('modulation')],
+          ['RBs', 1, known.nr('rbs')], ['MCS', 0.9, known.nr('mcs')],
+        ], shown, name, ink, (x) => [
           ports(x.c) ? ports(x.c).replace(/ /g, '') : null, x.c.ri != null ? String(x.c.ri) : null, x.c.layers != null ? trim(x.c.layers) : null,
           x.c.modulation ? x.c.modulation.replace('QAM', 'Q') : null, amountBar(x.c.rbs, 273), amountBar(x.c.mcs, 31),
         ]),
-        caTable('Quality', [['BLER', 1], ['CQI', 0.9], ['Grants', 0.7], ['TP/PRB', 0.9]], shown, name, ink, (x) => [
+        caTable('Quality', [
+          ['BLER', 1, known.nr('bler')], ['CQI', 0.9, known.nr('cqi')], ['Grants', 0.7, known.nr('dlGrants')], ['TP/PRB', 0.9, known.nr('dlTpPrb')],
+        ], shown, name, ink, (x) => [
           levelBar('BLER', x.c.bler, x.c.bler != null ? trim(x.c.bler) + ' %' : null, 'NR'), amountBar(x.c.cqi, 31, undefined, CQI_AMBER),
           own(x) ? grants(own(x).dlGrants) : null, tpPrb(x) ? tpPrb(x).replace(' bits', '') : null,
         ]),
-        caTable('Throughput', [['Phy. Thput', 1], ['MAC Thput', 1]], shown, name, ink, (x) => [phy(x), mac(x)]),
-        caTable('Modulation', [['1024Q', 1], ['256Q', 1], ['64Q', 1], ['16Q', 1], ['QPSK', 1]], shown, name, ink, (x) => [4, 3, 2, 1, 0].map((k) => shareBar(share(x.c.mods, k)))),
+        caTable('Throughput', [['Phy. Thput', 1, known.nr('dlPhyMbps')], ['MAC Thput', 1, known.nr('dlMacMbps')]], shown, name, ink, (x) => [phy(x), mac(x)]),
+        known.nr('mods') && caTable('Modulation', [['1024Q', 1], ['256Q', 1], ['64Q', 1], ['16Q', 1], ['QPSK', 1]], shown, name, ink, (x) => [4, 3, 2, 1, 0].map((k) => shareBar(share(x.c.mods, k)))),
       );
-      if (!byCarrier) out.push(hint('Throughput and grants are per cell group, shown on the PCell.'));
+      if (!byCarrier && known.all) out.push(hint(groupNote));
       return out;
     }
     if (looks.ca === 'cards') {
       for (const x of shown) {
         out.push(carrierCard(x.title, ink(x),
           [x.c.band != null ? 'n' + x.c.band : null, x.c.arfcn + ' / ' + (x.c.pci ?? DASH) + ' / ' + (x.c.ssb ?? DASH), x.c.bandwidthMhz != null ? x.c.bandwidthMhz + ' MHz' : null].filter(Boolean).join('  ·  '),
-          mac(x) != null ? mac(x) + ' Mbps' : null,
+          !known.nr('dlMacMbps') ? undefined : mac(x) != null ? mac(x) + ' Mbps' : null,
           [
-            [levelBar('RSRP', x.c.rsrp, 'RSRP ' + (level(x.c.rsrp) ?? DASH), 'NR'), levelBar('SINR', x.c.sinr, 'SINR ' + (level(x.c.sinr) ?? DASH), 'NR'), levelBar('BLER', x.c.bler, 'BLER ' + (x.c.bler != null ? trim(x.c.bler) + ' %' : DASH), 'NR')],
-            [amountBar(x.c.rbs, 273, 'RB ' + (x.c.rbs != null ? whole(x.c.rbs) : DASH)), amountBar(x.c.mcs, 31, 'MCS ' + (x.c.mcs != null ? whole(x.c.mcs) : DASH)), amountBar(x.c.cqi, 31, 'CQI ' + (x.c.cqi ?? DASH), CQI_AMBER)],
-            [levelBar('RSRP', x.csiRsrp, 'CSI-RSRP ' + (level(x.csiRsrp) ?? DASH), 'NR'), levelBar('SINR', x.c.csiSinr, 'CSI-SINR ' + (level(x.c.csiSinr) ?? DASH), 'NR')],
+            [levelBar('RSRP', x.c.rsrp, 'RSRP ' + (level(x.c.rsrp) ?? DASH), 'NR'), known.nr('sinr') && levelBar('SINR', x.c.sinr, 'SINR ' + (level(x.c.sinr) ?? DASH), 'NR'), known.nr('bler') && levelBar('BLER', x.c.bler, 'BLER ' + (x.c.bler != null ? trim(x.c.bler) + ' %' : DASH), 'NR')],
+            [known.nr('rbs') && amountBar(x.c.rbs, 273, 'RB ' + (x.c.rbs != null ? whole(x.c.rbs) : DASH)), known.nr('mcs') && amountBar(x.c.mcs, 31, 'MCS ' + (x.c.mcs != null ? whole(x.c.mcs) : DASH)), known.nr('cqi') && amountBar(x.c.cqi, 31, 'CQI ' + (x.c.cqi ?? DASH), CQI_AMBER)],
+            [known.nr('csiRsrp') && levelBar('RSRP', x.csiRsrp, 'CSI-RSRP ' + (level(x.csiRsrp) ?? DASH), 'NR'), known.nr('csiSinr') && levelBar('SINR', x.c.csiSinr, 'CSI-SINR ' + (level(x.c.csiSinr) ?? DASH), 'NR')],
           ],
           [x.c.scsKhz != null ? x.c.scsKhz + ' kHz' : null, ports(x.c) ? 'MIMO ' + ports(x.c) : null, x.c.ri != null ? 'Rank ' + x.c.ri : null, x.c.layers != null ? trim(x.c.layers) + ' L' : null, x.c.modulation,
             own(x) && own(x).dlGrants != null ? grants(own(x).dlGrants) + ' grants/s' : null, tpPrb(x) ? 'TP/PRB ' + tpPrb(x) : null, phy(x) != null ? 'Phy ' + phy(x) + ' Mbps' : null]));
       }
-      if (!byCarrier) out.push(hint('Throughput and grants are per cell group, shown on the PCell.'));
+      if (!byCarrier && known.all) out.push(hint(groupNote));
       return out;
     }
     // «Pairs, two columns»: from three carriers on, the primary alone first when odd, then two a column, two groups a block.
@@ -9623,12 +10156,12 @@
       const line = pairs
         ? (label, empty, cell) => matrixPairs(label, items.length, block.length < 2 ? 2 : block.length, alone, (i) => cell(items[i]))
         : (label, empty, cell) => cellsLine(label, block.map((x) => cell(x)).concat(single ? [plain(empty, 'second')] : pad));
-      const titles = pairs ? block.map((g) => g.map((x) => x.title).join('/')).concat(block.length < 2 ? [''] : []) : single ? ['PCell', 'SCell'] : block.map((x) => x.title).concat(pad.map(() => ''));
+      const titles = pairs ? block.map((g) => g.map((x) => x.title).join('/')).concat(block.length < 2 ? [''] : []) : single ? [shown[0].title, 'SCell'] : block.map((x) => x.title).concat(pad.map(() => ''));
       const box = nrMatrixCard(titlesWith(titles, blockIndex === 0 ? chip() : null), line);
       box.classList.add('cols-' + columns);
       out.push(box);
     });
-    if (!byCarrier) out.push(hint('Throughput and grants are per cell group, shown on the PCell.'));
+    if (!byCarrier && known.all) out.push(hint(groupNote));
     return out;
 
     /** The SA matrix's lines, a carrier a column or two a column ([line]). */
@@ -9642,26 +10175,28 @@
         return twoOver(String(x.c.arfcn), (x.c.pci ?? DASH) + slash + (x.c.ssb ?? DASH), ink(x));
       }),
       line(unitName('SS-RSRP', 'SS-RSRP dBm'), DASH, (x) => levelBar('RSRP', x.c.rsrp, withUnit(level(x.c.rsrp), ' dBm'), 'NR')),
-      line(unitName('CSI-RSRP', 'CSI-RSRP dBm'), DASH, (x) => levelBar('RSRP', x.csiRsrp, withUnit(level(x.csiRsrp), ' dBm'), 'NR')),
-      line('SCS', DASH, (x) => v(x, x.c.scsKhz != null ? x.c.scsKhz + ' kHz' : null)),
-      line('MIMO', DASH, (x) => v(x, ports(x.c))),
-      line('Rank/Layers', DASH, (x) => rankLayers(x.c.ri, x.c.layers, ink(x))),
-      line('BLER', DASH, (x) => levelBar('BLER', x.c.bler, x.c.bler != null ? trim(x.c.bler) + ' %' : null, 'NR')),
-      line('SS-SINR', DASH, (x) => levelBar('SINR', x.c.sinr, x.c.sinr != null ? level(x.c.sinr) + ' dB' : null, 'NR')),
-      line('CSI-SINR', DASH, (x) => levelBar('SINR', x.c.csiSinr, x.c.csiSinr != null ? level(x.c.csiSinr) + ' dB' : null, 'NR')),
-      line('RBs', DASH, (x) => amountBar(x.c.rbs, 273)),
-      line(unitName('TP/PRB', 'TP/PRB bits'), DASH, (x) => v(x, tpPrb(x) ? withUnit(tpPrb(x).replace(' bits', ''), ' bits') : null)),
-      line('CQI', DASH, (x) => amountBar(x.c.cqi, 31, undefined, CQI_AMBER)),
-      line('MCS', DASH, (x) => amountBar(x.c.mcs, 31)),
-      line('Modulation', DASH, (x) => v(x, x.c.modulation)),
-      line('Grants', DASH, (x) => v(x, own(x) ? grants(own(x).dlGrants) : null)),
-      line('1024Q Util.', DASH, (x) => shareBar(share(x.c.mods, 4))),
-      line('256Q Util.', DASH, (x) => shareBar(share(x.c.mods, 3))),
-      line('64Q Util.', DASH, (x) => shareBar(share(x.c.mods, 2))),
-      line('16Q Util.', DASH, (x) => shareBar(share(x.c.mods, 1))),
-      line('QPSK Util.', DASH, (x) => shareBar(share(x.c.mods, 0))),
-      line(unitName('Phy. Thput', 'Phy. Mbps'), DASH, (x) => rateCell(own(x) ? own(x).dlPhyMbps : null, ink(x))),
-      line(unitName('MAC Thput', 'MAC Mbps'), DASH, (x) => rateCell(own(x) ? own(x).dlMacMbps ?? own(x).mbps : null, ink(x))),
+      known.nr('csiRsrp') && line(unitName('CSI-RSRP', 'CSI-RSRP dBm'), DASH, (x) => levelBar('RSRP', x.csiRsrp, withUnit(level(x.csiRsrp), ' dBm'), 'NR')),
+      known.nr('scsKhz') && line('SCS', DASH, (x) => v(x, x.c.scsKhz != null ? x.c.scsKhz + ' kHz' : null)),
+      known.nr('csiPorts', 'rxAntennas') && line('MIMO', DASH, (x) => v(x, ports(x.c))),
+      known.nr('ri', 'layers') && line('Rank/Layers', DASH, (x) => rankLayers(x.c.ri, x.c.layers, ink(x))),
+      known.nr('bler') && line('BLER', DASH, (x) => levelBar('BLER', x.c.bler, x.c.bler != null ? trim(x.c.bler) + ' %' : null, 'NR')),
+      known.nr('sinr') && line('SS-SINR', DASH, (x) => levelBar('SINR', x.c.sinr, x.c.sinr != null ? level(x.c.sinr) + ' dB' : null, 'NR')),
+      known.nr('csiSinr') && line('CSI-SINR', DASH, (x) => levelBar('SINR', x.c.csiSinr, x.c.csiSinr != null ? level(x.c.csiSinr) + ' dB' : null, 'NR')),
+      known.nr('rbs') && line('RBs', DASH, (x) => amountBar(x.c.rbs, 273)),
+      known.nr('dlTpPrb') && line(unitName('TP/PRB', 'TP/PRB bits'), DASH, (x) => v(x, tpPrb(x) ? withUnit(tpPrb(x).replace(' bits', ''), ' bits') : null)),
+      known.nr('cqi') && line('CQI', DASH, (x) => amountBar(x.c.cqi, 31, undefined, CQI_AMBER)),
+      known.nr('mcs') && line('MCS', DASH, (x) => amountBar(x.c.mcs, 31)),
+      known.nr('modulation') && line('Modulation', DASH, (x) => v(x, x.c.modulation)),
+      known.nr('dlGrants') && line('Grants', DASH, (x) => v(x, own(x) ? grants(own(x).dlGrants) : null)),
+      known.nr('mods') && [
+        line('1024Q Util.', DASH, (x) => shareBar(share(x.c.mods, 4))),
+        line('256Q Util.', DASH, (x) => shareBar(share(x.c.mods, 3))),
+        line('64Q Util.', DASH, (x) => shareBar(share(x.c.mods, 2))),
+        line('16Q Util.', DASH, (x) => shareBar(share(x.c.mods, 1))),
+        line('QPSK Util.', DASH, (x) => shareBar(share(x.c.mods, 0))),
+      ],
+      known.nr('dlPhyMbps') && line(unitName('Phy. Thput', 'Phy. Mbps'), DASH, (x) => rateCell(own(x) ? own(x).dlPhyMbps : null, ink(x))),
+      known.nr('dlMacMbps') && line(unitName('MAC Thput', 'MAC Mbps'), DASH, (x) => rateCell(own(x) ? own(x).dlMacMbps ?? own(x).mbps : null, ink(x))),
     );
     return box;
     }
@@ -9683,7 +10218,8 @@
     const list = lteCarriers(s).filter((c) => c.goesUp);
     if (!s.diag || !list.length) return out.concat(hint(DIAG_NONE));
     const ulCa = s.diag.ulCa;
-    out.push(caHead(s, list, chipLine('UL CA: ' + (ulCa === true ? 'On' : ulCa === false ? 'Off' : DASH), ulCa === true ? 'green' : 'muted')));
+    const shown = shownRows(s);
+    out.push(caHead(s, list, chipLine('UL CA: ' + (ulCa === true ? 'On' : ulCa === false ? 'Off' : DASH), ulCa === true ? 'green' : 'muted'), shown));
     const columns = Math.max(2, list.length);
     const up = (label, empty, cell) => cellsLine(label, Array.from({ length: columns }, (_, i) => (i < list.length ? cell(i) : plain(empty ?? null, empty != null ? 'second' : null))));
     const v = (i, text) => plain(text, sccInk(list[i].slot));
@@ -9691,25 +10227,27 @@
       matrixTitles(list.length <= 2 ? ['PCell', 'SCell'] : list.map(carrierTitle)),
       up('EARFCN', DASH, (i) => v(i, uplinkEarfcn(list[i]) != null ? String(uplinkEarfcn(list[i])) : null)),
       up('Band/Width', '– / –', (i) => v(i, lteBand(list[i]))),
-      up('TxPower', null, (i) => levelBar('TX_POWER', list[i].ulPower, list[i].ulPower != null ? trim(list[i].ulPower) + ' dBm' : null)),
-      up('PUCCH TxPower', null, (i) => levelBar('TX_POWER', list[i].ulPucch, list[i].ulPucch != null ? trim(list[i].ulPucch) + ' dBm' : null)),
-      up('ReTx Rate', null, (i) => levelBar('BLER', list[i].ulBler, list[i].ulBler != null ? trim(list[i].ulBler) + ' %' : null)),
+      shown.lte('ulPower') && up('TxPower', null, (i) => levelBar('TX_POWER', list[i].ulPower, list[i].ulPower != null ? trim(list[i].ulPower) + ' dBm' : null)),
+      shown.lte('ulPucch') && up('PUCCH TxPower', null, (i) => levelBar('TX_POWER', list[i].ulPucch, list[i].ulPucch != null ? trim(list[i].ulPucch) + ' dBm' : null)),
+      shown.lte('ulBler') && up('ReTx Rate', null, (i) => levelBar('BLER', list[i].ulBler, list[i].ulBler != null ? trim(list[i].ulBler) + ' %' : null)),
     ];
     // What the uplink's power is set from, where the modem says it.
     if (list.some((c) => c.pathloss != null)) parts.push(up('Pathloss', DASH, (i) => v(i, list[i].pathloss != null ? trim(list[i].pathloss) + ' dB' : null)));
-    parts.push(up('RB', null, (i) => amountBar(list[i].ulRbs, 100)));
+    if (shown.lte('ulRbs')) parts.push(up('RB', null, (i) => amountBar(list[i].ulRbs, 100)));
     if (list.some((c) => c.ulAntennas != null)) parts.push(up('Antennas', DASH, (i) => v(i, list[i].ulAntennas != null ? String(list[i].ulAntennas) : null)));
     if (list.some((c) => c.ulHopping != null)) parts.push(up('Hopping', DASH, (i) => v(i, list[i].ulHopping != null ? (list[i].ulHopping === 0 ? 'Off' : 'On') : null)));
     parts.push(
-      up('Modulation', DASH, (i) => v(i, list[i].ulModulation)),
-      up('MCS', null, (i) => amountBar(list[i].ulMcs, 31)),
-      up('CQI', null, (i) => amountBar(list[i].cqi0, 31, undefined, CQI_AMBER)),
+      shown.lte('ulModulation') && up('Modulation', DASH, (i) => v(i, list[i].ulModulation)),
+      shown.lte('ulMcs') && up('MCS', null, (i) => amountBar(list[i].ulMcs, 31)),
+      shown.lte('cqi0') && up('CQI', null, (i) => amountBar(list[i].cqi0, 31, undefined, CQI_AMBER)),
       // The lowest first, as the app has it.
-      up('QPSK Usage', null, (i) => shareBar(share(list[i].ulMods, 1))),
-      up('16Q Usage', null, (i) => shareBar(share(list[i].ulMods, 2))),
-      up('64Q Usage', null, (i) => shareBar(share(list[i].ulMods, 3))),
-      up('256Q Usage', null, (i) => shareBar(share(list[i].ulMods, 4))),
-      up('Throughput', DASH, (i) => v(i, list[i].ulMbps != null ? rate(list[i].ulMbps) + ' Mbps' : null)),
+      shown.lte('ulMods') && [
+        up('QPSK Usage', null, (i) => shareBar(share(list[i].ulMods, 1))),
+        up('16Q Usage', null, (i) => shareBar(share(list[i].ulMods, 2))),
+        up('64Q Usage', null, (i) => shareBar(share(list[i].ulMods, 3))),
+        up('256Q Usage', null, (i) => shareBar(share(list[i].ulMods, 4))),
+      ],
+      shown.lte('ulMbps') && up('Throughput', DASH, (i) => v(i, list[i].ulMbps != null ? rate(list[i].ulMbps) + ' Mbps' : null)),
     );
     out.push(card(parts));
     return out;
@@ -9734,20 +10272,23 @@
     if (!diag || (!pcell && standalone)) return out.concat(hint(DIAG_NONE));
     if (!pcell) return out.concat(hint('No NR leg: LTE only.'));
     const debug = diag.debug || null;
+    const shown = shownRows(s);
     // Every carrier's where each has its own figures (Qualcomm, MediaTek; Shannon down from helper v26, up from v31); else the
     // primary cell's, which then stand for the group.
     const carriers = (uplink) => ((uplink ? diag.nrUpByCarrier : diag.nrDownByCarrier) ? list : [pcell]);
-    const head = [matrixTitles(['Downlink', 'Uplink'])];
-    // The cell group's PHY rate, as «Phy. Thput» at the head of the SA pages; 0 while nothing goes, as the app.
-    if (standalone) head.push(cellsLine('Throughput', [rate(diag.nrPhyDown ?? 0) + ' Mbps', rate(diag.nrPhyUp ?? 0) + ' Mbps']));
-    else head.push(cellsLine('DC Thput', [rate(diag.totalMbps) + ' Mbps', rate(diag.totalUlMbps) + ' Mbps']));
-    head.push(cellsLine('RB', [amountBar(nrGrantRbs(carriers(false), false), 273), amountBar(nrGrantRbs(carriers(true), true), 273)]));
-    if (debug) head.push(cellsLine('UL Buffer', [plain(null), plain(debug.upBuffer != null ? bytesText(debug.upBuffer) : null)]));
-    out.push(card(head));
-    const all = list.filter((c) => c.pcell === true || c.hasUplink);
+    if (shown.all) {
+      const head = [matrixTitles(['Downlink', 'Uplink'])];
+      // The cell group's PHY rate, as «Phy. Thput» at the head of the SA pages; 0 while nothing goes, as the app.
+      if (standalone) head.push(cellsLine('Throughput', [rate(diag.nrPhyDown ?? 0) + ' Mbps', rate(diag.nrPhyUp ?? 0) + ' Mbps']));
+      else head.push(cellsLine('DC Thput', [rate(diag.totalMbps) + ' Mbps', rate(diag.totalUlMbps) + ' Mbps']));
+      head.push(cellsLine('RB', [amountBar(nrGrantRbs(carriers(false), false), 273), amountBar(nrGrantRbs(carriers(true), true), 273)]));
+      if (debug) head.push(cellsLine('UL Buffer', [plain(null), plain(debug.upBuffer != null ? bytesText(debug.upBuffer) : null)]));
+      out.push(card(head));
+    } else out.push(nrTotals(diag, shown));
+    const all = list.filter((c) => c.goesUp);
     // In NR-DC the SCells keep the downlink's numbers: two groups' SCells, some without an uplink, would otherwise trade names.
     const named = list.some((c) => c.pscell) ? nrTitles(list) : null;
-    const titleOf = (c) => (named ? named[list.indexOf(c)] : nrTitle(c, all.indexOf(c)));
+    const titleOf = (c) => (named ? named[list.indexOf(c)] : nrTitle(c, all.indexOf(c), !standalone));
     // TP/PRB/TTI only where the rate, grants and RBs are all the carrier's own (Shannon before helper v31: the group's on the PCell).
     const ownRates = diag.nrRatesByCarrier || diag.nrUpByCarrier || all.length === 1;
     const blocks = carrierBlocks(all);
@@ -9765,14 +10306,14 @@
     const power = (label, pick) => line(unitName(label, label + ' dBm'), null, (i) => levelBar('TX_POWER', pick(up[i]), withUnit(trim(pick(up[i])), ' dBm'), 'NR'));
     const parts = [
       matrixTitles(up.map(titleOf).concat(Array(columns - up.length).fill(columns > 2 ? '' : 'SCell'))),
-      line('ARFCN', DASH, (i) => v(i, up[i].uplinkArfcn != null ? String(up[i].uplinkArfcn) : null)),
+      shown.nr('uplinkArfcn') && line('ARFCN', DASH, (i) => v(i, up[i].uplinkArfcn != null ? String(up[i].uplinkArfcn) : null)),
       line('Band/Width', '– / –', (i) => v(i, nrBandText(up[i], narrow) ? nrBandText(up[i], narrow).replace(' / ', slash) : null)),
       // The phone's own report where the modem says it, else an estimate from the carrier's PUSCH power — an
       // SCell's as the primary cell's.
-      line('Pwr Headr.', DASH, (i) => headroomBar(up[i].ulPowerHeadroom)),
-      power('SRS TX', (c) => c.ulSrs),
-      power('PUCCH TX', (c) => c.ulPucch),
-      power('PUSCH TX', (c) => c.ulPower),
+      shown.nr('ulPowerHeadroom') && line('Pwr Headr.', DASH, (i) => headroomBar(up[i].ulPowerHeadroom)),
+      shown.nr('ulSrs') && power('SRS TX', (c) => c.ulSrs),
+      shown.nr('ulPucch') && power('PUCCH TX', (c) => c.ulPucch),
+      shown.nr('ulPower') && power('PUSCH TX', (c) => c.ulPower),
     ];
     if (debug) {
       parts.push(line('PA Mode', DASH, (i) => v(i, up[i].pcell === true && debug.paMode != null ? ['High', 'Mid', 'Low'][debug.paMode] || null : null)));
@@ -9782,24 +10323,28 @@
       }));
     }
     parts.push(
-      line('BLER', null, (i) => levelBar('BLER', up[i].ulBler, up[i].ulBler != null ? trim(up[i].ulBler) + ' %' : null, 'NR')),
-      line('RB', null, (i) => amountBar(up[i].ulRbs, 273)),
-      line(unitName('TP/PRB/TTI', 'TP/PRB/\u200bTTI bits'), DASH, (i) => v(i, ownRates && up[i].ulTpPrb != null ? withUnit(up[i].ulTpPrb.toFixed(1), ' bits') : null)),
-      line('Tx Mode', DASH, (i) => v(i, up[i].ulTxMode)),
-      line('Rank', DASH, (i) => v(i, up[i].ulLayers != null ? 'Rank ' + Math.round(up[i].ulLayers) : null)),
-      line('Grants', DASH, (i) => v(i, grants(up[i].ulGrants))),
-      line('Modulation', DASH, (i) => v(i, up[i].ulModulation)),
-      line('MCS', null, (i) => amountBar(up[i].ulMcs, 31)),
+      shown.nr('ulBler') && line('BLER', null, (i) => levelBar('BLER', up[i].ulBler, up[i].ulBler != null ? trim(up[i].ulBler) + ' %' : null, 'NR')),
+      shown.nr('ulRbs') && line('RB', null, (i) => amountBar(up[i].ulRbs, 273)),
+      shown.nr('ulTpPrb') && line(unitName('TP/PRB/TTI', 'TP/PRB/\u200bTTI bits'), DASH, (i) => v(i, ownRates && up[i].ulTpPrb != null ? withUnit(up[i].ulTpPrb.toFixed(1), ' bits') : null)),
+      shown.nr('ulTxMode') && line('Tx Mode', DASH, (i) => v(i, up[i].ulTxMode)),
+      shown.nr('ulLayers') && line('Rank', DASH, (i) => v(i, up[i].ulLayers != null ? 'Rank ' + Math.round(up[i].ulLayers) : null)),
+      shown.nr('ulGrants') && line('Grants', DASH, (i) => v(i, grants(up[i].ulGrants))),
+      shown.nr('ulModulation') && line('Modulation', DASH, (i) => v(i, up[i].ulModulation)),
+      shown.nr('ulMcs') && line('MCS', null, (i) => amountBar(up[i].ulMcs, 31)),
       // The lowest first, as the app has it.
-      line('QPSK Usage', null, (i) => shareBar(share(up[i].ulMods, 1))),
-      line('16Q Usage', null, (i) => shareBar(share(up[i].ulMods, 2))),
-      line('64Q Usage', null, (i) => shareBar(share(up[i].ulMods, 3))),
-      line('256Q Usage', null, (i) => shareBar(share(up[i].ulMods, 4))),
-      line(unitName('MAC Thput', 'MAC Mbps'), DASH, (i) => rateCell(up[i].ulMacMbps ?? up[i].ulMbps, ink(i))),
-      line(unitName('Phy. Thput', 'Phy. Mbps'), DASH, (i) => rateCell(up[i].ulPhyMbps, ink(i))),
-      line('SUL ARFCN', DASH, () => plain(null)),
-      line('SUL B/W', '– / –', () => plain(DASH + slash + DASH, 'muted')),
-      line('SUL Thput', DASH, () => plain(null)),
+      shown.nr('ulMods') && [
+        line('QPSK Usage', null, (i) => shareBar(share(up[i].ulMods, 1))),
+        line('16Q Usage', null, (i) => shareBar(share(up[i].ulMods, 2))),
+        line('64Q Usage', null, (i) => shareBar(share(up[i].ulMods, 3))),
+        line('256Q Usage', null, (i) => shareBar(share(up[i].ulMods, 4))),
+      ],
+      shown.nr('ulMacMbps', 'ulMbps') && line(unitName('MAC Thput', 'MAC Mbps'), DASH, (i) => rateCell(up[i].ulMacMbps ?? up[i].ulMbps, ink(i))),
+      shown.nr('ulPhyMbps') && line(unitName('Phy. Thput', 'Phy. Mbps'), DASH, (i) => rateCell(up[i].ulPhyMbps, ink(i))),
+      shown.all && [
+        line('SUL ARFCN', DASH, () => plain(null)),
+        line('SUL B/W', '– / –', () => plain(DASH + slash + DASH, 'muted')),
+        line('SUL Thput', DASH, () => plain(null)),
+      ],
     );
     const box = card(parts);
     box.classList.add('cols-' + columns);
@@ -9825,11 +10370,12 @@
     return rsrp - rsrq + 10 * Math.log10(blocks);
   }
 
+  /** A level by receive chain: its name, its legend, a carrier's value and the fields that is made of. */
   const MIMO_LEVELS = [
-    ['RSSI', 'RSSI', (c, k) => rssiOf(c, c.rsrpRx ? c.rsrpRx[k] : null, c.rsrqRx ? c.rsrqRx[k] : null)],
-    ['SINR', 'SINR', (c, k) => (c.sinrRx ? c.sinrRx[k] : null)],
-    ['RSRP', 'RSRP', (c, k) => (c.rsrpRx ? c.rsrpRx[k] : null)],
-    ['RSRQ', 'RSRQ', (c, k) => (c.rsrqRx ? c.rsrqRx[k] : null)],
+    ['RSSI', 'RSSI', (c, k) => rssiOf(c, c.rsrpRx ? c.rsrpRx[k] : null, c.rsrqRx ? c.rsrqRx[k] : null), ['rsrpRx', 'rsrqRx']],
+    ['SINR', 'SINR', (c, k) => (c.sinrRx ? c.sinrRx[k] : null), ['sinrRx']],
+    ['RSRP', 'RSRP', (c, k) => (c.rsrpRx ? c.rsrpRx[k] : null), ['rsrpRx']],
+    ['RSRQ', 'RSRQ', (c, k) => (c.rsrqRx ? c.rsrqRx[k] : null), ['rsrqRx']],
   ];
 
   function mimoPage(s) {
@@ -9837,7 +10383,7 @@
     const out = [heading(prefixOf(s) + ' MIMO')];
     const list = lteCarriers(s);
     if (!s.diag || !list.length) return out.concat(hint(DIAG_NONE));
-    for (let i = 0; i < list.length; i += 2) out.push(card(mimoCarriers(list.slice(i, i + 2), list.length > 2, list.length === 1)));
+    for (let i = 0; i < list.length; i += 2) out.push(card(mimoCarriers(list.slice(i, i + 2), list.length > 2, list.length === 1, shownRows(s))));
     const differences = list.map(rxDifference);
     if (differences.every((x) => x == null)) return out;
     out.push(heading('eNB TX Antenna Differences'));
@@ -9866,12 +10412,12 @@
   }
 
   /** Up to two carriers, a column each, the chains two bars a carrier; the primary alone keeps an «SCC» column of dashes. */
-  function mimoCarriers(pair, numbered, noScell) {
+  function mimoCarriers(pair, numbered, noScell, shown) {
     const parts = [matrixTitles([0, 1].map((k) => (pair[k] ? (pair[k].slot === 0 ? 'PCC' : numbered ? 'SCC ' + pair[k].slot : 'SCC') : noScell ? 'SCC' : '')))];
-    parts.push(cellsLine('eNB Tx/Dev. Rx', [0, 1].map((k) => (pair[k] ? plain(antennaPair(pair[k]) || '– x –', antennaPair(pair[k]) ? sccInk(pair[k].slot) : 'muted') : noScell ? plain('– x –', 'muted') : EMPTY))));
+    if (shown.lte('txAntennas', 'rxAntennas')) parts.push(cellsLine('eNB Tx/Dev. Rx', [0, 1].map((k) => (pair[k] ? plain(antennaPair(pair[k]) || '– x –', antennaPair(pair[k]) ? sccInk(pair[k].slot) : 'muted') : noScell ? plain('– x –', 'muted') : EMPTY))));
     const chains = Math.max(...pair.map((c) => Math.max((c.rsrpRx || []).length, (c.sinrRx || []).length, (c.rsrqRx || []).length)));
     if (!chains) return parts.concat(hint('No per-antenna data yet.'));
-    for (const [name, kind, pick] of MIMO_LEVELS) {
+    for (const [name, kind, pick] of MIMO_LEVELS.filter(([, , , fields]) => fields.every((field) => shown.lte(field)))) {
       for (let group = 0; group < Math.ceil(chains / 2); group++) {
         parts.push(cellsLine(name + ' #' + group * 2 + '/' + (group * 2 + 1), [0, 1].map((k) => {
           const c = pair[k];
@@ -9900,28 +10446,45 @@
     const first = lteCarriers(s)[0];
     if (!s.diag || !first) return out.concat(hint(DIAG_NONE));
     const cell = primaryOf(s);
+    const shown = shownRows(s);
     const rank = first.reportedRank ?? first.rank;
-    const wide = (titles, values) => {
+    // Titles over their values; false for what the log has not.
+    const wide = (...pairs) => {
+      const there = pairs.filter(Boolean);
+      if (!there.length) return null;
       const head = el('div', 'mx mx-h mxw');
-      for (const t of titles) head.append(el('span', null, t));
       const line = el('div', 'mx mxw');
-      for (const x of values) line.append(x instanceof Node ? x : plain(x));
+      for (const [title, value] of there) {
+        head.append(el('span', null, title));
+        line.append(value instanceof Node ? value : plain(value));
+      }
       return [head, line];
     };
     out.push(card(
-      wide(['Spatial Rank', 'Band'], [rank != null ? 'Rank ' + rank : null, cell && cell.band ? (cell.band + ' | ' + (bandFrequency(cell.band) || '')).replace(/[ |]+$/, '') : null]),
-      wide(['TM Mode DL', 'PMI', 'Layers'], [fitPlain(transmissionModeName(first.transmissionMode)), first.pmi != null ? String(first.pmi) : null, first.layers != null ? trim(first.layers) : null]),
-      partLine(),
-      matrixTitles(['Rank 1', 'Rank 2', 'Rank 3', 'Rank 4']),
-      cellsLine('Usage', [0, 1, 2, 3].map((k) => shareBar(share(first.ranks, k)))),
+      wide(
+        shown.lte('reportedRank', 'rank') && ['Spatial Rank', rank != null ? 'Rank ' + rank : null],
+        ['Band', cell && cell.band ? (cell.band + ' | ' + (bandFrequency(cell.band) || '')).replace(/[ |]+$/, '') : null],
+      ),
+      wide(
+        shown.lte('transmissionMode') && ['TM Mode DL', fitPlain(transmissionModeName(first.transmissionMode))],
+        shown.lte('pmi') && ['PMI', first.pmi != null ? String(first.pmi) : null],
+        shown.lte('layers') && ['Layers', first.layers != null ? trim(first.layers) : null],
+      ),
+      shown.lte('ranks') && [
+        partLine(),
+        matrixTitles(['Rank 1', 'Rank 2', 'Rank 3', 'Rank 4']),
+        cellsLine('Usage', [0, 1, 2, 3].map((k) => shareBar(share(first.ranks, k)))),
+      ],
     ));
     return out;
   }
 
   // ── Data Metrics ──
   function dataPage(s, d) {
-    // Without root: what telephony tells of the link — after a MediaTek modem's own figures where its L1 came (the app's `l1`).
-    if (d.source === 'SHIZUKU' && s.diag && modeOf(s) !== 'GSM') return diagDataPage(s).concat(shellDataPage(s, false));
+    // Without root: what telephony tells of the link — after the modem's own figures where the reading has them (the app's `l1`):
+    // from a source with only some, where it names a carrier.
+    const own = s.diag && (!s.diag.known || (s.diag.carriers || []).length || (s.diag.nr || []).length);
+    if (d.source === 'SHIZUKU' && own && modeOf(s) !== 'GSM') return diagDataPage(s).concat(shellDataPage(s, false));
     if (d.source === 'SHIZUKU' || d.source === 'ANDROID') return shellDataPage(s);
     return diagDataPage(s);
   }
@@ -9934,65 +10497,82 @@
     const diag = s.diag;
     if (!diag) return out.concat(hint(DIAG_NONE));
     const nr = diag.nr || [];
-    if (isSa(s)) out.push(layerRates(diag));
-    else if (!nr.length) {
-      const totals = el('div', 'totals');
-      totals.append(total('Thput DL', diag.totalMbps), total('Thput UL', diag.totalUlMbps));
-      out.push(totals);
-    } else {
-      const sum = (list, key) => list.reduce((a, c) => a + (c[key] || 0), 0);
-      const lteDown = sum(diag.carriers || [], 'mbps');
-      const lteUp = sum(diag.carriers || [], 'ulMbps');
-      const nrDown = sum(nr, 'mbps');
-      const nrUp = sum(nr, 'ulMbps');
-      out.push(dcRates([lteDown, nrDown, lteDown + nrDown], [lteUp, nrUp, lteUp + nrUp]));
+    const shown = shownRows(s);
+    if (isSa(s) && shown.all) out.push(layerRates(diag));
+    else {
+      const [goesDown, goesUp] = waysOf(shown);
+      if (isSa(s) || !nr.length) {
+        const totals = el('div', 'totals');
+        if (goesDown) totals.append(total('Thput DL', rateOf(diag, diag.totalMbps)));
+        if (goesUp) totals.append(total('Thput UL', rateOf(diag, diag.totalUlMbps)));
+        if (goesDown || goesUp) out.push(totals);
+      } else if (goesDown || goesUp) {
+        const rates = ratesOf(diag);
+        const text = (...list) => list.map((v) => rateOf(diag, v));
+        out.push(dcRates(goesDown && text(rates.lteDown, rates.nrDown, rates.down), goesUp && text(rates.lteUp, rates.nrUp, rates.up)));
+      }
     }
     // On NR alone there is no LTE carrier: the helper still holds the last one it measured.
     const list = isSa(s) ? [] : lteCarriers(s);
     if (list.length || nr.length) {
       const nrWay = (c) => [c.band != null ? 'n' + c.band : null, c.bandwidthMhz != null ? trim(c.bandwidthMhz) + ' M' : null].filter(Boolean).join('/') || null;
       const lteWay = (c) => [c.band != null ? String(c.band) : null, c.bandwidthMhz != null ? trim(c.bandwidthMhz) + ' M' : null].filter(Boolean).join('/') || null;
-      const parts = [wayTitles('Downlink Cell')];
-      for (const c of nr) parts.push(way('N', c.arfcn + '/' + c.pci, nrWay(c), c.mbps, c.bler, 'nr'));
-      for (const c of list) parts.push(way('E', c.earfcn != null ? c.earfcn + '/' + c.pci : null, lteWay(c), c.mbps, c.bler, 'lte'));
-      parts.push(partLine(), wayTitles('Uplink Cell'));
-      for (const c of nr.filter((x) => x.hasUplink)) parts.push(way('N', c.uplinkArfcn != null ? String(c.uplinkArfcn) : c.arfcn + '/' + c.pci, nrWay(c), c.ulMbps, c.ulBler, 'up'));
-      for (const c of list.filter((x) => x.hasUplink)) parts.push(way('E', uplinkEarfcn(c) != null ? String(uplinkEarfcn(c)) : null, lteWay(c), c.ulMbps, c.ulBler, 'up'));
+      // A source that counts no carrier knows a rate only for one with its technology to itself.
+      const down = (c) => (shown.all ? rate(c.mbps) : trim(c.downMbps));
+      // 0 while a counted carrier sends nothing, as the app.
+      const up = (c) => (shown.all ? rate(c.ulMbps ?? 0) : trim(c.upMbps));
+      const has = [shown.all || shown.lte('downMbps', 'upMbps') || shown.nr('downMbps', 'upMbps'), shown.lte('bler', 'ulBler') || shown.nr('bler', 'ulBler')];
+      const parts = [wayTitles('Downlink Cell', has)];
+      for (const c of nr) parts.push(way('N', c.arfcn + '/' + c.pci, nrWay(c), down(c), c.bler, 'nr', has));
+      for (const c of list) parts.push(way('E', c.earfcn != null ? c.earfcn + '/' + c.pci : null, lteWay(c), down(c), c.bler, 'lte', has));
+      parts.push(partLine(), wayTitles('Uplink Cell', has));
+      // Those with an uplink, sent on or not: a cell group's special cell always (goesUp of DiagCarrier and DiagNrCarrier).
+      for (const c of nrCarriers(s).filter((c) => c.goesUp)) parts.push(way('N', c.uplinkArfcn != null ? String(c.uplinkArfcn) : c.arfcn + '/' + c.pci, nrWay(c), up(c), c.ulBler, 'up', has));
+      for (const c of list.filter((c) => c.goesUp)) parts.push(way('E', uplinkEarfcn(c) != null ? String(uplinkEarfcn(c)) : null, lteWay(c), up(c), c.ulBler, 'up', has));
       out.push(card(parts));
     }
     return out;
   }
 
-  function total(label, mbps) {
+  function total(label, text) {
     const box = el('div', 'total');
     box.append(el('span', null, label));
-    const v = el('b', null, rate(mbps || 0));
+    const v = el('b', null, text ?? DASH);
     v.append(el('small', null, ' Mbps'));
     box.append(v);
     return box;
   }
 
-  /** NSA's throughput, LTE, NR and both together, down and up: a small table in the middle of its card. */
+  /** NSA's throughput, LTE, NR and both together, down and up (false: none in the log), as texts: a small table in the middle of its card. */
   function dcRates(down, up) {
     const box = el('div', 'dcr');
     box.append(chipLine('Mbps', 'muted'), ...['LTE', 'NR', 'Total'].map((t) => el('span', 'dcr-h', t)));
-    for (const [name, values] of [['Downlink', down], ['Uplink', up]]) {
-      box.append(el('span', 'dcr-n', name), ...values.map((v, k) => plain(rate(v), k === 2 ? 'second' : null)));
+    for (const [name, values] of [['Downlink', down], ['Uplink', up]].filter(([, values]) => values)) {
+      box.append(el('span', 'dcr-n', name), ...values.map((v, k) => plain(v, k === 2 ? 'second' : null)));
     }
     return card(box);
   }
 
-  function wayTitles(first) {
-    const line = el('div', 'way way-h');
-    line.append(el('span'), ...[first, 'B/W', 'Thput', 'BLER'].map((t) => el('span', null, t)));
+  /** [rates], [errors]: whether the log has the last two columns; without one the others share its room. */
+  function wayTitles(first, [rates, errors]) {
+    const line = wayLine('way way-h', rates, errors);
+    line.append(el('span'), ...[first, 'B/W', rates && 'Thput', errors && 'BLER'].filter(Boolean).map((t) => el('span', null, t)));
     return line;
   }
 
   /** A carrier's row: its mark (N for NR, E for LTE) and its numbers in the carrier's ink, the errors as a bar. */
-  function way(mark, channel, width, mbps, bler, ink) {
-    const line = el('div', 'way');
+  function way(mark, channel, width, mbps, bler, ink, [rates, errors]) {
+    const line = wayLine('way', rates, errors);
     line.dataset.ink = ink;
-    line.append(el('b', 'way-m', mark), plain(channel, ink), plain(width, ink), plain(mbps != null ? rate(mbps) : null, ink), levelBar('BLER', bler, bler != null ? trim(bler) + ' %' : null));
+    line.append(el('b', 'way-m', mark), plain(channel, ink), plain(width, ink));
+    if (rates) line.append(plain(mbps, ink));
+    if (errors) line.append(levelBar('BLER', bler, bler != null ? trim(bler) + ' %' : null));
+    return line;
+  }
+
+  function wayLine(className, rates, errors) {
+    const line = el('div', className);
+    if (!rates || !errors) line.style.gridTemplateColumns = ['18px 1.4fr .95fr', rates && '1.05fr', errors && '.9fr'].filter(Boolean).join(' ');
     return line;
   }
 
@@ -10529,7 +11109,7 @@
       const rows = [];
       for (const [key, name, unit] of lines) {
         const got = statOf(c, spans, key, unit, (i) => scope.admits(i) && (!rat || (c.rat != null && c.rat[i] === rat)));
-        if (got) rows.push([name, unit, got]);
+        if (got) rows.push([powerName(c, name), unit, got]);
       }
       if (rows.length) out.push([part, rows]);
     }
@@ -11298,6 +11878,11 @@
     return best >= 0 && Math.abs(c.t[best] - at) <= GAP_MS ? best : -1;
   }
 
+  /** A line's or a figure's name, «PUSCH» only where the readings of [c] name the channel of the transmit power. */
+  function powerName(c, label) {
+    return partialOf(c) & PARTIAL.power ? label.replace(/PUSCH( TX)?/, 'TX power') : label;
+  }
+
   /**
    * A chart's card for [def] over the SIM's numbers [c]: null where none of its lines has one. With [other] (the other
    * SIM's numbers, [otherSim]) each line twice, the other SIM's dashed, each over its own readings' times.
@@ -11309,7 +11894,7 @@
       const sa = rats.size === 1 && rats.has('N');
       return def.lines.filter(([key]) => cols[key] && cols[key].some((v) => v != null)).map(([key, label, color, digits]) => ({
         key, digits, col: cols[key], t: cols.t, cols, dash, color: PALETTE[color],
-        label: prefix + (sa && !key.startsWith('nr') && /^(RSRP|SINR|RSRQ)/.test(label) ? 'SS-' + label : label),
+        label: prefix + (sa && !key.startsWith('nr') && /^(RSRP|SINR|RSRQ)/.test(label) ? 'SS-' + label : powerName(cols, label)),
       }));
     };
     const lines = other ? linesOf(c, 'SIM ' + sim + ' ', false).concat(linesOf(other, 'SIM ' + otherSim + ' ', true)) : linesOf(c, '', false);
@@ -13884,35 +14469,31 @@
     findMark(findOn);
   }
 
-  /** Marks what the search finds, case aside, in the message's texts (not the differences); [reveal] the current one in sight. */
+  /** Marks what the search finds (SEARCH.fields) in the message's texts (not the differences); [reveal] the current one in sight. */
   function findMark(reveal) {
-    const term = findOn ? $('m-q').value.trim().toLowerCase() : '';
+    const term = findOn ? $('m-q').value.trim() : '';
     findMarks = [];
-    for (const pre of $('m-body').querySelectorAll('pre:not(.diff)')) {
-      if (!findTexts.has(pre)) findTexts.set(pre, pre.textContent);
+    const pres = [...$('m-body').querySelectorAll('pre:not(.diff)')];
+    for (const pre of pres) if (!findTexts.has(pre)) findTexts.set(pre, pre.textContent);
+    const found = term ? SEARCH.fields(pres.map((pre) => findTexts.get(pre)), term) : [];
+    pres.forEach((pre, n) => {
       const text = findTexts.get(pre);
-      const had = pre.firstElementChild != null;
-      if (!term) {
-        if (had) pre.textContent = text;
-        continue;
+      if (!term || !found[n].length) {
+        if (pre.firstElementChild != null) pre.textContent = text;
+        return;
       }
-      const lower = text.toLowerCase();
       const parts = [];
       let from = 0;
-      for (let at = lower.indexOf(term); at >= 0; at = lower.indexOf(term, at + term.length)) {
-        parts.push(text.slice(from, at));
-        const mark = el('mark', null, text.slice(at, at + term.length));
+      for (const [start, end] of found[n]) {
+        parts.push(text.slice(from, start));
+        const mark = el('mark', null, text.slice(start, end));
         parts.push(mark);
         findMarks.push(mark);
-        from = at + term.length;
+        from = end;
       }
-      if (parts.length) {
-        parts.push(text.slice(from));
-        pre.replaceChildren(...parts);
-      } else if (had) {
-        pre.textContent = text;
-      }
-    }
+      parts.push(text.slice(from));
+      pre.replaceChildren(...parts);
+    });
     findAt = findMarks.length ? Math.min(findAt, findMarks.length - 1) : 0;
     findCurrent(reveal);
   }

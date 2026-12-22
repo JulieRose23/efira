@@ -113,7 +113,7 @@ final class Dump {
     }
 
     /** The public getters of [type]: no arguments, not the JVM's own, not an internal one (Kotlin's `$` names). */
-    private static List<Method> getters(Class<?> type) {
+    static List<Method> getters(Class<?> type) {
         return GETTERS.computeIfAbsent(type, t -> {
             List<Method> out = new ArrayList<>();
             for (Method method : t.getMethods()) {
@@ -133,7 +133,7 @@ final class Dump {
     }
 
     /** The Kotlin property's name: getEarfcn → earfcn; isLimited stays isLimited (a Kotlin `val isX` keeps its «is»). */
-    private static String name(Method getter) {
+    static String name(Method getter) {
         String name = getter.getName();
         if (name.startsWith("is")) return name;
         String bare = name.substring(3);

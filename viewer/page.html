@@ -323,7 +323,26 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 @media (prefers-reduced-motion: reduce) { .sigfilter { transition: none; } }
 .sf-hd { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 16px; border-bottom: 1px solid var(--line); flex: none; }
 .sf-hd b { flex: 1; font-weight: 500; font-size: 15px; }
-.sf-list { overflow: auto; overscroll-behavior: contain; padding-bottom: 6px; }
+.sf-list { overflow: auto; overscroll-behavior: contain; padding-bottom: 6px; position: relative; }
+/* While searching the list is at least as tall as before it (--rest), so that the panel does not jump; it may still shrink. */
+.sf-list::before { content: ""; float: left; width: 0; height: var(--rest, 0); }
+/* The search of the kinds (the app's KindSearch): how many it finds, red at none; the found ones flat, their place under the name. */
+.sf-find { padding: 10px 12px; border-bottom: 1px solid var(--line); flex: none; }
+.sf-find .sf-field > svg { flex: none; width: 16px; height: 16px; margin-right: 8px; color: var(--muted); transition: color .15s; }
+.sf-find .sf-field:focus-within > svg { color: var(--accent); }
+.sf-n { max-width: 0; opacity: 0; overflow: hidden; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; transition: max-width .2s var(--ease), opacity .2s var(--ease), color .15s; }
+.sf-n.shown { max-width: 48px; opacity: 1; }
+.sf-n.none { color: var(--bad); }
+.sf-row.two { height: 50px; }
+.sf-row.two .nm { line-height: 1.3; }
+.sf-row.two .nm small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; overflow: hidden; text-overflow: ellipsis; }
+.sf-only { all: unset; cursor: pointer; padding: 5px 9px; border-radius: 8px; color: var(--accent); font-size: 13px; font-weight: 600; white-space: nowrap; transition: opacity .2s var(--ease), background .15s; }
+.sf-only:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.sf-only:focus-visible { outline: 2px solid var(--accent); }
+.sf-only:disabled { opacity: .4; cursor: default; background: none; }
+.sf-none { padding: 16px; text-align: center; color: var(--muted); font-size: 13px; animation: sf-in .2s var(--ease); }
+.sf-list > .leaving { position: absolute; left: 0; right: 0; pointer-events: none; animation: sf-out .14s var(--ease) forwards; }
+@keyframes sf-out { to { opacity: 0; } }
 /* The filter's templates (the app's FilterTemplates): chips under the heading, the one on now washed with a pencil, «Save as
    template» while the filter is one no template holds, a name's panel under them. In and out 200 ms eased out, as the app. */
 .sf-tpl { display: grid; grid-template-rows: 0fr; flex: none; opacity: 0; transition: grid-template-rows .2s var(--ease), opacity .15s; }
@@ -367,7 +386,7 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .sf-go { all: unset; cursor: pointer; height: 30px; padding: 0 14px; border-radius: 999px; background: var(--accent); color: var(--paper); font-size: 13px; font-weight: 600; transition: opacity .2s; }
 .sf-go:disabled { opacity: .4; cursor: default; }
 .sf-go:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-@media (prefers-reduced-motion: reduce) { .sf-tpl, .sf-name, .sf-chips .tpl, .sf-chips .tpl-save, .sf-chips .tpl .pen { transition: none; } .sf-chips .tpl.new, .sf-chips .tpl.gone { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .sf-row.new, .sf-none { animation: none; } .sf-tpl, .sf-name, .sf-n, .sf-only, .sf-chips .tpl, .sf-chips .tpl-save, .sf-chips .tpl .pen { transition: none; } .sf-chips .tpl.new, .sf-chips .tpl.gone { animation: none; } }
 .sf-row { display: flex; align-items: center; height: 40px; padding-right: 2px; cursor: pointer; user-select: none; position: relative; }
 .sf-row::after { content: ""; position: absolute; left: var(--hair, 16px); right: 0; bottom: 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
 .sf-row:hover { background: color-mix(in srgb, var(--ink) 4%, transparent); }
@@ -380,7 +399,7 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .sf-row.l0 .nm { font-weight: 600; }
 .sf-row.opens.l1 .nm { font-weight: 500; }
 .sf-row.off .nm { color: var(--muted); }
-.sf-row .ct { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; padding-left: 8px; }
+.sf-c { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; padding-left: 8px; }
 .sf-row .tb { all: unset; cursor: pointer; width: 40px; height: 40px; display: grid; place-items: center; flex: none; border-radius: 999px; }
 .sf-row .tb:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; }
 .tick { width: 14px; height: 14px; box-sizing: border-box; border-radius: 4px; border: 1px solid color-mix(in srgb, var(--ink) 25%, transparent); display: grid; place-items: center; color: var(--paper); transition: background .12s, border-color .12s; }
@@ -725,8 +744,9 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .pg-hint.bad { color: var(--bad); }
 .pc { border: 1px solid var(--line); border-radius: 14px; padding: 6px 0; min-width: 0; background: color-mix(in srgb, var(--paper-2) 45%, transparent); }
 .pc-t { display: flex; justify-content: center; padding: 6px 12px 2px; }
-/* Session cards and the hint of none (view.js sessionCards): spaced by their own margin, as the page's gap, so that one
-   coming or going takes its height and its space from or to nothing; a card's padding and rim go too, or 14 px stay. */
+/* Cards that come and go (view.js movingParts: sessions and the hint of none, Dedicated Mode's): spaced by their own
+   margin, as the page's gap, so that one coming or going takes its height and its space from or to nothing; a card's
+   padding and rim go too, or 14 px stay. */
 .pc-list { margin-top: -10px; }
 .pc-list > * { margin-top: 10px; }
 .pc-list .pg-hint { margin-top: 0; padding-top: 2px; }
@@ -767,7 +787,7 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
   .st-r > b { font-size: 13px; }
 }
 .sum-get { display: flex; justify-content: center; gap: 8px; padding: 4px 0 10px; }
-.sum-get .ext { margin-left: 3px; font-family: var(--mono); font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.sum-get .ext { margin-left: -3px; color: var(--muted); }
 .fr { display: flex; gap: 8px; padding: 5px 12px; }
 .fc { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center; }
 .fc > span { max-width: 100%; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -900,7 +920,7 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .steps-l b { color: var(--ink); font-weight: 600; }
 /* «Download .mlog» and, beside it, the track's files: one pill in two. */
 .getpair { display: inline-flex; }
-.getpair .ghost .ext { font-family: var(--mono); font-weight: 500; font-size: 12.5px; }
+/* The extension in the button's own font: a system monospace one sits off the line of the word beside it. */
 .getpair .ghost .w + .ext { margin-left: -3px; }
 .getpair #get:not(:only-child) { border-top-right-radius: 0; border-bottom-right-radius: 0; padding-right: 11px; }
 .getpair .more { padding: 0 8px; border-top-left-radius: 0; border-bottom-left-radius: 0; margin-left: -1px; }
@@ -1508,6 +1528,7 @@ body.swiping, body.swiping * { user-select: none; -webkit-user-select: none; cur
 </div>
 </div>
 <div class="sigfilter" id="sigfilter" role="dialog" aria-label="Filter" hidden><div class="sf-hd"><b>Filter</b><button class="ghost sm" id="sf-reset" type="button">Reset</button></div>
+<div class="sf-find"><label class="sf-field"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><input id="sf-q" type="text" autocomplete="off" spellcheck="false" placeholder="Search message types" aria-label="Search message types"><span class="sf-n" id="sf-n" aria-live="polite"></span><button class="sf-clear" id="sf-qx" type="button" tabindex="-1" aria-label="Clear"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></label></div>
 <div class="sf-tpl" id="sf-tpl"><div class="sf-tpl-in"><div class="sf-chips" id="sf-chips"><button class="tpl-save hide" id="sf-save" type="button" tabindex="-1"><span class="pl"></span>Save as template</button></div>
 <div class="sf-name" id="sf-name" inert><div class="sf-name-in"><div class="sf-field"><input id="sf-in" type="text" maxlength="40" autocomplete="off" spellcheck="false" aria-label="Template name"><button class="sf-clear" id="sf-clear" type="button" aria-label="Clear"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
 <div class="sf-btns"><button class="ghost sm" id="sf-back" type="button">Cancel</button><button class="sf-go" id="sf-go" type="button">Save</button></div></div></div></div></div>
@@ -1537,5 +1558,5 @@ body.swiping, body.swiping * { user-select: none; -webkit-user-select: none; cur
 </div>
 <div class="idle" id="idle" hidden><span class="idle-said" id="idle-said" role="status"></span>
 <div class="idle-in" id="idle-in"><span id="idle-text"></span><span class="idle-clock" id="idle-clock" aria-hidden="true"></span><button class="idle-do" id="idle-do" type="button"></button></div><i class="idle-bar" id="idle-bar"></i></div>
-<script src="/mlog/view-65.js"></script>
+<script src="/mlog/view-66.js"></script>
 </body></html>

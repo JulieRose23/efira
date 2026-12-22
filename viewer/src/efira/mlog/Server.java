@@ -139,6 +139,7 @@ public final class Server {
         Guard guard = new Guard(kept);
         Path run = Path.of(env("EFIRA_MLOG_RUN", LOCAL ? home.resolve("open").toString() : "/run/efira-mlog"));
         Workers workers = new Workers(run, Long.parseLong(env("EFIRA_MLOG_BUDGET_MB", "3072")));
+        Runtime.getRuntime().addShutdownHook(new Thread(workers::stopAll, "efira-mlog-stop"));
         String page;
         try (InputStream in = Server.class.getResourceAsStream("/page.html")) {
             if (in == null) throw new IOException("page.html is not in the jar");
