@@ -24,13 +24,15 @@ static int nr_log_carrier(unsigned number) {
 /* ── B883, B884, B8D2: the uplink ──────────────────────────────────────────────────────────────────────────── */
 
 /* Adds a PUSCH block to its carrier's window. UL BLER is the share of retransmitted bytes (some modems retransmit
- * mostly small grants, so a block count would mislead). Layers are the DMRS ports in use (15: unused). The top MCS
- * indices only name a retransmission's modulation (from 28 or 29, by MCS table) and stay out of the mean. */
+ * mostly small grants, so a block count would mislead). Layers are the DMRS ports in use (all ones: unused). The top
+ * MCS indices only name a retransmission's modulation (from 28 or 29, by MCS table) and stay out of the mean. */
 static void b883_pusch(const int32_t *L, const uint8_t *b, struct nr_win *w) {
-    unsigned bytes = f_get(b, L[B883_BYTES]), mcs = f_get(b, L[B883_MCS]), mod = f_get(b, L[B883_MOD]);
+    unsigned bytes = f_get(b, L[B883_BYTES]), mcs = f_get(b, L[B883_MCS]);
+    unsigned mod = f_has(L[B883_MOD]) ? f_get(b, L[B883_MOD]) : UL_MODS;
     unsigned mode = f_get(b, L[B883_TX_MODE]), marks_from = L[B883_TOP28] >> f_get(b, L[B883_MCS_TABLE]) & 1 ? 29 : 28;
     int layers = 0;
-    for (int port = 0; port < 2; port++) layers += f_get(b, L[B883_PORTS + port]) != 15;
+    for (int port = 0; port < 2; port++) layers += f_get(b, L[B883_PORTS + port]) != f_ones(L[B883_PORTS + port]);
+    if (L[B883_MOD_BITS]) mod = (mod + 1) / 2;    /* 0 pi/2-BPSK, 1 QPSK, 3 16QAM, 5 64QAM, 7 256QAM */
     w->ul_blocks++;
     w->ul_bytes += bytes;
     if ((int)f_get(b, L[B883_TX_TYPE]) == L[B883_RETX]) w->ul_repeat_bytes += bytes;
@@ -63,10 +65,11 @@ static int b883_next(const int32_t *L, struct b883_walk *w, struct b883_part *pa
     part->pusch = NULL;
     if ((channels & 16) || ((channels & 1) && !f_within(L[B883_BYTES], L[B883_PUSCH]))) return rest_spoilt(&w->rest);
     if ((channels & 1) && !(part->pusch = take(&w->rest, L[B883_PUSCH]))) return 0;
-    /* PUCCH and SRS: counted entries after a fixed part */
+    /* PUCCH and SRS (an X50's PRACH place too): counted entries after a fixed part */
     if ((channels & 2) && !skip_counted(&w->rest, L[B883_PUCCH], L[B883_PUCCH_ITEM])) return 0;
     if ((channels & 4) && !skip_counted(&w->rest, L[B883_SRS], L[B883_SRS_ITEM])) return 0;
-    if ((channels & 8) && !take(&w->rest, L[B883_PRACH])) return 0;
+    if ((channels & 8) && !(L[B883_PRACH_ITEM] ? skip_counted(&w->rest, L[B883_PRACH], L[B883_PRACH_ITEM])
+                                               : take(&w->rest, L[B883_PRACH]) != NULL)) return 0;
     return 1;
 }
 
@@ -261,13 +264,15 @@ static void b825(const uint8_t *p, int n) {
         int ok_ch = dl ? nr_valid_channel(dl) && (!ssb || nr_valid_channel(ssb)) : nr_valid_channel(ssb);
         if (pci > 1007 || band > 512 || !ok_ch) continue;
         unsigned width = f_get(c, L[B825_BW]), mu = f_get(c, L[B825_MU]);
-        uint32_t ul = bits(c, 56, 32);   /* in every layout: the word after the DL channel (nr_v3_layouts_test) */
+        /* In every layout the word after the DL channel (nr_v3_layouts_test). */
+        uint32_t ul = f_get(c, f_moved(L[B825_DL_ARFCN], 32));
+        int cc = f_has(L[B825_CC]) ? (int)f_get(c, L[B825_CC]) : k;
         /* A secondary group's cell may have a number the master group's has: it then takes the first free place. */
-        struct nr_cell *cell = b825_place(f_get(c, L[B825_CC]));
+        struct nr_cell *cell = b825_place((unsigned)cc);
         if (!cell) continue;
         *cell = (struct nr_cell){
             .known = 1,
-            .cc = (int)f_get(c, L[B825_CC]),
+            .cc = cc,
             .scg_place = k >= cells ? k - cells : -1,
             .pci = (int)pci,
             .ssb_channel = ssb,
@@ -315,17 +320,19 @@ static int b887_mhz(unsigned code, int fr2, int whole) {
 }
 
 /* One block of a B887 record. Every block counts for the BLER, only the phone's own (RNTI kinds 0 and 3) for the rest.
- * The block names its cell; if no carrier is known to be that cell, the block's own carrier field is used. A
+ * The block names its cell; if no carrier is known to be that cell, the block's own carrier field is used. Where it
+ * gives a PCI without a channel, that field comes first and the cell is the one the carrier is measured as. A
  * retransmission may carry an MCS index that only names the modulation: where the version flags new blocks, a
  * retransmission with 28 or more stays out of the MCS mean; elsewhere 29 and up, reserved in every table. */
 static void b887_block(const int32_t *L, const uint8_t *b) {
     unsigned rnti = f_get(b, L[B887_RNTI]), bytes = f_get(b, L[B887_BYTES]), mcs = f_get(b, L[B887_MCS]);
     struct cell cell = { f_get(b, L[B887_ARFCN]), (int)f_get(b, L[B887_PCI]) };
-    int carrier = nr_carrier_of(cell);
+    int carrier = f_has(L[B887_ARFCN]) ? nr_carrier_of(cell) : -1;
     if (carrier < 0) carrier = nr_log_carrier(f_get(b, L[B887_SCELL]));
     if (carrier < 0) return;
+    if (!f_has(L[B887_ARFCN]) && S->nr[carrier].seen.cell.pci == cell.pci) cell = S->nr[carrier].seen.cell;
     struct nr_win *w = &S->nr[carrier].win;
-    const int passed = (int)f_get(b, L[B887_PASS]);
+    const int passed = f_get(b, L[B887_PASS]) == 1;    /* where it is a code: 1 passed, 0 and 2 not acknowledged */
     w->decoded += bytes;
     if (passed) w->decoded_passed += bytes;
     if (rnti != 0 && rnti != 3) return;
@@ -343,7 +350,7 @@ static void b887_block(const int32_t *L, const uint8_t *b) {
     mean_add(&w->mcs_all, mcs);
     if (f_has(L[B887_NEW_TX]) ? f_get(b, L[B887_NEW_TX]) || mcs < 28 : mcs < 29) mean_add(&w->mcs, mcs);
     mean_add(&w->rbs, f_get(b, L[B887_RBS]));
-    mean_add(&w->layers, f_get(b, L[B887_LAYERS]) + 1);
+    mean_add(&w->layers, f_get(b, L[B887_LAYERS]) + !L[B887_LAYER_COUNT]);
     if (mod < DL_MODS) w->mod[mod]++;
     if (receivers < 6 && receivers != 4) w->rx[receivers]++;
 }
@@ -383,6 +390,18 @@ static void b887(const uint8_t *p, int n) {
 /* ── B97F: cell measurements, beam by beam ─────────────────────────────────────────────────────────────────── */
 
 static double q7(uint32_t raw) { return (int32_t)raw / 128.0; }   /* signed, 1/128 */
+
+#define BEAM_SNR_UNIT 65536           /* 0 dB in a beam's linear SNR (B97F 1.1, 1.2; B975 1.3, 1.5) */
+
+/* Adds a serving cell's level to its carrier. A sleeping SCell is often all zeros, and an RSRQ of 0 dB would pass for a
+ * value: it counts only beside a real RSRP. False without one. */
+static int nr_cell_level(struct nr_carrier *c, double rsrp, double rsrq) {
+    if (!between(rsrp, -160, -20)) return 0;
+    mean_add(&c->win.level[NR_RSRP], rsrp);
+    c->win.level[NR_RSRP_LAST] = (struct mean){ rsrp, 1 };
+    if (between(rsrq, -40, 10)) mean_add(&c->win.level[NR_RSRQ], rsrq);
+    return 1;
+}
 
 /* An NR channel number's frequency in kHz: the global raster of TS 38.104, three ranges, each starting at a channel
  * and frequency with its own step. */
@@ -474,13 +493,22 @@ static const uint8_t *b97f_serving_beam(const int32_t *L, unsigned ssb, const ui
 /* The serving cell's RSRP per receiver: receivers 0 and 1 in a beam, 2 and 3 in the layer, 0 when only two measured.
  * 0 ("not measured") and -156 dBm (the floor) are not values; and a receiver the modem says it did not measure must
  * not keep a level from when four did. */
-static void b97f_receivers(const int32_t *L, const uint8_t *layer, const uint8_t *beams, int count, struct nr_carrier *c) {
-    const uint8_t *beam = b97f_serving_beam(L, f_get(layer, L[B97F_SERVING_SSB]), beams, count);
-    /* Versions before the counted block carry four receivers: rx01[2] in the beam and rx23[2] in the layer. */
+static void b97f_receivers(const int32_t *L, const uint8_t *layer, const uint8_t *beam, struct nr_carrier *c) {
     for (int i = 0; i < 4; i++) {
         uint32_t raw = i >= 2 ? f_get(layer, L[B97F_RX23 + i - 2]) : beam ? f_get(beam, L[B97F_RX01 + i]) : 0;
         if (between(q7(raw), -156, -20)) mean_add(&c->win.level_rx[NR_RX_RSRP][i], q7(raw));
         if (i >= 2 && !raw) c->held_rx[NR_RX_RSRP][i].at = 0;
+    }
+}
+
+/* 1.1, 1.2: the serving beam's SNR and its two receivers'. A receiver the modem did not measure is 0. */
+static void b97f_beam_snr(const int32_t *L, const uint8_t *beam, struct nr_carrier *c) {
+    double db;
+    if (linear_db(f_get(beam, L[B97F_BEAM_SNR]), BEAM_SNR_UNIT, &db)) mean_add(&c->win.level[NR_SINR], db);
+    for (int i = 0; i < 2; i++) {
+        uint32_t raw = f_get(beam, L[B97F_BEAM_SNR_RX + i]);
+        if (linear_db(raw, BEAM_SNR_UNIT, &db)) mean_add(&c->win.level_rx[NR_RX_SINR][i], db);
+        if (!raw) c->held_rx[NR_RX_SINR][i].at = c->held_rx[NR_RX_RSRP][i].at = 0;
     }
 }
 
@@ -529,6 +557,22 @@ struct b97f_layer {
     const uint8_t *block;             /* 3.2 on: the counted block of the serving cell's receivers, and its count */
     int receivers;
 };
+
+/* 1.1, 1.2: the layer names its serving cell by its place among the cells that follow, and that cell its serving SSB.
+ * Finds both in the rest of the log. */
+static void b97f_by_place(const int32_t *L, struct rest log, struct b97f_layer *layer) {
+    layer->serving_pci = 0xFFFF;
+    layer->serving_ssb = 255;
+    if (!layer->serves || f_get(layer->head, L[B97F_SERVING_CELL]) >= f_get(layer->head, L[B97F_CELLS])) return;
+    for (int before = (int)f_get(layer->head, L[B97F_SERVING_CELL]);; before--) {
+        const uint8_t *cell = take(&log, L[B97F_CELL_SIZE]);
+        if (!cell || !take(&log, (int)f_get(cell, L[B97F_BEAMS]) * L[B97F_BEAM_SIZE])) return;
+        if (before) continue;
+        layer->serving_pci = f_get(cell, L[B97F_PCI]);
+        layer->serving_ssb = f_get(cell, L[B97F_CELL_SSB]);
+        return;
+    }
+}
 
 /* A cell's beams for the neighbour list: one row per beam with its newest values; a serving carrier's serving beam is
  * kept separately (the serving SSB's, or else the serving cell's first good beam). */
@@ -580,22 +624,28 @@ static void b97f_snr(const int32_t *L, const struct b97f_layer *layer, struct nr
 }
 
 /* Puts a layer's serving cell into the layer's carrier: RSRP and RSRQ, per-receiver RSRP where the version knows
- * beams (in 3.3 the receivers' own block, with their SNR), and which cell the carrier is. */
+ * beams (in 3.3 the receivers' own block, with their SNR), and which cell the carrier is. A version without a cell's
+ * own level (1.1, 1.2) has its serving beam's; its list holds four beams at most, not always that one: then B975 gives
+ * the level. */
 static void b97f_serving(const int32_t *L, const struct b97f_layer *layer, struct cell cell, double rsrp, double rsrq, double snr,
                          const uint8_t *beams, int count) {
     struct nr_carrier *c = &S->nr[layer->carrier];
-    /* A sleeping SCell is often all zeros, and an RSRQ of 0 dB would pass for a value: it counts only beside a real
-     * RSRP. The carrier is this cell either way. */
-    int measured = between(rsrp, -160, -20);
-    if (measured) {
-        mean_add(&c->win.level[NR_RSRP], rsrp);
-        c->win.level[NR_RSRP_LAST] = (struct mean){ rsrp, 1 };
-        if (between(rsrq, -40, 10)) mean_add(&c->win.level[NR_RSRQ], rsrq);
+    const uint8_t *beam = f_has(L[B97F_BEAM_RSRP]) ? b97f_serving_beam(L, layer->serving_ssb, beams, count) : NULL;
+    if (f_has(L[B97F_CELL_SSB])) {
+        rsrp = beam ? q7(f_get(beam, L[B97F_BEAM_RSRP])) : 0;
+        rsrq = beam ? q7(f_get(beam, L[B97F_BEAM_RSRQ])) : 0;
+        c->beam_left_out = !beam && layer->serving_ssb != 255;
+        if (c->beam_left_out) {
+            struct serving_beam *kept = PLACE_FOR(S->serving_beam, cell);
+            *kept = (struct serving_beam){ { cell, now_ms() }, (int)layer->serving_ssb };
+        }
     }
+    int measured = nr_cell_level(c, rsrp, rsrq);   /* the carrier is this cell either way */
     if (f_has(L[B97F_BLOCK_RSRP])) {
         if (measured) b97f_snr(L, layer, c, snr);
     } else if (f_has(L[B97F_BEAM_RSRP])) {
-        b97f_receivers(L, layer->head, beams, count, c);
+        b97f_receivers(L, layer->head, beam, c);
+        if (f_has(L[B97F_BEAM_SNR]) && beam) b97f_beam_snr(L, beam, c);
     }
     c->seen = (struct seen){ cell, now_ms() };
     /* Back on a cell after another one, the part its earlier connection was on says nothing. */
@@ -625,6 +675,7 @@ static void b97f(const uint8_t *p, int n) {
         layer.serving_pci = f_get(layer.head, L[B97F_SERVING_PCI]);
         layer.serving_ssb = beams_known ? f_get(layer.head, L[B97F_SERVING_SSB]) : 255;
         layer.serves = beams_known && f_get(layer.head, L[B97F_SERVING_CELL]) != 255;
+        if (beams_known && !f_has(L[B97F_SERVING_PCI])) b97f_by_place(L, log, &layer);
         if (beams_known && l == 0 && layer.channel) {
             /* List cadence (put_nr_beams): logs a few milliseconds apart belong to one measurement round. */
             long now = now_ms();
@@ -640,7 +691,8 @@ static void b97f(const uint8_t *p, int n) {
             double rsrp = q7(f_get(head, L[B97F_RSRP])), rsrq = q7(f_get(head, L[B97F_RSRQ]));
             double snr = f_has(L[B97F_CELL_SNR]) ? q7(f_get(head, L[B97F_CELL_SNR])) : NAN;
             int beams = (int)f_get(head, L[B97F_BEAMS]), whole_beams = whole(log.n, beams, L[B97F_BEAM_SIZE]);
-            if (beams_known && between(rsrp, -150, -1) && between(rsrq, -40, 20)) b97f_beams(L, &layer, cell, log.p, whole_beams);
+            int level = !f_has(L[B97F_RSRP]) || (between(rsrp, -150, -1) && between(rsrq, -40, 20));
+            if (beams_known && level) b97f_beams(L, &layer, cell, log.p, whole_beams);
             int served = layer.serving_pci != 0xFFFF && cell.pci == (int)layer.serving_pci;
             if (served && layer.carrier >= 0 && layer.carrier < NR_SLOTS) b97f_serving(L, &layer, cell, rsrp, rsrq, snr, log.p, whole_beams);
             take(&log, beams * L[B97F_BEAM_SIZE]);
@@ -649,7 +701,7 @@ static void b97f(const uint8_t *p, int n) {
 }
 
 /* NR5G ML1 Serving Cell Beam Management: the filtered RSRP of a carrier's serving beam. The carrier must have last
- * been seen as the log's cell. */
+ * been seen as the log's cell. It is the cell's level too where B97F had no place for that beam. */
 static void b975(const uint8_t *p, int n) {
     const int32_t *L = n < 4 ? NULL : LAYOUT(B975, nr_version(p));
     if (!L || n < L[B975_LENGTH]) return;
@@ -659,6 +711,11 @@ static void b975(const uint8_t *p, int n) {
     struct nr_carrier *c = &S->nr[carrier];
     if (!c->seen.at || now_ms() - c->seen.at >= HOLD_MS || c->seen.cell.pci != (int)f_get(p, L[B975_PCI])) return;
     c->win.level[NR_BEAM_RSRP] = (struct mean){ rsrp, 1 };
+    double snr;
+    if (!f_has(L[B975_SNR]) || !c->beam_left_out) return;
+    nr_cell_level(c, rsrp, rsrq);
+    const uint32_t raw = f_get(p, L[B975_SNR]);
+    if (!(raw >> 31) && linear_db(raw, BEAM_SNR_UNIT, &snr)) mean_add(&c->win.level[NR_SINR], snr);
 }
 
 /* ── B8D8, B8DD, B96A: signal to noise ─────────────────────────────────────────────────────────────────────── */
@@ -757,20 +814,117 @@ static void b96a(const uint8_t *p, int n) {
     for (walk = start; b96a_next(L, &walk, &group);) b96a_beams(L, &group, log_pci);
 }
 
-/* ── B8A7, B88A ────────────────────────────────────────────────────────────────────────────────────────────── */
+/* ── B885, B890: the PDCCH and DRX ─────────────────────────────────────────────────────────────────────────── */
 
-/* A B8A7 report, with `room` bytes of log from its start: the rank and wideband CQI the phone reported for a carrier;
- * the window keeps the last. Beam level reports (quantity bit 32) carry neither. False when its fields do not fit in
- * the room. */
+/* up_bwp: the uplink bandwidth part of the last uplink DCI, plus one; 0: none. */
+struct dci_counts { long level[DCI_LEVELS], format[DCI_FORMATS]; int up_bwp; };
+
+/* Counts the DCIs of [records] records, each a slot with its own list: uplink ones, downlink ones ([down] 0, 1), or both
+ * in one list, told apart by the format ([down] -1). Only the phone's own count: RNTI types 0 (C-RNTI) and 3 (CS-RNTI).
+ * A log that ends early leaves [log] spoilt. */
+static void b885_records(const int32_t *L, struct rest *log, int records, int down, struct dci_counts *counts) {
+    while (records-- > 0)
+        for (int dcis = take_count(log, L[B885_HEAD], L[B885_DCIS]); dcis != 0; dcis--) {
+            /* The fields read are the first four bytes', in the X50's versions as far as the level. */
+            const uint8_t *dci = dcis < 0 || log->n < 4 || !f_within(L[B885_UP_LEVEL], log->n) ? NULL : log->p;
+            if (!dci) { rest_spoilt(log); return; }
+            int is_down = down < 0 ? f_get(dci, L[B885_UP_FORMAT]) >= 2 : down;
+            unsigned format = f_get(dci, L[is_down ? B885_DOWN_FORMAT : B885_UP_FORMAT]);
+            unsigned level = f_get(dci, L[is_down ? B885_DOWN_LEVEL : B885_UP_LEVEL]), rnti = f_get(dci, L[B885_RNTI]);
+            int raw = f_get(dci, L[is_down ? B885_DOWN_RAW : B885_UP_RAW]) ? L[B885_RAW_SIZE] : 0;
+            int carrier = nr_log_carrier(f_get(dci, L[B885_CARRIER]));
+            if (!take(log, L[is_down ? B885_DOWN_SIZE : B885_UP_SIZE] + raw)) return;
+            if (carrier < 0 || (rnti != 0 && rnti != 3)) continue;
+            if (level < DCI_LEVELS) counts[carrier].level[level]++;
+            if (format < DCI_FORMATS) counts[carrier].format[format]++;
+            if (!is_down && f_has(L[B885_UP_BWP])) counts[carrier].up_bwp = (int)f_get(dci, L[B885_UP_BWP]) + 1;
+        }
+}
+
+/* NR5G MAC DCI Info. The kinds after the first two (broadcast, slot format …) are not read, so a log's end is checked only
+ * where it has none of them. The byte before the kinds' counts is no sum of theirs (from three less to one more). */
+static void b885(const uint8_t *p, int n) {
+    const int32_t *L = n < 4 ? NULL : LAYOUT(B885, nr_version(p));
+    struct rest log = { p, n };
+    if (!L || !take(&log, L[B885_FIRST])) return;
+    struct dci_counts counts[NR_SLOTS];
+    memset(counts, 0, sizeof counts);
+    int others = 0;
+    if (L[B885_KINDS]) {
+        const uint8_t *kind = p + L[B885_KINDS];
+        for (int down = 0; down < 2; down++) b885_records(L, &log, kind[down], down, counts);
+        for (int k = 2; k < 8; k++) others += kind[k];
+    } else b885_records(L, &log, (int)f_get(p, L[B885_RECORDS]), -1, counts);
+    if (log.n < 0 || (log.n > 0 && !others)) return;
+    S->dci_read = 1;
+    for (int i = 0; i < NR_SLOTS; i++) {
+        for (int k = 0; k < DCI_LEVELS; k++) S->nr[i].win.dci_level[k] += counts[i].level[k];
+        for (int k = 0; k < DCI_FORMATS; k++) S->nr[i].win.dci_format[k] += counts[i].format[k];
+        if (counts[i].up_bwp) S->nr[i].ul_bwp = (struct nr_ul_bwp){ S->nr[i].seen.cell, 1, counts[i].up_bwp - 1 };
+    }
+}
+
+/* NR5G MAC CDRX Events Info: the DRX settings, then a record per event (a timer that started or ran out, an access) with
+ * the state before and after it. The settings: enabled, the on duration's fraction (bytes), on duration, inactivity timer
+ * (u16, ms), two HARQ RTT timers (bytes), DL and UL retransmission timers (u16, slots), start offset (u32), long cycle
+ * (u16, ms), short cycle enabled, its timer (bytes), short cycle (u16, ms). An on duration below 1 ms comes as a fraction
+ * whose unit is not known: then it is not told. Time between two records counts only where the second starts in the state
+ * the first left, so neither lost records nor an idle spell do. */
+static void b890(const uint8_t *p, int n) {
+    if (nr_scg_log) return;          /* the secondary group has a DRX of its own */
+    const int32_t *L = n < 4 ? NULL : LAYOUT(B890, nr_version(p));
+    if (!L || n < L[B890_FIRST] || n != L[B890_FIRST] + (int)f_get(p, L[B890_RECORDS]) * L[B890_SIZE]) return;
+    struct nr_drx *drx = &S->drx;
+    const uint8_t *set = p + L[B890_CONFIG];
+    drx->enabled = set[0] != 0;
+    if (drx->enabled) {
+        drx->on_ms = set[1] ? -1 : le16(set + 2);
+        drx->idle_ms = le16(set + 4);
+        drx->down_retx = le16(set + 8);
+        drx->up_retx = le16(set + 10);
+        drx->long_ms = le16(set + 16);
+        drx->short_ms = set[18] ? le16(set + 20) : -1;
+        drx->shorts = set[18] ? set[19] : -1;
+        drx->at = now_ms();
+    }
+    const uint32_t before = drx->ticks;
+    for (const uint8_t *r = p + L[B890_FIRST]; r < p + n; r += L[B890_SIZE]) {
+        uint32_t ticks = f_get(r, L[B890_TICKS]), passed = ticks - drx->ticks;
+        if (drx->state && (int)f_get(r, L[B890_BEFORE]) == drx->state && passed <= DRX_STEP_TICKS) {
+            drx->part[0].all += passed;
+            if (drx->state != 1) drx->part[0].awake += passed;
+        }
+        if (passed > DRX_STEP_TICKS) drx->changes = 0;
+        drx->state = (int)f_get(r, L[B890_STATE]);
+        drx->ticks = ticks;
+        const int awake = drx->state != 1;
+        if (drx->changes && drx->change[(drx->changes - 1) % DRX_CHANGES].awake == awake) continue;
+        drx->change[drx->changes % DRX_CHANGES].ticks = ticks;
+        drx->change[drx->changes++ % DRX_CHANGES].awake = awake;
+    }
+    const uint32_t lag = drx->ticks - before;
+    drx->lag = lag < DRX_LAG_MIN ? DRX_LAG_MIN : lag > DRX_LAG_MAX ? DRX_LAG_MAX : lag;
+    drx->heard = now_ms();
+}
+
+/* ── B8A7, B891, B88A ────────────────────────────────────────────────────────────────────────────────────────────── */
+
+/* The rank and wideband CQI the phone reported for a carrier; the window keeps the last. Beam level reports (quantity
+ * bit 32) carry neither. */
+static void nr_csf(unsigned number, unsigned quantity, unsigned ri, unsigned cqi) {
+    int carrier = nr_log_carrier(number);
+    if ((quantity & 32) || carrier < 0) return;
+    struct nr_win *w = &S->nr[carrier].win;
+    w->ri = (int)ri + 1;
+    w->cqi = (int)cqi;
+    w->have_csf = 1;
+}
+
+/* A B8A7 report, with `room` bytes of log from its start. False when its fields do not fit in the room. */
 static int b8a7_report(const int32_t *L, const uint8_t *report, int room) {
     for (int column = B8A7_CARRIER; column <= B8A7_CQI; column++)
         if (!f_within(L[column], room)) return 0;
-    int carrier = nr_log_carrier(f_get(report, L[B8A7_CARRIER]));
-    if ((f_get(report, L[B8A7_QUANTITY]) & 32) || carrier < 0) return 1;
-    struct nr_win *w = &S->nr[carrier].win;
-    w->ri = (int)f_get(report, L[B8A7_RI]) + 1;
-    w->cqi = (int)f_get(report, L[B8A7_CQI]);
-    w->have_csf = 1;
+    nr_csf(f_get(report, L[B8A7_CARRIER]), f_get(report, L[B8A7_QUANTITY]), f_get(report, L[B8A7_RI]), f_get(report, L[B8A7_CQI]));
     return 1;
 }
 _Static_assert(B8A7_QUANTITY > B8A7_CARRIER && B8A7_RI > B8A7_CARRIER && B8A7_QUANTITY < B8A7_CQI && B8A7_RI < B8A7_CQI,
@@ -786,6 +940,14 @@ static int b8a7_whole(const int32_t *L, struct rest log, int records) {
         if (reports > (uint32_t)(log.n / L[B8A7_SIZE]) || !take(&log, (int)reports * L[B8A7_SIZE])) return 0;
     }
     return log.n == 0;
+}
+
+/* The CSI report of a modem that writes no B8A7: records of one size, read when they fill the log. */
+static void b891(const uint8_t *p, int n) {
+    const int32_t *L = n < 4 ? NULL : LAYOUT(B891, nr_version(p));
+    if (!L || n < L[B891_FIRST] || n != L[B891_FIRST] + (int)f_get(p, L[B891_RECORDS]) * L[B891_SIZE]) return;
+    for (const uint8_t *r = p + L[B891_FIRST]; r < p + n; r += L[B891_SIZE])
+        nr_csf(f_get(r, L[B891_CARRIER]), f_get(r, L[B891_QUANTITY]), f_get(r, L[B891_RI]), f_get(r, L[B891_CQI]));
 }
 
 /* NR5G MAC CSF Report: records, each a header counting its reports. With fixed-size reports the whole log is checked

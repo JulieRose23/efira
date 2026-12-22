@@ -133,9 +133,10 @@ internal object ModemWidgets {
         }
         if (now - chartKeptAt > KEEP_CHART_MS) {
             chartKeptAt = now
-            keepChart(context, chart)
+            // A hundred kilobytes each time: only for a widget to draw after a restart.
+            if (WidgetKit.ids(context, SignalWidget::class.java).isNotEmpty()) keepChart(context, chart)
         }
-        if (!WidgetKit.screenOn(context)) return
+        if (!WidgetKit.screenOn(context) || com.efira.app.modem.AppFront.focused) return
         val drawn = view.drawn() + "|" + com.efira.app.ui.settings.HiddenIds.on
         synchronized(lock) {
             if (mine != run || !live) return

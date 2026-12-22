@@ -251,6 +251,7 @@ int main(void) {
           "a change without «write» is not sent; the read beside it is");
     check(strstr(ask("{\"cmd\":\"qmi\",\"svc\":3,\"write\":true,\"send\":[\"0033:110200ff00\"]}"), "[{\"rx\":") && sets == 1, "with «write» it goes out");
     was = sent;
+    check(strstr(ask("{\"cmd\":\"qmi\",\"svc\":3,\"send\":[\"00be:0204000100000000\"]}"), "[{\"err\":\"refused\"}]") != NULL, "a GSM cell is barred only with «write»");
     check(strstr(ask("{\"cmd\":\"qmi\",\"svc\":3,\"write\":true,\"send\":[\"5555\"]}"), "[{\"err\":\"refused\"}]") && sent == was, "a message in neither list never goes out");
     check(strstr(ask("{\"cmd\":\"qmi\",\"svc\":3,\"chan\":3,\"write\":true,\"open\":[\"0033:110200ff00\"],\"send\":[\"004d\"]}"), "\"ok\":false") && sent == was,
           "a change is not an opening message");

@@ -164,12 +164,15 @@ object QcDecode {
      * B825 can also name a leg that is gone: after an LTE handover or re-establishment without the secondary group, or
      * a new connection after a detach, the modem keeps the last configuration as CONNECTED until the next group is added
      * (SM8550, SM8350: tens of seconds). So a configured carrier must also be in use in this window ([inUse]).
+     *
+     * A modem with NR alone beside the chip's ([DiagStats.nrModem]) serves on a cell only as a leg, so its carrier in use
+     * is one without a B825 too (the helper started under a leg already up).
      */
     private fun SimRadio.withDiagLeg(stats: DiagStats, lteConnected: Boolean?): SimRadio {
         if (mode != NetworkMode.LTE && mode != NetworkMode.LTE_CA) return this
         if (cells.any { it.rat == Rat.NR && it.role != CellRole.NEIGHBOUR }) return this
         if (stats.nrRrcState == "IDLE") return this
-        val configured = stats.nr.filter { it.dlArfcn != null }
+        val configured = stats.nr.filter { it.dlArfcn != null || stats.nrModem }
         if (configured.none { it.inUse }) return this
         val anchor = cells.firstOrNull { it.rat == Rat.LTE && it.role == CellRole.PRIMARY } ?: return this
         val connected = lteConnected ?: (stats.forPcell((anchor.arfcn ?: return this).toLong(), anchor.pci ?: return this)?.ulPucch != null)
@@ -198,9 +201,9 @@ object QcDecode {
     }
 
     /**
-     * Picks the primary NR carrier when the helper names none. The helper learns it only from B823, which comes with a
-     * cell change, so on a connection set up before the app started every carrier has a null pcell until the next
-     * handover. The PCell is then the carrier of QMI's serving NR cell: the primary in SA, the leg beside LTE in NSA
+     * Picks the primary NR carrier when the helper names none. The helper learns it from B823, which comes with a cell
+     * change, and from a configuration (B825) with one uplink, so on a connection set up before the app started every
+     * carrier has a null pcell until the next reconfiguration. The PCell is then the carrier of QMI's serving NR cell: the primary in SA, the leg beside LTE in NSA
      * (QMI names only the leg's primary cell there); the other carriers are SCells.
      */
     private fun DiagStats.withNrPrimary(cells: List<RadioCell>): DiagStats {

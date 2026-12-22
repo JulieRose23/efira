@@ -160,6 +160,9 @@ static void round_signalling(void) {
 
 static void round_stats(void) {
     static char text[262144];
+    pthread_mutex_lock(&lock);
+    lte_up_settle();
+    pthread_mutex_unlock(&lock);
     for (int sim = 1; sim <= SIMS; sim++) {
         int n = write_stats(text, sizeof text, sim);
         if (n <= 0) continue;
@@ -176,8 +179,8 @@ static void round_stats(void) {
  *    layers' own clocks differ by up to 2 s);
  *  - further: that log and every packet after it are held, in order, as a run, until the logs show what it was. A run
  *    behind holds every log that is still CLOCK_BEHIND behind the clock it began at; of those, a log nearer that clock
- *    than the run's latest log is one sent late, not of the run (a run of a few such logs gives way to a log further
- *    behind). A run ahead holds the logs that follow its latest one. The run is then let go as one of:
+ *    than the run's latest log is one sent late, not of the run (a run of under STRAY_LOGS such logs gives way to a log
+ *    further behind). A run ahead holds the logs that follow its latest one. The run is then let go as one of:
  *    END   another base that returned: the run fits in the time between its start and the log that returns to the
  *          clock (CLOCK_FIT), and is moved to end 1 ms before that log;
  *    LATE  logs sent late: a run behind whose logs reach the clock on their own in a burst of the recorder's time, or
@@ -190,6 +193,11 @@ static void round_stats(void) {
  *          CLOCK_FIRST of its own time without one. If it catches up on its own, ran_along decides.
  *          The new base continues from the clock (clock_off). Late logs among it stay in the current second.
  *          A return to the previous base restores the previous offset.
+ *  - a log that neither goes on with the run nor returns to the clock (a return is ahead of where the clock stood by the
+ *    run's span and less than CLOCK_FOLLOW; after a run of under STRAY_LOGS, less than CLOCK_FIRST) moves nothing: it is
+ *    held as sent late, a bad stamp. STRAY_LOGS of them one after another that agree with each other are a base: the run
+ *    is let go before them (one of under STRAY_LOGS that is CLOCK_FOLLOW or more ahead as bad stamps, in the current
+ *    second) and they go through these rules. So no log carries the clock CLOCK_FOLLOW ahead by itself.
  *  - a window's first logs are held, by base, until a base is decided: the one the recorder's time agrees with
  *    ([0xEE]); without it the first base to last, or, at HELD_BYTES, a base past FIRST_BASES or the window's end, the
  *    base with the most logs if it has HELD_LOGS, else the first (first_decide). A base CLOCK_FOLLOW or more from the
@@ -211,6 +219,7 @@ static void round_stats(void) {
 #define CLOCK_FOLLOW 600000LL      /* a run ahead by less than this that does not return is a pause; by more, a step */
 #define CLOCK_FIRST 60000LL        /* among a window's first logs, a jump ahead by this or more is another base */
 #define CLOCK_FIT 1000LL           /* a run's own span may exceed the time from its start to its return by this */
+#define STRAY_LOGS 8               /* a base that fewer logs one after another agree on is a few bad stamps */
 #define HELD_MS 20000LL            /* held logs of one base spanning this ... */
 #define HELD_LOGS 2000             /* ... and this many: a base that lasts */
 #define HELD_DENSE 256             /* of this many logs sent late, the per-second counts are left out */
@@ -287,6 +296,14 @@ static struct {
 } held;
 /* A held log's base field in a run: of the run, or sent late (decoded in the second it comes to). */
 enum { HELD_RUN, HELD_LATE };
+/* The latest held logs, one after another, that neither go on with the run nor return to the clock but agree with each
+ * other: held as sent late, unless STRAY_LOGS of them make a base (other_base). */
+static struct {
+    size_t at;                     /* where the first of them is held */
+    long long hi;                  /* the latest one's time (ms), before clock_off */
+    long long rec;                 /* the recorder's time when they began (0: not known) */
+    int logs;
+} other;
 /* A window's first logs, by base: a log is on a base when it is less than CLOCK_BEHIND before its earliest log and
  * less than CLOCK_FIRST after its latest (on_base). */
 static struct {
@@ -369,8 +386,8 @@ static int late_counted(const uint8_t *packet, uint32_t n) {
     if (dsds_twin(c)) c = (uint16_t)(c - DSDS_SHIFT);
     if (c >= 0x524D && c <= 0x5253) return 1;      /* EGPRS DL blocks */
     switch (c) {
-    /* LTE: MAC blocks, DCI, PDSCH, PUSCH, transmit report, demapper; RLC and PDCP counters */
-    case 0xB063: case 0xB064: case 0xB16B: case 0xB16C: case 0xB173: case 0xB139: case 0xB16D: case 0xB126:
+    /* LTE: MAC blocks and uplink statistics, DCI, PDSCH, PUSCH, transmit report, demapper; RLC and PDCP counters */
+    case 0xB067: case 0xB063: case 0xB064: case 0xB16B: case 0xB16C: case 0xB173: case 0xB139: case 0xB16D: case 0xB126:
     case 0xB087: case 0xB097: case 0xB0A4: case 0xB0B4:
     /* NR: MAC statistics, DCI, PDSCH, PUSCH; RLC and PDCP counters */
     case 0xB881: case 0xB888: case 0xB885: case 0xB887: case 0xB883:
@@ -411,6 +428,7 @@ static void let_go(int how, long long to) {
     }
     waiting_clear(&held.waits);
     held.logs = 0;
+    other.logs = 0;
 }
 
 /* Whether the run's own time ran on as the recorder's did (a step), not in a burst of it (logs sent late): the
@@ -431,7 +449,50 @@ static void let_go_unreturned(void) {
 }
 
 static void timed(const uint8_t *packet, uint32_t n, long long ms);
+static void placed(const uint8_t *packet, uint32_t n, long long ms);
 static void untimed(const uint8_t *packet, uint32_t n);
+
+/* A log off the held run and off the clock: held as sent late, and counted among [other]. 0: no room for it. */
+static int put_other(const uint8_t *packet, uint32_t n, long long ms) {
+    size_t at = held.waits.have;
+    if (waiting_put(&held.waits, packet, n, ms, HELD_LATE)) return 0;
+    if (other.logs == 0 || ms <= other.hi - CLOCK_BEHIND || ms >= other.hi + CLOCK_FOLLOW) {
+        other.at = at;
+        other.hi = ms;
+        other.rec = recorder_ms;
+        other.logs = 0;
+    }
+    if (ms > other.hi) other.hi = ms;
+    other.logs++;
+    return 1;
+}
+
+/* [other] is a base: the run ends where it begins (a few logs CLOCK_FOLLOW or more ahead were bad stamps, no step), and
+ * its logs go through the rules again. */
+static void other_base(void) {
+    struct waiting tail = { .have = held.waits.have - other.at };
+    tail.bytes = malloc(tail.have);
+    if (!tail.bytes) {
+        let_go_unreturned();
+        return;
+    }
+    memcpy(tail.bytes, held.waits.bytes + other.at, tail.have);
+    held.waits.have = other.at;
+    long long heard = recorder_ms;
+    recorder_ms = other.rec;
+    int far_ahead = held.kind == RUN_AHEAD && held.first + clock_off - held.t0 >= CLOCK_FOLLOW;
+    if (far_ahead && held.logs < STRAY_LOGS) let_go(LET_LATE, 0);
+    else let_go_unreturned();
+    for (size_t at = 0; at < tail.have; ) {
+        uint32_t n, base;
+        long long ms;
+        const uint8_t *p = waiting_next(&tail, &at, &n, &base, &ms);
+        if (ms > 0) placed(p, n, ms);
+        else untimed(p, n);
+    }
+    recorder_ms = heard;
+    free(tail.bytes);
+}
 
 /* How far base [a] is from base [b]'s first log (ms; 0 when that log is within [a]'s span). */
 static long long apart(int a, int b) {
@@ -572,6 +633,11 @@ static void timed(const uint8_t *packet, uint32_t n, long long ms) {
         return;
     }
     if (trace_ms && ms + clock_off < trace_ms) back++;
+    placed(packet, n, ms);
+}
+
+/* As timed, after a window's first logs. */
+static void placed(const uint8_t *packet, uint32_t n, long long ms) {
     for (;;) {
         long long e = ms + clock_off;
         if (held.kind == RUN_NONE) {
@@ -596,29 +662,49 @@ static void timed(const uint8_t *packet, uint32_t n, long long ms) {
             held.first = held.lo = held.hi = ms;
         } else {
             long long lo = held.lo + clock_off, hi = held.hi + clock_off, span = held.hi - held.lo;
+            /* The clock's own logs are ahead of where it stood by the run's span and a pause, no further. */
+            int in_reach = e - held.t0 < span + CLOCK_FOLLOW;
+            /* After a run of a few logs a log CLOCK_FIRST or more ahead is no return yet: it is judged as one ahead. */
+            int paused = held.logs < STRAY_LOGS && e - held.t0 >= span + CLOCK_FIRST;
+            int nearer = 0, off = 0;
             if (held.kind == RUN_BEHIND && e >= held.t0 - CLOCK_BEHIND) {
-                if (e >= hi + CLOCK_AHEAD) let_go(span <= e - held.t0 + CLOCK_FIT ? LET_END : LET_LATE, e);
-                else let_go(ran_along() ? LET_STEP : LET_LATE, e);
-                continue;
-            }
-            /* Behind: a log nearer the clock than the run's latest one was sent late; so were the run's few logs when a
-             * log comes further behind them than they are from the clock, and that log begins the run. */
-            if (held.kind == RUN_BEHIND && ms >= held.hi + CLOCK_AHEAD && e - hi > held.t0 - e) {
-                if (waiting_put(&held.waits, packet, n, ms, HELD_LATE)) {
+                if (in_reach) {
+                    if (e >= hi + CLOCK_AHEAD) let_go(span <= e - held.t0 + CLOCK_FIT && !paused ? LET_END : LET_LATE, e);
+                    else let_go(ran_along() ? LET_STEP : LET_LATE, e);
+                    continue;
+                }
+                off = 1;
+            } else if (held.kind == RUN_BEHIND) {
+                /* A log nearer the clock than the run's latest one was sent late; so were the run's few logs when logs
+                 * come further behind them than they are from the clock, and those begin the run. */
+                int further = ms <= held.lo - CLOCK_BEHIND && lo - e > held.t0 - hi && held.logs < HELD_DENSE;
+                nearer = ms >= held.hi + CLOCK_AHEAD && e - hi > held.t0 - e;
+                if (further && held.logs < STRAY_LOGS) {
+                    waiting_tag(&held.waits, HELD_LATE);
+                    held.first = held.lo = held.hi = ms;
+                    held.logs = 0;
+                } else {
+                    off = nearer || further || ms >= held.hi + CLOCK_FOLLOW || ms <= held.lo - CLOCK_FIRST;
+                }
+            } else if (!(e > hi - CLOCK_BEHIND && e < hi + CLOCK_AHEAD)) {
+                if (e <= lo - CLOCK_BEHIND && e >= held.t0 - CLOCK_BEHIND && span <= e - held.t0 + CLOCK_FIT && in_reach) {
+                    let_go(paused ? LET_LATE : LET_END, e);
+                    continue;
+                }
+                if (e > hi && e < hi + CLOCK_FOLLOW) {
                     let_go_unreturned();
                     continue;
                 }
+                off = 1;
+            }
+            if (off) {
+                if (!put_other(packet, n, ms)) {
+                    let_go_unreturned();
+                    continue;
+                }
+                /* Late logs, however many, do not end a run that is a base itself. */
+                if (other.logs >= STRAY_LOGS && !(nearer && held.logs >= STRAY_LOGS)) other_base();
                 return;
-            }
-            if (held.kind == RUN_BEHIND && ms <= held.lo - CLOCK_BEHIND && lo - e > held.t0 - hi && held.logs < HELD_DENSE) {
-                waiting_tag(&held.waits, HELD_LATE);
-                held.first = held.lo = held.hi = ms;
-                held.logs = 0;
-            }
-            if (held.kind == RUN_AHEAD && !(e > hi - CLOCK_BEHIND && e < hi + CLOCK_AHEAD)) {
-                if (e <= lo - CLOCK_BEHIND && e >= held.t0 - CLOCK_BEHIND && span <= e - held.t0 + CLOCK_FIT) let_go(LET_END, e);
-                else let_go_unreturned();
-                continue;
             }
         }
         if (waiting_put(&held.waits, packet, n, ms, HELD_RUN)) {
@@ -628,6 +714,7 @@ static void timed(const uint8_t *packet, uint32_t n, long long ms) {
         if (ms < held.lo) held.lo = ms;
         if (ms > held.hi) held.hi = ms;
         held.logs++;
+        other.logs = 0;
         if (held.hi - held.lo >= HELD_MS && held.logs >= HELD_LOGS) let_go_unreturned();
         return;
     }
@@ -681,6 +768,7 @@ int main(int argc, char **argv) {
     if (read_full_stdin(len4, 4)) return 2;
     uint32_t meta = le32(len4);
     for (uint32_t i = 0; i < meta; i++) if (getchar() == EOF) return 2;
+    modem_up.on = 1;
     /* A pair of sockets with room for the longest packet: md_packet writes before anything reads. */
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, handed)) return 3;
     int room = 4 << 20;

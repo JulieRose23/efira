@@ -24,12 +24,14 @@ internal open class Refusal(val remark: Remark, val detail: String? = null) : IO
 /** [remark] in the phone's language. */
 internal fun Context.say(remark: Remark): String = getString(remark.text, *Array(remark.parts.size) { worded(remark.parts[it]) })
 
-/** Formats one argument: a remark as its text, a list as "a", "a and b", "a, b and c". */
-private fun Context.worded(part: Any?): Any? = when {
-    part is Remark -> say(part)
-    part !is Collection<*> -> part
-    part.size < 2 -> part.firstOrNull()?.toString().orEmpty()
-    else -> getString(R.string.shizuku_list_and, part.toList().dropLast(1).joinToString(), part.last().toString())
+/** Formats one argument: a remark as its text, a list (of remarks too) as "a", "a and b", "a, b and c". */
+private fun Context.worded(part: Any?): Any? = when (part) {
+    is Remark -> say(part)
+    is Collection<*> -> {
+        val words = part.map { worded(it).toString() }
+        if (words.size < 2) words.firstOrNull().orEmpty() else getString(R.string.shizuku_list_and, words.dropLast(1).joinToString(), words.last())
+    }
+    else -> part
 }
 
 /** The message for [failure]: a [Refusal]'s remark, else the system's message. */

@@ -54,6 +54,7 @@ import com.efira.app.modem.SimControl
 import com.efira.app.ui.components.GlassBox
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
+import com.efira.app.ui.settings.coversWhole
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 import kotlinx.coroutines.Dispatchers
@@ -140,7 +141,7 @@ internal fun SimMenuOverlay(
                 enter = fadeIn(tween(100)) + scaleIn(tween(100), initialScale = 0.95f, transformOrigin = TransformOrigin(1f, 0f)),
                 exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.95f, transformOrigin = TransformOrigin(1f, 0f)),
             ) {
-                GlassBox(colors.glassSheet, RoundedCornerShape(10.dp), shadow = 8.dp) {
+                GlassBox(colors.glassSheet, RoundedCornerShape(10.dp), coversWhole(), shadow = 8.dp) {
                     // Min width on the column, not just the glass, so rows fill the menu. Rows loaded after opening
                     // unfold, and a longer name widens the menu gradually ([easedWidth]).
                     Column(Modifier.widthIn(min = 200.dp, max = 300.dp).padding(4.dp).then(easedWidth())) {

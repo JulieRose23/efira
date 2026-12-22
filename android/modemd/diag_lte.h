@@ -119,6 +119,10 @@ static void b139(const uint8_t *p, int n) {
         struct lte_win *w = &S->lte[carrier].win;
         w->ul_blocks++;
         w->ul_bytes += f_get(rec, L[B139_BYTES]);
+        if (modem_up.on) {
+            modem_up.since += f_get(rec, L[B139_BYTES]);
+            modem_up.sender = (struct stamped){ now_ms(), sim };
+        }
         /* Versions with the carrier in two bits at 16 have the hopping flag in the same word, at 21. */
         if (L[B139_CARRIER] == FLD(16, 2)) S->lte[carrier].hop = (struct stamped){ now_ms(), (int)bits(rec, 21, 2) };
         if (!f_has(L[B139_RBS])) continue;
@@ -189,7 +193,7 @@ static void scell_b126(int carrier, int pci, int sfn_sf);
 
 /* LTE PDSCH Demapper Configuration: one carrier per log; rank and transmission scheme of each record for the phone,
  * antennas of the last. A transmit antenna code of 3 is unknown and keeps the previous count. Single-record versions
- * with a carrier index (103–104, 122–124) also carry the cell's PCI at bit 8, which pairs SCell carriers with B179's RRC
+ * with a carrier index (24–28, 101–143) also carry the cell's PCI at bit 8, which pairs SCell carriers with B179's RRC
  * indices when older CSF logs have no SCell index. */
 static void b126(const uint8_t *p, int n) {
     const int32_t *L = n < 8 ? NULL : LAYOUT(B126, p[0]);
@@ -423,7 +427,7 @@ static int ca_list_current(void) {
  *   - the CSF reports carry both numbers (B14D and B14E: "Carrier Index" at bit 22, "Scell Index" at bit 26 in
  *     versions 142 and 161-165 / 161-164), and B179 names the cell under its RRC index about every 200 ms: together
  *     they give the cell's carrier;
- *   - single-record B126 with a carrier index (versions 103–104, 122–124) carries both the cell's PCI (bit 8) and the
+ *   - single-record B126 with a carrier index (versions 24–28, 101–143) carries both the cell's PCI (bit 8) and the
  *     modem's carrier index, pairing them against B179's RRC cells when CSF reports are older and B184 is absent;
  *   - B179 version 56 has both numbers itself ("FW Serving Cell Index" beside the RRC one);
  *   - else a current B184 that lists the cell.
@@ -765,6 +769,53 @@ static void b193(const uint8_t *p, int n) {
     memset(found, 0, sizeof found);
     if (n < 4 || p[0] != 1 || !b193_subpackets((struct rest){ p + 4, n - 4 }, p[1], found)) return;
     for (int i = 0; i < SLOTS; i++) b193_keep(&S->lte[i], &found[i]);
+}
+
+/* ── B067: the uplink B139 lacks ───────────────────────────────────────────────────────────────────────────── */
+
+/* LTE MAC UL Tx Statistics, for raw logs only: a record a 100 ms, stamped as they end, with the bytes granted for new
+ * data (no retransmissions) and those filled. It counts both SIMs' grants, and the SIM it is logged under need not be
+ * the one that sent (seen for seconds on end); B139's blocks name that one. */
+static void b067(const uint8_t *p, int n) {
+    if (!modem_up.on || n < 4 || p[0] != 1) return;
+    struct rest log = { p + 4, n - 4 };
+    if (!b193_whole(log, p[1])) return;
+    for (int left = p[1]; left > 0; left--) {
+        struct b193_subpacket s;
+        b193_next(&log, &s);
+        const int32_t *L = s.head[0] == 0x0B ? LAYOUT(B067, s.head[1]) : NULL;
+        if (!L || !f_within(L[B067_USED], s.size)) continue;
+        const double granted = f_get(s.body, L[B067_GRANTED]), used = f_get(s.body, L[B067_USED]);
+        if (used > granted) continue;
+        const long now = now_ms();
+        struct lte_grants *g = &modem_up.of[fresh(modem_up.sender.at, now, UP_SENDER_MS) ? modem_up.sender.value : sim];
+        g->granted += granted;
+        g->used += used;
+        modem_up.last.granted = granted;
+        modem_up.last.at = now;
+        modem_up.sent += modem_up.since;
+        modem_up.since = 0;
+    }
+}
+
+/* Settles, before the SIMs' "stats", whether B139 has the uplink of the window that ends now: some recorders keep a few
+ * subframes of it a second. A whole B139 has all of B067's bytes and the retransmissions; with less than half of them,
+ * B067's stand for the window (put_lte_carrier, put_layers). Compared from one B067 record to another, not by the
+ * window's ends, and without a record so new that the blocks it counts may still come. Called by the raw logs' reader. */
+static inline void lte_up_settle(void) {
+    double granted = 0;
+    for (int i = 0; i < SIMS; i++) granted += modem_up.of[i].granted;
+    if (fresh(modem_up.last.at, now_ms(), UP_LATE_MS)) granted -= modem_up.last.granted;
+    const int thinned = 2 * (modem_up.sent + modem_up.since) < granted;
+    for (int i = 0; i < SIMS; i++) {
+        double sent = 0;
+        for (int c = 0; c < SLOTS; c++) sent += sims[i].lte[c].win.ul_bytes;
+        sims[i].lte_up.known = thinned && modem_up.of[i].granted > sent;
+        sims[i].lte_up.bytes = modem_up.of[i];
+        modem_up.of[i] = (struct lte_grants){ 0, 0 };
+    }
+    modem_up.last.granted = 0;
+    modem_up.sent = 0;
 }
 
 /* ── B192, B195: neighbour measurements ────────────────────────────────────────────────────────────────────── */

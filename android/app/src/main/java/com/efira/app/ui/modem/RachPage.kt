@@ -36,6 +36,7 @@ import com.efira.app.modem.RtpStream
 import com.efira.app.modem.SpeechCodecs
 import com.efira.app.modem.VolteCall
 import com.efira.app.modem.callTechnology
+import com.efira.app.modem.payloadSize
 import com.efira.app.modem.qc.RadioTick
 import com.efira.app.modem.rohcRate
 import com.efira.app.modem.speechBySize
@@ -143,7 +144,7 @@ internal fun RachPage(
                 last.grantBytes?.let { "$it B" }, last.grant?.let { "TPC ${signed(it.tpcDb)}" },
             )
             val msg4 = listOfNotNull(last.contentionPassed?.let { if (it) "Contention resolved" else "Contention lost" })
-            // Shannon logs the attempt as a whole, without Msg3 and Msg4.
+            // Shannon has no times of the messages; Msg3 is what the response granted, Msg4 the contention's outcome.
             if (last.scheduled != null || msg3.isNotEmpty()) Message("Msg3", last.scheduled, last.answered, msg3)
             if (last.resolved != null || msg4.isNotEmpty()) Message("Msg4", last.resolved, last.scheduled, msg4)
             access.totalMs?.let {
@@ -159,7 +160,7 @@ internal fun RachPage(
             CardTitle("PRACH Configuration")
             Facts("Target Power", dbm(config.targetPower), "Path Loss", access.pathLoss?.let { "$it dB" }, "P-Max", config.maxPower?.let(::dbm))
             Facts("Preambles", "${config.preambles} (A ${config.groupASize})", "Config Index", config.prachConfigIndex?.toString(), "Freq Offset", config.frequencyOffset?.toString())
-            // Shannon logs only the MAC settings.
+            // Shannon logs only the MAC settings; these come from SIB2 there.
             if (config.rootSequence != null || config.zeroCorrelationZone != null || config.highSpeed != null) {
                 Facts("Root Sequence", config.rootSequence?.toString(), "Zero Corr. Zone", config.zeroCorrelationZone?.toString(), "High Speed", config.highSpeed?.let { if (it) "Yes" else "No" })
             }
@@ -372,6 +373,26 @@ private fun signed(value: Int): String = (if (value > 0) "+$value" else value.to
 private fun clock(at: Long): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(at))
 
 /**
+ * An IMS call as a source without its SIP and RTP tells of it (no root): all [ModemPage.RACH] has there, and only during a
+ * call.
+ */
+@Composable
+internal fun CallPage(speech: SpeechCodecs?, link: CallLink?, nr: Boolean, registered: ImsVoice?) {
+    val technology = callTechnology(link?.access, null, registered, nr)
+    PageHeading(callHeading(technology))
+    Card {
+        Spacer(Modifier.height(4.dp))
+        Facts("Technology", technology.label, "Direction".takeIf { link?.outgoing != null }, link?.outgoing?.let { if (it) "Outgoing" else "Incoming" })
+        PartLine()
+        MatrixTitles(listOf("Downlink", "Uplink"))
+        MatrixLine("Codec", 2) { FitPlain((if (it == 0) speech?.down else speech?.up)?.let(::kbpsNamed)) }
+        Spacer(Modifier.height(6.dp))
+    }
+}
+
+private fun callHeading(technology: ImsVoice): String = if (technology == ImsVoice.NR) "VoNR Analysis" else "VxLTE Analysis"
+
+/**
  * The call's SIP dialog and its RTP each way over the last second. Latency is half the RTCP round trip ([link]); jitter
  * is RFC 3550, of the received stream; the codec is the modem's ([speech]), else the SDP's for the payload type, its
  * rate from the speech packets' size where the modem gives no rate ([speechBySize]). The technology is
@@ -381,7 +402,7 @@ private fun clock(at: Long): String = SimpleDateFormat("HH:mm:ss", Locale.US).fo
 @Composable
 private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, speech: SpeechCodecs?, link: CallLink?, nr: Boolean, registered: ImsVoice?) {
     val technology = callTechnology(link?.access, call?.access, registered, nr)
-    PageHeading(if (technology == ImsVoice.NR) "VoNR Analysis" else "VxLTE Analysis")
+    PageHeading(callHeading(technology))
     val colors = appColors
     fun codec(stream: RtpStream?): String? {
         val type = stream?.payloadType?.takeIf { it >= 0 } ?: return null
@@ -405,7 +426,7 @@ private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, spe
             "Latency", link?.latencyMs?.let { "$it ms" }, "State", call?.state?.label,
         )
         Facts(
-            "Jitter", down?.jitterMs?.let { "${trim(it)} ms" }, "Payload", down?.payloadBytes?.takeIf { it > 0 }?.toString(),
+            "Jitter", down?.jitterMs?.let { "${trim(it)} ms" }, "Payload", payloadSize(down, call)?.toString(),
             "Loss Rate", down?.lossPercent?.let { "${trim(it)} %" },
         )
         PartLine()

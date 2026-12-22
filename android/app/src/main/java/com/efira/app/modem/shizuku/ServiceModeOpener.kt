@@ -18,6 +18,9 @@ internal interface ServiceModeDevice {
     /** The service mode task is resumed on the virtual display. */
     fun resumed(): Boolean
 
+    /** The moved task has not come up for [ServiceModeOpener.RESUME_WAIT_MS]: starts it there another way, if there is one. */
+    fun startAgain() {}
+
     /** The display holding the top input focus; null when it could not be read. */
     fun focusedDisplay(): Int?
 
@@ -26,6 +29,12 @@ internal interface ServiceModeDevice {
 
     /** One step of the open, for the trace. */
     fun note(step: String)
+
+    /**
+     * Finds the row of our display whose text [row] matches and clicks it by itself where it takes that: no input event,
+     * so the focus stays. Null where the rows can't be read this way ([dump] then).
+     */
+    fun press(row: Regex): PressedRow? = null
 
     /** `uiautomator dump --windows` as XML; throws [ServiceModeFailure] `dump_failed` when it wrote none. */
     fun dump(): String
@@ -37,8 +46,8 @@ internal interface ServiceModeDevice {
 
 /**
  * After the service mode task was moved onto the virtual display at [launchedAt]: waits for a page from it and, when the
- * move brought up the SIM menu, taps SIM [sim]'s row where the menu's own layout puts it. Opened only once a page
- * logged from the display is seen; every other outcome is a [ServiceModeFailure].
+ * move brought up the SIM menu, clicks SIM [sim]'s row; where the row takes no click, or nothing follows one, it is
+ * tapped. Opened only once a page logged from the display is seen; every other outcome is a [ServiceModeFailure].
  *
  * Only complete screens logged after the last `onDestroy` count. A page decides only from a screen that started
  * after the task was seen resumed on the display (one logged before the move would otherwise pass); pages refresh
@@ -53,17 +62,21 @@ internal class ServiceModeOpener(
     private val sim: Int,
     private val launchedAt: Long,
 ) {
-    data class Opened(val kind: ServiceModeKind, val slot: Int?)
+    /** [slot]: as the page names it (Exynos pages don't); [chosen]: opened by the SIM's own row. */
+    data class Opened(val kind: ServiceModeKind, val slot: Int?, val chosen: Boolean)
 
     fun run(): Opened {
         var deadline = device.now() + WAIT_MS
         var resumedAt: Long? = null
+        var startedAgain = false
         var since = Long.MIN_VALUE
         var taps = 0
         var backs = 0
         // The other SIM's slot whose page Back was sent from, until a menu answers it.
         var backedFrom: Int? = null
         var last: ServiceModeScreen? = null
+        // The row clicked, and when, until the menu logs one after it.
+        var clicked: Pair<PressedRow, Long>? = null
         while (true) {
             val now = device.now()
             if (resumedAt == null && device.resumed()) {
@@ -71,17 +84,26 @@ internal class ServiceModeOpener(
                 device.note("resumed on display ${device.displayId}")
                 keepFocus("move")
             }
-            val screen = ServiceModeLog.parse(device.log(launchedAt), now).screen?.takeIf { it.atMs >= since }
+            if (resumedAt == null && !startedAgain && now - launchedAt >= RESUME_WAIT_MS) {
+                startedAgain = true
+                device.startAgain()
+            }
+            val log = ServiceModeLog.parse(device.log(launchedAt), now)
+            if (clicked?.let { log.rowAtMs > it.second } == true) clicked = null
+            // The SIM menu is taken as soon as it has our SIM's row; anything else once it is complete.
+            val screen = log.partial?.takeIf { it.atMs >= since && it.lines.any(::ofOurSim) } ?: log.screen?.takeIf { it.atMs >= since }
             if (screen != null) {
                 last = screen
                 val kind = ServiceModeParser.kind(screen.lines)
                 if (kind == ServiceModeKind.MENU) backedFrom = null
                 if (kind == ServiceModeKind.MENU && resumedAt != null && taps <= backs) {
                     device.note("menu")
-                    chooseSim(screen)
+                    val row = chooseSim(screen)
                     taps++
-                    since = device.now()
-                    settleAndKeepFocus("tap")
+                    // Not this menu again.
+                    since = maxOf(device.now(), screen.atMs + 1)
+                    if (row != null) clicked = row to since
+                    settleAndKeepFocus(if (row != null) "click" else "tap")
                     deadline = since + WAIT_MS
                     continue
                 }
@@ -90,7 +112,7 @@ internal class ServiceModeOpener(
                     if (slot == null || slot == sim - 1) {
                         device.note("page ${kind.name}, slot ${slot?.let { it + 1 } ?: "-"}")
                         keepFocus("page")
-                        return Opened(kind, slot)
+                        return Opened(kind, slot, chosen = taps > 0)
                     }
                     if (backs > 0) {
                         throw ServiceModeFailure("other_sim", "*#0011# shows SIM ${slot + 1}", rows(screen))
@@ -106,20 +128,44 @@ internal class ServiceModeOpener(
                     continue
                 }
             }
-            if (device.now() >= deadline) throw expired(last, resumedAt != null, taps, backedFrom)
+            val waiting = clicked
+            if (waiting != null && device.now() - waiting.second >= CLICK_WAIT_MS) {
+                clicked = null
+                val (row) = waiting
+                device.note("the click brought nothing; tap at ${row.x},${row.y}")
+                device.tap(row.x, row.y)
+                since = device.now()
+                settleAndKeepFocus("tap")
+                deadline = since + WAIT_MS
+                continue
+            }
+            val silent = last == null && resumedAt != null && device.now() - resumedAt >= SILENT_MS
+            if (silent || device.now() >= deadline) throw expired(last, resumedAt != null, taps, backedFrom)
             device.sleep(POLL_MS)
         }
     }
 
-    private fun chooseSim(menu: ServiceModeScreen) {
+    /** The SIM's row, clicked by itself; null when it was tapped. */
+    private fun chooseSim(menu: ServiceModeScreen): PressedRow? {
         // Decided from the logged rows, without a dump: a menu that lists no SIM is another one (a sub-menu left open),
         // and a SIM that is not ready has a row of another text in its place.
         val lines = menu.lines.map { it.trim() }
         if (lines.none { SIM_MENU_ROW.containsMatchIn(it) }) {
             throw ServiceModeFailure("menu", "*#0011# shows another menu: ${lines.firstOrNull().orEmpty().take(40)}", rows(menu))
         }
-        if (lines.any { it.startsWith("[$sim]") && NOT_READY.containsMatchIn(it) }) {
+        if (lines.any { ofOurSim(it) && NOT_READY.containsMatchIn(it) }) {
             throw ServiceModeFailure("no_sim_row", "SIM $sim is not ready in *#0011#", rows(menu))
+        }
+        val row = ServiceModeParser.simRow(sim)
+        device.press(row)?.let { found ->
+            val name = "\"${found.text.take(24)}\""
+            if (found.clicked) {
+                device.note("clicked $name")
+                return found
+            }
+            device.note("tap $name at ${found.x},${found.y}")
+            device.tap(found.x, found.y)
+            return null
         }
         val xml = try {
             device.dump()
@@ -132,7 +178,6 @@ internal class ServiceModeOpener(
             }
         }
         val (displays, nodes) = ServiceModeHelper.dumpNodes(xml, device.displayId)
-        val row = ServiceModeParser.simRow(sim)
         val target = nodes.firstOrNull { row.containsMatchIn(it.text) }
             ?: throw ServiceModeFailure(
                 "no_sim_row",
@@ -142,7 +187,11 @@ internal class ServiceModeOpener(
             )
         device.note("dump: ${nodes.size} rows on our display; tap \"${target.text.trim().take(24)}\" at ${target.x},${target.y}")
         device.tap(target.x, target.y)
+        return null
     }
+
+    /** The SIM menu's row of our SIM, ready or not. */
+    private fun ofOurSim(line: String): Boolean = ServiceModeParser.simRow(sim).containsMatchIn(line) || line.trim().startsWith("[$sim]") && NOT_READY.containsMatchIn(line)
 
     /** A tap or key sent with `input -d` moves the top focus to that display a moment later (Android 17). */
     private fun settleAndKeepFocus(step: String) {
@@ -183,9 +232,18 @@ internal class ServiceModeOpener(
          */
         const val WAIT_MS = 8_000L
 
+        /** Resumed this long without a row: a page logs one every second, a menu as it is made. */
+        const val SILENT_MS = 4_000L
+
+        /** A moved activity is resumed within half a second (Android 12, 17). */
+        const val RESUME_WAIT_MS = 2_000L
+
         /** A screen completes [ServiceModeLog.QUIET_MS] after its last row; polling at half that decides soon after. */
         const val POLL_MS = ServiceModeLog.QUIET_MS / 2
         const val DUMP_RETRY_MS = 1_000L
+
+        /** A page logs its first screen some 0.1 s after its row is chosen (Android 17); no row this long after a click: none came. */
+        const val CLICK_WAIT_MS = 1_500L
         const val FOCUS_SETTLE_MS = 100L
         private val SLOT = Regex("""^Slot\s+([1-9])\b""", RegexOption.IGNORE_CASE)
 

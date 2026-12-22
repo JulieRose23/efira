@@ -79,6 +79,11 @@ class AndroidSource(private val context: Context) {
         }
     }.flowOn(Dispatchers.IO)
 
+    /** Brings the next reading forward, as a change Android reports does. */
+    fun nudge() {
+        nudges.trySend(Unit)
+    }
+
     val permitted: Boolean
         get() = PERMISSIONS.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
 
@@ -268,6 +273,15 @@ internal fun List<RadioCell>.withoutAdvanceUnless(connected: Boolean): List<Radi
     if (connected) this else map { if (it.timingAdvance != null || it.timingAdvanceUs != null) it.copy(timingAdvance = null, timingAdvanceUs = null) else it }
 
 /**
+ * Clears the RSRP of an LTE cell given as −51 dBm with no RSRQ: a Galaxy's radio fills that in for a carrier it has not
+ * measured yet (an SCell in its first seconds, Exynos 2400), as it does −51 for an unread RSSI. A measured cell has both.
+ */
+internal fun RadioCell.withoutFillerLevel(): RadioCell =
+    if (rat == Rat.LTE && role != CellRole.PRIMARY && rsrp == FILLER_DBM && rsrq == null) copy(rsrp = null) else this
+
+private const val FILLER_DBM = -51.0
+
+/**
  * Clears NR zeros meaning "not measured": a Shannon modem (Exynos 5400) gives an unread SS-SINR and timing advance as 0
  * together, CSI-SINR as 0 without CSI levels. A real 0 dB has a non-zero (or no) timing advance, or CSI RSRP or RSRQ.
  */
@@ -409,7 +423,7 @@ internal fun toRadioCell(cell: ICell): RadioCell? = when (cell) {
         cellId = cell.eci?.toLong(), pci = cell.pci, arfcn = cell.band?.downlinkEarfcn, band = cell.band?.number,
         bandwidthKhz = cell.bandwidth, rsrp = cell.signal.rsrp, rsrq = cell.signal.rsrq, rssi = cell.signal.rssi?.toDouble(),
         sinr = cell.signal.snr, cqi = cell.signal.cqi, timingAdvance = cell.signal.timingAdvance,
-    )
+    ).withoutFillerLevel()
     is CellNr -> RadioCell(
         rat = Rat.NR, role = cell.role(), mcc = cell.network?.mcc, mnc = cell.network?.mnc, tac = cell.tac,
         cellId = cell.nci, pci = cell.pci, arfcn = cell.band?.downlinkArfcn, band = cell.band?.number,

@@ -49,6 +49,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import com.efira.app.ui.settings.coversWhole
 import com.efira.app.ui.theme.appColors
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -93,6 +94,9 @@ class ModalHost {
 
 internal class ModalEntry(val body: State<@Composable (Boolean) -> Unit>, val visible: State<Boolean>)
 
+/** Opacity of the black over the screen under an open sheet. */
+internal const val MODAL_SHADE = 0.10f
+
 val LocalModalHost = staticCompositionLocalOf<ModalHost?> { null }
 
 /** Draws the open modal sheets; place it last on the main screen so they cover everything. */
@@ -118,7 +122,7 @@ private fun GlassModalSheetBody(visible: Boolean, onDismiss: () -> Unit, cornerR
                 Modifier
                     .fillMaxSize()
                     // 10 % black over the blurred screen (the main screen applies the blur).
-                    .background(Color.Black.copy(alpha = 0.10f))
+                    .background(Color.Black.copy(alpha = MODAL_SHADE))
                     .clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss),
             )
         }
@@ -128,7 +132,7 @@ private fun GlassModalSheetBody(visible: Boolean, onDismiss: () -> Unit, cornerR
             enter = slideInVertically(tween(200, easing = FastOutSlowInEasing)) { with(density) { 40.dp.roundToPx() } } + fadeIn(tween(200, easing = FastOutSlowInEasing)),
             exit = slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { with(density) { 40.dp.roundToPx() } } + fadeOut(tween(200, easing = FastOutSlowInEasing)),
         ) {
-            BoxWithConstraints {
+            BoxWithConstraints(coversWhole()) {
                 val drag = remember { Animatable(0f) }
                 val scope = rememberCoroutineScope()
                 val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()

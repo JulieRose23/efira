@@ -290,7 +290,7 @@ final class MediatekRaw {
         final MtkStacks stacks = new MtkStacks();
         final MtkPlaces places = new MtkPlaces(stacks);
         final Map<Integer, MtkGsm.Selected> selections = new HashMap<>();
-        boolean stacksFromZero, plainNasSeen, wholeSip, nrPagingTraced;
+        boolean plainNasSeen, wholeSip, nrPagingTraced;
         long rachNumber = 1L << 40;
         long lastAt;
         int withCells;
@@ -310,7 +310,6 @@ final class MediatekRaw {
          * messages are all its own: their modules alone can't tell SIM 2 apart without the modem's layout.
          */
         void stacks(Path lines) throws IOException, org.json.JSONException {
-            boolean fromZero = false;
             Set<Integer> protocols = new java.util.HashSet<>(), engineering = new java.util.HashSet<>();
             try (BufferedReader in = Files.newBufferedReader(lines, StandardCharsets.UTF_8)) {
                 for (String line; (line = in.readLine()) != null; ) {
@@ -325,7 +324,7 @@ final class MediatekRaw {
                                 engineering.add(protocol);
                                 continue;
                             }
-                            if (protocol == 0) fromZero = true;
+                            stacks.measured(protocol, (bytes[6] & 0xFF) | (bytes[7] & 0xFF) << 8);
                             protocols.add(protocol);
                         }
                     } catch (Exception bad) {
@@ -333,6 +332,7 @@ final class MediatekRaw {
                     }
                 }
             }
+            boolean fromZero = stacks.getRecordsFromZero();
             Set<Integer> slots = new java.util.HashSet<>();
             for (int protocol : protocols) slots.add(MtkNr.INSTANCE.slotOf(protocol, fromZero));
             // Only the messages the app knows are in the lines: a 3 among them tells how all are numbered.
@@ -429,7 +429,7 @@ final class MediatekRaw {
         }
 
         List<Integer> engineeringSims(byte[] record) {
-            return stacks.sims(MtkStacks.Companion.of(record), stacksFromZero);
+            return stacks.sims(MtkStacks.Companion.of(record), stacks.getRecordsFromZero());
         }
 
         /** agentEvents: the records that count one by one. */
@@ -459,7 +459,7 @@ final class MediatekRaw {
                 }
                 MtkNr.Record record = MtkNr.INSTANCE.record(0, bytes);
                 if (record == null) continue;
-                int sim = MtkNr.INSTANCE.slotOf(record.getProtocol(), stacksFromZero) == 1 ? 2 : 1;
+                int sim = MtkNr.INSTANCE.slotOf(record.getProtocol(), stacks.getRecordsFromZero()) == 1 ? 2 : 1;
                 long t = item.optLong("t");
                 if (MtkNr.Heard.Companion.getCODES().contains(record.getCode())) {
                     heard.computeIfAbsent(sim, k -> new MtkNr.Heard()).on(record.getCode(), record.getBody(), t, record.getTimeMs());
@@ -515,7 +515,7 @@ final class MediatekRaw {
                     String name = msg.getName();
                     if (MtkPlaces.MESSAGE.equals(name)) {
                         int stack = MtkStacks.Companion.of(bytes);
-                        if (!stacksFromZero) stacks.heard(stack, true, null);
+                        if (!stacks.getRecordsFromZero()) stacks.heard(stack, true, null);
                         places.on(msg, bytes, engineeringSims(bytes), stack);
                         continue;
                     }
@@ -543,10 +543,9 @@ final class MediatekRaw {
             for (Map.Entry<Integer, Long> e : selectedAt.entrySet()) {
                 selections.computeIfAbsent(e.getKey(), k -> new MtkGsm.Selected()).check(em.get(e.getKey()), e.getValue());
             }
-            for (MtkNr.Record r : records) if (r.getProtocol() == 0) stacksFromZero = true;
             TreeSet<Integer> slots = new TreeSet<>();
             for (MtkNr.Record r : records) {
-                int slot = MtkNr.INSTANCE.slotOf(r.getProtocol(), stacksFromZero);
+                int slot = MtkNr.INSTANCE.slotOf(r.getProtocol(), stacks.getRecordsFromZero());
                 if (slot == 0 || slot == 1) slots.add(slot);
             }
             for (int sim : em.keySet()) if (sim == 1 || sim == 2) slots.add(sim - 1);
@@ -554,7 +553,7 @@ final class MediatekRaw {
             List<SimRadio> base = new ArrayList<>();
             for (int slot : slots) base.add(new SimRadio(slot + 1, slot, log != null ? log.carrierAt(slot, at) : "", NetworkMode.NONE, List.of(), null, false, null, null, null));
             Reading.Cells reading = new Reading.Cells(new RadioSnapshot(SourceKind.MEDIATEK, at, base), null, null, Map.of());
-            Reading.Cells cells = MediatekSource.Companion.withRecords$app(reading, records, nrAdvance, timingAdvance, heard, stacksFromZero,
+            Reading.Cells cells = MediatekSource.Companion.withRecords$app(reading, records, nrAdvance, timingAdvance, heard, stacks.getRecordsFromZero(),
                     Map.of(), calls, at, measurings, legEnded, identities);
             cells = MediatekSource.Companion.seedLegacy$app(cells, em);
             cells = MediatekSource.Companion.withGsm$app(cells, em, calls, at);

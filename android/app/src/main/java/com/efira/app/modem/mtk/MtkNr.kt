@@ -72,7 +72,7 @@ object MtkNr {
 
     /**
      * SIM slot (from 0) of a record's [protocol]. A Dimensity 8400 numbers stacks from 1 (0 for SIM-independent records
-     * such as antenna tuner or SAR). [fromZero]: a modem that sent 0 in one of its measurements.
+     * such as antenna tuner or SAR). [fromZero]: a modem that counts from 0 ([MtkStacks.recordsFromZero]).
      */
     fun slotOf(protocol: Int, fromZero: Boolean): Int = if (fromZero) protocol else protocol - 1
 

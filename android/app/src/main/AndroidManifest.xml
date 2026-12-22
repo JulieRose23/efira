@@ -36,6 +36,7 @@
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.sec.android.RilServiceModeApp" />
+        <package android:name="com.samsung.android.dialer" />
         <package android:name="com.samsung.android.app.telephonyui" />
         <package android:name="com.samsung.hiddennetworksetting" />
         <!-- Android's band mode page: com.android.phone on Android 11–13, Settings before. -->

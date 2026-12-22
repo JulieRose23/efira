@@ -112,9 +112,25 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
     /** False while the menu goes over the diagnostic port, which takes no typed numbers (channel, PCI). */
     val canType: Boolean get() = !overPort()
 
+    /**
+     * Steps sent to the menu so far: the page a step drew stays on the screen, its lines good to select, while this
+     * stands still.
+     */
+    @Volatile
+    var steps = 0
+        private set
+
+    /**
+     * Requests sent so far that may change what the modem holds, in the menu or past it: while this stands still, what
+     * the pages showed holds.
+     */
+    @Volatile
+    var changes = 0
+        private set
+
     /** Opens the menu's "Network Setting" and selects the SIM ([slot] from 0). */
     fun open(slot: Int): EngScreen {
-        val request = opening(NETWORK_SETTING)
+        val request = opening(NETWORK_SETTING).page()
         var screen = try {
             ask(request)
         } catch (failure: IOException) {
@@ -127,10 +143,11 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
         // of the SIM choice: ask again.
         var again = 0
         while (true) {
+            screen = settled(screen) { it.has("Select SIM") }
             if (screen.has("Select SIM")) {
                 val sim = screen.lines.firstOrNull { it.label.equals("SIM ${slot + 1}", ignoreCase = true) }
                     ?: throw IOException("the menu has no SIM ${slot + 1}")
-                screen = select(sim)
+                screen = settled(select(sim, page = true)) { it.has("Network Setting") }
             }
             if (screen.has("Network Setting")) return screen
             if (again++ == 2) throw IOException(screen.why ?: "the menu opened on «${screen.title}»")
@@ -167,18 +184,44 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
     /** The screen the modem drew last; changing screens such as "Monitoring" are redrawn by the modem itself. */
     fun current(): EngScreen = ask(command("screen"))
 
-    fun select(number: Int): EngScreen = ask(command("select").put("line", number))
+    /**
+     * [screen], or the one drawn after it when it is not the page asked for ([wanted]). A page the modem still owed an
+     * earlier step (it draws one up to 2 s after a "Done") comes as the answer to the next, and every answer after it is
+     * then one behind: lines picked off such a page would be another page's.
+     */
+    fun settled(screen: EngScreen, wanted: (EngScreen) -> Boolean): EngScreen {
+        var shown = screen
+        repeat(REDRAWS) {
+            if (wanted(shown)) return shown
+            Thread.sleep(REDRAW_MS)
+            shown = current()
+        }
+        return shown
+    }
+
+    fun select(number: Int): EngScreen {
+        changes++
+        return ask(command("select").put("line", number))
+    }
 
     /**
      * Selects [line], for steps whose page comes a few hundred ms after a notice ("Done"). Returns the screen
      * containing [until], waited for up to [UNTIL_MS] after the first screen (sometimes it never comes; then the last
-     * one). [quiet]: how long the modem must draw nothing more (the NR mode draws its page twice).
+     * one). [quiet]: how long the modem must draw nothing more (the NR mode draws its page twice). [waitMs]: at most
+     * that long for the whole answer, for a step the modem may not answer at all. [page]: the line only opens a page.
      */
-    fun select(line: EngLine, until: String? = null, quiet: Long? = null): EngScreen =
-        ask(command("select").put("line", line.number).apply {
-            if (until != null) put("until", until).put("until_ms", UNTIL_MS)
+    fun select(line: EngLine, until: String? = null, quiet: Long? = null, waitMs: Long? = null, page: Boolean = false): EngScreen {
+        if (!page) changes++
+        return ask(command("select").put("line", line.number).apply {
+            if (page) page()
+            if (until != null) put("until", until).put("until_ms", minOf(UNTIL_MS, waitMs ?: UNTIL_MS))
             if (quiet != null) put("quiet", quiet)
+            if (waitMs != null) put("wait", waitMs)
         })
+    }
+
+    /** Marks a step that only opens a page ([PAGE_QUIET_MS]); over the diagnostic port the helper's wait stays. */
+    private fun JSONObject.page(): JSONObject = if (onPort) this else put("quiet", PAGE_QUIET_MS)
 
     /**
      * The frequency lock of a SIM ([slot] from 0) as the vendor RIL reports it (the menu does not show it): mode (1
@@ -213,10 +256,11 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
 
     /**
      * Holds the subscription to network [code] (MCC and MNC together), or with null returns to automatic selection.
-     * False when the phone did not register in [code] (rejected or not found); Android keeps the choice even then.
+     * False when the phone did not register in [code] (rejected or not found); Android keeps the choice even then. True
+     * as well while it is still at it: the registration takes seconds, the choice shows in [network] sooner.
      */
     fun chooseNetwork(subscription: Int, code: String?): Boolean {
-        val request = if (code != null) JSONObject().put("cmd", "plmn_set").put("sub", subscription).put("plmn", code) else JSONObject().put("cmd", "plmn_auto").put("sub", subscription)
+        val request = if (code != null) JSONObject().put("cmd", "plmn_set").put("sub", subscription).put("plmn", code).put("wait", NETWORK_ANSWER_MS) else JSONObject().put("cmd", "plmn_auto").put("sub", subscription).put("wait", NETWORK_ANSWER_MS)
         val reply = reach(request)
         if (!reply.optBoolean("ok")) throw IOException(reply.optString("error", "telephony refused the network selection"))
         // Still searching (an absent network is searched for a while); the choice is set anyway.
@@ -252,6 +296,7 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
 
     /** A request outside the menu; retried from the start if the helper exited after an idle minute. */
     private fun reach(request: JSONObject): JSONObject {
+        if (request.optString("cmd") !in READS) changes++
         helper.ensure()
         val reply = try {
             helper.request(request)
@@ -266,21 +311,25 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
 
     /**
      * Selects the item [label] of [screen]; fails when there is none, journaling the screen (menus differ between
-     * firmwares). [until], [quiet]: as for [select].
+     * firmwares). [until], [quiet], [waitMs], [page]: as for [select].
      */
-    fun pick(screen: EngScreen, label: String, until: String? = null, quiet: Long? = null): EngScreen {
-        val line = screen.item(label) ?: run {
+    fun pick(screen: EngScreen, label: String, until: String? = null, quiet: Long? = null, waitMs: Long? = null, page: Boolean = false): EngScreen {
+        val line = settled(screen) { it.item(label) != null }.item(label) ?: run {
             com.efira.app.modem.ModemJournal.add("Engineering menu: no «$label» on $screen")
             throw IOException("no «$label» in «${screen.title}»")
         }
-        return select(line, until, quiet)
+        return select(line, until, quiet, waitMs, page)
     }
 
-    fun back(): EngScreen = ask(command("back"))
+    fun back(): EngScreen = ask(command("back").page())
 
-    fun type(text: String): EngScreen = ask(command("text").put("text", text))
+    fun type(text: String): EngScreen {
+        changes++
+        return ask(command("text").put("text", text))
+    }
 
     fun close() {
+        steps++
         runCatching { menuHelper.request(command("close")) }
     }
 
@@ -312,6 +361,7 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
     private fun ask(request: JSONObject): EngScreen {
         // Galaxy firmware (Samsung's RIL, not the Pixel one) has no menu: reported as NoMenu, the HAL's name kept for
         // the journal.
+        if (!request.optString("cmd").endsWith("screen")) steps++
         val reply = if (onPort) port.request(request) else helper.request(request).orNoMenu()
         if (!reply.optBoolean("ok")) throw IOException(reply.optString("error", "the menu refused"))
         val raw = reply.optJSONArray("lines")
@@ -323,15 +373,31 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
         return EngScreen(lines, reply.optInt("level", -1), reply.optBoolean("stale"), reply.optString("why").ifEmpty { null })
     }
 
-    private companion object {
+    companion object {
+        /**
+         * How long the modem must draw nothing more after a step that only opens a page: it draws one whole, once, 5–30 ms
+         * after the step, and the caller knows it by its title. Settings are given the helper's default.
+         */
+        const val PAGE_QUIET_MS = 8L
+
+        /** [reach]'s requests that change nothing. */
+        private val READS = setOf("lock", "plmn")
+
+        /** How long [chooseNetwork] waits for a registration. */
+        private const val NETWORK_ANSWER_MS = 400L
+
         /** modemd/eng's VERSION. */
-        const val HELPER_VERSION = "9"
+        private const val HELPER_VERSION = "9"
 
         /** How long to wait for a page behind a notice (it comes 0.4–1.2 s after the step on an Exynos 5400). */
-        const val UNTIL_MS = 1_500L
-        const val NETWORK_SETTING = 1
+        private const val UNTIL_MS = 1_500L
+
+        /** How often, and how far apart, the screen is read again for the page asked for ([settled]). */
+        private const val REDRAWS = 4
+        private const val REDRAW_MS = 60L
+        private const val NETWORK_SETTING = 1
 
         /** TelephonyManager.NETWORK_SELECTION_MODE_MANUAL. */
-        const val MANUAL = 2
+        private const val MANUAL = 2
     }
 }

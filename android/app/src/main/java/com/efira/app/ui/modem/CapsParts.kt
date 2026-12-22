@@ -163,7 +163,7 @@ private fun RfFrontEndSection(frontEnd: RfFrontEnd, onReport: (() -> Unit)?) {
             if (failed.isEmpty()) LevelSteps.excellent else LevelSteps.bad,
         )
     }
-    val transceivers = frontEnd.devices.filter { it.qlink }.mapNotNull { it.chip }.distinct().ifEmpty { report?.transceivers.orEmpty() }
+    val transceivers = frontEnd.transceivers
     if (transceivers.isNotEmpty()) CapsLine(stringResource(R.string.modem_caps_rffe_transceiver), transceivers.joinToString(", "))
     if (frontEnd.devices.isEmpty()) {
         if (report == null) Muted(stringResource(R.string.modem_caps_rffe_none))

@@ -238,7 +238,8 @@ class ShizukuForcing internal constructor(
         val hints = (runCatching { gate.shell("getprop ro.soc.manufacturer; getprop ro.hardware; getprop ro.board.platform; getprop gsm.version.ril-impl") }.getOrDefault("") + " " + Build.HARDWARE)
             .lowercase().replace('\n', ' ')
         val chip = chipOf(hints, com.efira.app.modem.unisoc.UnisocSource.likely())
-        val phone = Phone(qualcomm = chip == QUALCOMM, mediatek = chip == MEDIATEK, model = "${Build.MANUFACTURER}.${Build.MODEL}", samsungMenu = SamsungBandMenu.available(context), firmware = Build.FINGERPRINT)
+        val phone = Phone(qualcomm = chip == QUALCOMM, mediatek = chip == MEDIATEK, model = "${Build.MANUFACTURER}.${Build.MODEL}", samsungMenu = SamsungBandMenu.available(context), firmware = Build.FINGERPRINT,
+            drops3gChannels = com.efira.app.modem.sec.ShannonNv.pixel)
         val searches = SearchForcing(
             radio, memory, phone,
             sight = { sim, fresh -> cells(sim.slot, fresh) },
@@ -433,6 +434,9 @@ class ShizukuForcing internal constructor(
                 val hardware = known.entries.associate { (rat, every) -> familyOf(rat) to every.toSet() }
                 val nrModeSettable = state.hasNr && samsungNr.available
                 val gsm1800 = way.searches.gsm1800(sim, kept)
+                // GSM and 3G channels, whole ones: null where the radio doesn't hold them.
+                fun older(rat: Rat): List<CellLock>? =
+                    if (rat !in known || !radio.searchable || kept.channels(rat) == null && !way.searches.locksOlder(rat)) null else kept.channels(rat).orEmpty().map { CellLock(it, -1) }
                 Forcing(
                     technologies = technologies(known.keys),
                     bands = known.entries.associate { (rat, every) -> familyOf(rat) to (kept.bands(rat) ?: every).toSet() },
@@ -445,6 +449,9 @@ class ShizukuForcing internal constructor(
                     pciOptional = true,
                     nrModeForced = if (nrModeSettable) null else false,
                     nrCells = if (Rat.NR in known) listOfNotNull(pinned(Rat.NR, NR)) else null,
+                    gsmCells = older(Rat.GSM),
+                    wcdmaCells = older(Rat.WCDMA),
+                    older = SearchForcing.OLDER_RULES,
                     nrLockSa = false,
                     plmn = plmn,
                     nrModeSettable = nrModeSettable,
@@ -592,7 +599,8 @@ class ShizukuForcing internal constructor(
             is ForcingCommand.LockCells -> lockCell(Rat.LTE, command.earfcn, command.pcis)
             is ForcingCommand.LockNrCell -> lockCell(Rat.NR, command.arfcn, listOfNotNull(command.pci))
             // The radio HAL keeps one request for LTE and NR together, so both locks go.
-            ForcingCommand.ReleaseCells, ForcingCommand.ReleaseNrCell -> (way.mediatek?.releaseCells(sim, known) ?: searches.freeChannels(sim, known)).also { forget(sim) }
+            ForcingCommand.ReleaseCells, ForcingCommand.ReleaseNrCell -> (way.mediatek?.releaseCells(sim, known) ?: searches.freeChannels(sim, known, setOf(Rat.LTE, Rat.NR))).also { forget(sim) }
+            is ForcingCommand.ReleaseCellOf -> way.mediatek?.releaseCells(sim, known)?.also { forget(sim) } ?: searches.freeChannels(sim, known, setOf(command.rat))
             is ForcingCommand.LockPlmn -> {
                 val plmn = "%03d".format(command.mcc) + command.mnc.toString().padStart(command.mncDigits, '0')
                 // Android answers once the modem registers or gives up: minutes at worst.
@@ -602,7 +610,13 @@ class ShizukuForcing internal constructor(
             ForcingCommand.ReleasePlmn -> emptyList<Remark>().also { radio.chooseAutomatically(sim.subId) }
             is ForcingCommand.Usage -> emptyList<Remark>().also { setUsage(sim, command.usage) }
             // Modem commands only; Android has no equivalent.
-            is ForcingCommand.LockCellOf -> way.mediatek?.lockOlderCell(sim, command) ?: throw Refusal(Remark(R.string.shizuku_modem_only))
+            is ForcingCommand.LockCellOf -> when (way.kind) {
+                Kind.MEDIATEK -> way.mediatek!!.lockOlderCell(sim, command)
+                Kind.ANDROID -> searches.lockOlder(sim, command.rat, command.channels, command.pcs1900, known)
+                Kind.UNISOC -> throw Refusal(Remark(R.string.shizuku_modem_only))
+            }
+            is ForcingCommand.BlockGsm, is ForcingCommand.BlockLte -> throw Refusal(Remark(R.string.shizuku_modem_only))
+            is ForcingCommand.Choice -> throw Refusal(Remark(R.string.shizuku_modem_only))
             is ForcingCommand.Aggregation -> way.mediatek?.aggregation(sim, command.on) ?: throw Refusal(Remark(R.string.shizuku_modem_only))
             is ForcingCommand.ClearAll -> {
                 if (radio.chosenNetwork(sim.subId) != null) runCatching { radio.chooseAutomatically(sim.subId) }

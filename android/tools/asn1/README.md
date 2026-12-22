@@ -29,7 +29,7 @@ PYTHONPATH=/tmp/pyasn python3 make_schema.py ../../app/src/main/assets/asn1/nr-r
 ```
 
 ```bash
-PYTHONPATH=/tmp/pyasn python3 make_schema.py ../../app/src/main/assets/asn1/lpp.schema LPP-Message LPP-PDU-Definitions.asn
+PYTHONPATH=/tmp/pyasn python3 make_schema.py ../../app/src/main/assets/asn1/lpp.schema LPP-Message,LocationCoordinates,Velocity,LocationError,LocationSource-r13,DisplacementTimeStamp-r15,Sensor-MeasurementInformation-r13,Sensor-MotionInformation-r15,Ellipsoid-Point,Ellipsoid-PointWithUncertaintyCircle,EllipsoidPointWithUncertaintyEllipse,EllipsoidPointWithAltitude,EllipsoidPointWithAltitudeAndUncertaintyEllipsoid,EllipsoidArc,Polygon,HorizontalVelocity,HorizontalWithVerticalVelocity,HorizontalWithVerticalVelocityAndUncertainty LPP-PDU-Definitions.asn
 ```
 
 ```bash
@@ -60,6 +60,11 @@ not keep it, so `make_schema.py` takes it from the .asn text, by the name of the
 name. BIT STRING (CONTAINING …) is marked the same way — that is how 25.331 writes its extension containers. Fields
 where LTE holds an NR type (which 36.331 cannot write so) are opened by name in `MessageDecoder.kt`. The anonymous
 copy's trace (`RrcMask`) still sees such strings as one string.
+
+The LPP roots besides the message are what RRC carries as plain octets, naming the type only in the field's description:
+the place, speed and time of a fix in LTE's LocationInfo and NR's CommonLocationInfo, satellite reference locations,
+sensor readings. `MessageDecoder.kt` maps the fields to the types; `gnss-TOD-msec`, an integer without a type of its
+own, is read there.
 
 The decoder was checked against asn1tools itself on a hundred messages captured from a phone: every field matched;
 asn1tools also fills in default values that were not on the air, while the app shows only what was sent.

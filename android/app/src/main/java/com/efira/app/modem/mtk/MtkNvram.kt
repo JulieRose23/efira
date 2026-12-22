@@ -69,7 +69,7 @@ class MtkNvram(
     /** Record [record] (from 1) of [lid]. */
     suspend fun read(lid: NvramLid, record: Int): NvramRead = withContext(Dispatchers.IO) {
         val database = (current.value as? Index.Ready)?.database ?: return@withContext NvramRead(lid, record, null, "the modem's database is not read")
-        val protocol = database.protocol ?: return@withContext NvramRead(lid, record, null, "this modem's database names no NVRAM messages")
+        val protocol = database.protocol ?: return@withContext NvramRead(lid, record, null, database.unreadable)
         exchange.withLock { readNow(database, protocol, lid, record) }
     }
 
@@ -83,7 +83,7 @@ class MtkNvram(
     private fun readNow(database: MtkDatabase, protocol: MtkNvramProtocol, lid: NvramLid, record: Int): NvramRead {
         val tag = nextTag()
         return try {
-            val confirm = protocol.confirm(source.nvramExchange(protocol, protocol.readMessage(lid.number, record, tag), tag, protocol.readConfirm))
+            val confirm = protocol.confirm(source.nvramExchange(protocol, protocol.readMessage(lid.number, record, tag), tag, protocol.readConfirm.number))
             when {
                 confirm == null || confirm.access != tag -> NvramRead(lid, record, null, "an answer of another kind")
                 confirm.lid != lid.number || confirm.record != record -> NvramRead(lid, record, null, "an answer for another record")
@@ -100,7 +100,7 @@ class MtkNvram(
         val tag = nextTag()
         val confirmId = protocol.writeConfirm ?: return "this modem's database names no NVRAM write"
         return try {
-            val confirm = protocol.written(source.nvramExchange(protocol, protocol.writeMessage(lid.number, record, tag, bytes), tag, confirmId))
+            val confirm = protocol.written(source.nvramExchange(protocol, protocol.writeMessage(lid.number, record, tag, bytes), tag, confirmId.number))
             when {
                 confirm == null || confirm.access != tag -> "an answer of another kind"
                 confirm.lid != lid.number || confirm.record != record -> "an answer for another record"
@@ -139,7 +139,7 @@ class MtkNvram(
      */
     suspend fun write(lid: NvramLid, record: Int, before: ByteArray, after: ByteArray): Written = withContext(Dispatchers.IO) {
         val database = (current.value as? Index.Ready)?.database ?: return@withContext Written(null, "the modem's database is not read")
-        val protocol = database.protocol ?: return@withContext Written(null, "this modem's database names no NVRAM messages")
+        val protocol = database.protocol ?: return@withContext Written(null, database.unreadable)
         if (!writable(database, lid)) return@withContext Written(null, "this record is not written by the app")
         if (after.size != before.size) return@withContext Written(null, "a record of ${after.size} bytes instead of ${before.size}")
         val allowed = NvramGuard.changeableBits(database.fields(lid, before), before.size)
@@ -171,7 +171,7 @@ class MtkNvram(
     /** Puts back the bits the app changed in each of [list]; null when all went back, else what did not. */
     suspend fun putBack(list: List<NvramKept>): String? = withContext(Dispatchers.IO) {
         val database = (current.value as? Index.Ready)?.database ?: return@withContext "the modem's database is not read"
-        val protocol = database.protocol ?: return@withContext "this modem's database names no NVRAM messages"
+        val protocol = database.protocol ?: return@withContext database.unreadable
         val failures = mutableListOf<String>()
         exchange.withLock {
             for (kept in list) {

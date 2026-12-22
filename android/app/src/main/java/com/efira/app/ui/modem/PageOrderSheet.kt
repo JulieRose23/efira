@@ -80,8 +80,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-/** The page set on screen, plus the source and L1 flag that decide which pages a set has. */
-internal data class PageOrderShown(val set: PageSet, val source: SourceKind?, val l1: Boolean)
+/** The page set on screen, plus the source, L1 flag and pages left out that decide which pages a set has. */
+internal data class PageOrderShown(val set: PageSet, val source: SourceKind?, val l1: Boolean, val without: Set<ModemPage> = emptySet())
 
 private val ROW = 44.dp
 
@@ -113,7 +113,7 @@ internal fun PageOrderSheet(visible: Boolean, onDismiss: () -> Unit, services: E
         }
     }
     val set = picked ?: at.set
-    val default = remember(at.source, at.l1, set) { defaultPages(at.source, set, at.l1) }
+    val default = remember(at.source, at.l1, at.without, set) { defaultPages(at.source, set, at.l1) - at.without }
     val saved = ordered(default, orders.of(set))
     fun save(order: List<ModemPage>?) = services.settings.modemPageOrder.set(orders.with(set, order, default).encode())
 

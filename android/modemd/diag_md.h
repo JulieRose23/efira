@@ -104,6 +104,8 @@
 #define MD_TURN_MS 500               /* the child's read timeout while commands may come (md_only) */
 #define MD_ASK_MOST (4096 - 6)       /* longest command handed to the child: one pipe write with its header */
 #define MD_ASK_MS 3000               /* the helper's wait for its answer; the child's own is 2 s */
+#define MD_NUDGE_MS 30000            /* a second modem silent this long gets its masks again (diag_second.h) */
+#define MD_NUDGE_SOON_MS 5000        /* ... this long where it did not take them */
 #define MD_KINDS 64                  /* packet kinds told apart (md_kind) */
 #define MD_KINDS_EVERY_MS 5000       /* how often their counts go to the helper */
 /* A stream packet kind: whether a 0x98 header was in front, its version and bytes beyond its eight, the command after
@@ -279,6 +281,7 @@ static void md_on_ask(int s) { (void)s; }     /* only ends a read: a command wai
 
 static int md_sock;                  /* the session is the router's, over its socket */
 static int md_alone;                 /* the session is the only way to the modem (md_only): commands come on a pipe */
+static int md_second;                /* the session is the second modem's, NR alone (diag_second.h) */
 static int md_events_had;            /* the modem answered 0x60 1: reporting is switched off on the way out */
 static int md_out = -1;              /* the pipe to the helper */
 /* An fd a test keeps open while the child closes the helper's fds (its fake router); -1 otherwise. */
@@ -372,16 +375,19 @@ static int md_masks(int fd, int wfd, int proc, int on) {
         static const uint8_t off[8] = { 0x73, 0, 0, 0, 0, 0, 0, 0 };
         return md_command(fd, wfd, proc, off, sizeof off);
     }
-    /* Raw stream level 2: the modem's own ranges, which it reports to this session (not over DCI: diag_raw.h). */
-    if (md_extra_last(0xB) == 0xFFF && !md_ranges_ok) {
+    /* Raw stream level 2: the modem's own ranges, which it reports to this session (not over DCI: diag_raw.h). A second
+     * modem's stay here: those the helper shares are the chip's. */
+    if ((md_second ? md_extra_last(0xB) >= 0 : md_extra_last(0xB) == 0xFFF) && !md_ranges_ok) {
         static const uint8_t ranges[8] = { 0x73, 0, 0, 0, 1, 0, 0, 0 };
-        if (md_command(fd, wfd, proc, ranges, sizeof ranges) == 0 && md_ranges_ok) stream_ranges(md_ranges);
+        if (md_command(fd, wfd, proc, ranges, sizeof ranges) == 0 && md_ranges_ok && !md_second) stream_ranges(md_ranges);
     }
     int sent = 0, r = 0;
     for (int equip = 0; equip < 16; equip++) {
+        if (md_second && equip != 0xB) continue;
         int last = -1;
         for (int i = 0; i < NCODES; i++) if ((CODES[i] >> 12) == equip && (CODES[i] & 0xFFF) > last) last = CODES[i] & 0xFFF;
         int extra = md_extra_last(equip);
+        if (md_second && md_ranges_ok && extra > (int)md_ranges[equip]) extra = (int)md_ranges[equip];
         if (extra > last) last = extra;
         if (last < 0) continue;
         static uint8_t cmd[16 + 512];
@@ -806,14 +812,54 @@ static int md_taker(int fd, uint32_t peripherals, int proc) {
 }
 
 /* The session's masks: logs, then events; the helper is told whether the modem accepted the event mask ([9]). 0, -1,
- * -2 as md_masks. Beside DCI an unanswered event mask does not count against the session: its logs show whether it
- * lives, and the events stay DCI's. */
+ * -2 as md_masks. A second modem's events are not asked for: those read are the chip's. Beside DCI an unanswered event
+ * mask does not count against the session: its logs show whether it lives, and the events stay DCI's. */
 static int md_all_masks(int fd, int wfd, int proc) {
     int r = md_masks(fd, wfd, proc, 1);
-    if (r == -2) return r;
+    if (r == -2 || md_second) return r;
     int e = md_event_masks(fd, wfd, proc);
     md_put(wfd, 9, e == 0, NULL, 0);
     return e == -2 && md_alone ? -2 : r;
+}
+
+/* Whether the remote modem of [proc] is on: the driver lists it only while its link is up. Unknown counts as on. */
+static int md_remote_on(int fd, int proc) {
+    uint16_t remote = 0;
+    return md_ioctl(fd, MD_IOCTL_REMOTE_DEV, &remote, sizeof remote) < 0 || (remote & (1 << (proc - 1))) != 0;
+}
+
+/* The second modem's session between reads. The phone switches that modem off while it has no 5G to save power, and the
+ * kernel keeps no masks for it: they are sent again once it is back, and after a long silence (it may have restarted
+ * between two looks). An unanswered mask ends nothing: the modem may be asleep. */
+static void md_second_turn(int fd, int wfd, int proc, const char *over, int took) {
+    static long looked, heard, logs;
+    static int off, taken = -3;
+    const long now = now_ms();
+    if (taken == -3) {                       /* the first turn, after the session's first masks */
+        taken = took;
+        heard = now;
+    }
+    if (md_logs_out != logs) {
+        logs = md_logs_out;
+        heard = now;
+        if (taken != 0) md_say(wfd, "on: processor %d over %s", proc, over);
+        taken = 0;
+    }
+    if (now - looked < 1000) return;
+    looked = now;
+    if (!md_remote_on(fd, proc)) {
+        if (!off) md_say(wfd, "waiting: the modem of processor %d is switched off", proc);
+        off = 1;
+        return;
+    }
+    if (!off && now - heard < (taken == 0 ? MD_NUDGE_MS : MD_NUDGE_SOON_MS)) return;
+    const int was = off ? -3 : taken;
+    off = 0;
+    taken = md_masks(fd, wfd, proc, 1);
+    heard = now_ms();
+    if (taken == was || md_over) return;
+    if (taken == 0) md_say(wfd, "on: processor %d over %s", proc, over);
+    else md_say(wfd, "on, the modem %s over %s", taken == -1 ? "did not take the masks" : "answers nothing", over);
 }
 
 static void md_child(int proc, int wfd, int cfd, int way, const char *path) {
@@ -856,7 +902,15 @@ static void md_child(int proc, int wfd, int cfd, int way, const char *path) {
     memset(&all, 0, sizeof all);
     int have_all = md_ioctl(fd, MD_IOCTL_QUERY_CON_ALL, &all, sizeof all) == 0;
     uint32_t peripherals = have_all && all.con_all ? all.con_all : 0x7F;
-    if (proc > 0) {
+    if (md_second && !md_remote_on(fd, proc)) {
+        md_say(wfd, "waiting: the modem of processor %d is switched off", proc);
+        while (!md_stop && getppid() != 1 && !md_remote_on(fd, proc)) usleep(1000 * 1000);
+        if (md_stop || getppid() == 1) {
+            close(fd);
+            md_say(wfd, "off: stopped");
+            return;
+        }
+    } else if (proc > 0) {
         uint16_t remote = 0;
         if (md_ioctl(fd, MD_IOCTL_REMOTE_DEV, &remote, sizeof remote) == 0 && !(remote & (1 << (proc - 1)))) {
             md_say(wfd, "off: no remote processor %d (mask %u)", proc, remote);
@@ -938,7 +992,7 @@ static void md_child(int proc, int wfd, int cfd, int way, const char *path) {
             md_masks(fd, wfd, proc, 0);
             int r = md_all_masks(fd, wfd, proc);
             if (md_over) break;
-            if (r == -2) { lost = 1; break; }
+            if (r == -2 && !md_second) { lost = 1; break; }
             if (r < 0) md_say(wfd, "on, the modem did not take the raw stream's masks over %s", over);
             else md_say(wfd, "on: processor %d over %s, the raw stream's masks sent", proc, over);
             continue;
@@ -954,7 +1008,8 @@ static void md_child(int proc, int wfd, int cfd, int way, const char *path) {
             else md_say(wfd, "on: processor %d over %s, the masks sent again", proc, over);
             continue;
         }
-        if (md_pump(fd, wfd, cfd >= 0 ? MD_TURN_MS : md_kinds_dirty ? MD_KINDS_EVERY_MS : 0) < 0) break;
+        if (md_second) md_second_turn(fd, wfd, proc, over, took);
+        if (md_pump(fd, wfd, cfd >= 0 ? MD_TURN_MS : md_second ? 1000 : md_kinds_dirty ? MD_KINDS_EVERY_MS : 0) < 0) break;
     }
     if (lost) {
         /* The stream is another reader's or nobody's: its masks and mode are not ours to change. Closing ends this

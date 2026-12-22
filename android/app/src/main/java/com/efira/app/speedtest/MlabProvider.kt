@@ -2,6 +2,7 @@ package com.efira.app.speedtest
 
 import android.content.Context
 import com.efira.app.R
+import com.efira.app.modem.SearchWords
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -132,7 +133,7 @@ internal class MlabMetro(val code: String, val city: String, val country: String
     fun countryName(locale: Locale): String = Locale("", country).getDisplayCountry(locale).ifBlank { country }
 
     fun matches(query: String, locale: Locale): Boolean =
-        listOf(city, country, code, countryName(locale)).any { it.contains(query, ignoreCase = true) } || sites.any { it.contains(query, ignoreCase = true) }
+        SearchWords.inAny(query, city, country, code, countryName(locale), *sites.toTypedArray())
 }
 
 /**

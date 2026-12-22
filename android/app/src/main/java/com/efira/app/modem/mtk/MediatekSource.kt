@@ -324,7 +324,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             MtkNr.record(item.optLong("age"), bytes)
         }
         for ((sim, at) in selectedAt) gsm[sim]?.let { selections.getOrPut(sim) { MtkGsm.Selected() }.check(it, at) }
-        if (records.any { it.protocol == 0 }) stacksFromZero = true
+        for (record in records) stacks.measured(record.protocol, record.code)
         val cells = withRecords(reading, records, nrAdvance, timingAdvance, heard, stacksFromZero, ims, calls, now, measured = measurings, legEnded = legEnded, identities = identities)
         return placed(withCdma(withWcdma(withGsm(cells, gsm, calls, now), gsm, calls, now), gsm, calls, now))
     }
@@ -339,8 +339,8 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     /** Each protocol stack's LTE primary cell as RRC last named it (reported once per change), across rounds. */
     private val identities = HashMap<Int, Pair<Long, MtkLte.Identity>>()
 
-    /** True if the modem numbers its protocol stacks from 0 ([MtkNr.slotOf]): a measurement came with that number. */
-    private var stacksFromZero = false
+    /** True if the modem numbers its protocol stacks from 0 ([MtkNr.slotOf]). */
+    private val stacksFromZero get() = stacks.recordsFromZero
 
     /** True if the modem passes NAS messages in the clear: the ciphered copies next to them are then skipped. */
     private var plainNasSeen = false
@@ -403,7 +403,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     /** What each SIM's events last said about NR: RRC state, timing advance, power headroom. */
     private val heard = HashMap<Int, MtkNr.Heard>()
 
-    /** How engineering messages number the protocol stacks. */
+    /** How engineering messages and records number the protocol stacks. */
     private val stacks = MtkStacks()
 
     /** Where the modem's NAS says each SIM is registered. */
@@ -678,7 +678,9 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         reply.optJSONObject("types")?.let { counts -> counts.keys().forEach { key -> key.toIntOrNull()?.let { types[it] = counts.optLong(key) } } }
         status = MediatekStatus(
             reply.optString("mode", "?"), at, reply.optString("error"), reply.optLong("bytes"), reply.optLong("rate"), reply.optLong("age", -1), logger,
-            started = reply.optBoolean("started"), hardware = reply.optString("hw").trim(), software = reply.optString("sw").trim(),
+            started = reply.optBoolean("started"),
+            // The helper names them in the answer's order, but the software comes first there ("MOLY.NR15…", then "MT6853").
+            hardware = reply.optString("sw").trim(), software = reply.optString("hw").trim(),
             start = reply.optString("start"), frames = reply.optLong("frames"), records = reply.optLong("records"), codes = reply.optInt("codes"),
             types = types, classic = classic, signalling = reply.optLong("ota"), engineering = reply.optLong("em"), agent = reply.optBoolean("agent"),
         )
@@ -699,7 +701,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         if (!now.started) return
         val said = listOfNotNull(
             "MediaTek: log ${now.mode}" + if (now.agent) ", the modem's agent answers" else "",
-            listOf(now.hardware, now.software).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { null },
+            listOf(now.software, now.hardware).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { null },
             now.start.ifEmpty { null },
             now.logger.joinToString(", ") { (command, answer) -> if (answer.startsWith("$command,")) answer else "$command: $answer" }.ifEmpty { null }?.let { "logger: $it" },
             now.error.ifEmpty { null }?.let { "problem: $it" },
@@ -923,7 +925,9 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         ): Reading.Cells {
             val sims = reading.snapshot.sims.toMutableList()
             val stats = HashMap<Int, String>()
-            for ((protocol, mine) in records.groupBy { it.protocol }) {
+            // Counted from 1, a record of stack 0 is no SIM's: beside numbered ones it must not take a SIM.
+            val owned = if (stacksFromZero || records.none { it.protocol > 0 }) records else records.filter { it.protocol > 0 }
+            for ((protocol, mine) in owned.groupBy { it.protocol }) {
                 val seen = measured?.getOrPut(protocol) { MtkNr.Measurings() }?.also { it.on(mine, now) } ?: MtkNr.Measurings.of(mine, now)
                 val named = MtkLte.identityOf(mine, identities?.get(protocol))?.also { identities?.put(protocol, it) }?.second
                 val nr = MtkNr.statistics(mine, seen)

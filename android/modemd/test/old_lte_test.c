@@ -116,6 +116,18 @@ int main(void) {
     feed(0xB126, B126_V104_TM2);
     feed(0xB126, B126_V104_SI);
     check("B126 v104", "tx rx tm rank ranks", "2 2 3 2 [1,2,0,0");
+    /* The same records under the versions that keep these fields at the same bits. */
+    static const int same_places[] = { 24, 25, 26, 27, 28, 101, 102, 103 };
+    for (unsigned i = 0; i < sizeof same_places / sizeof *same_places; i++) {
+        static const char *const records[] = { B126_V104_TM3, B126_V104_TM3, B126_V104_TM2, B126_V104_SI };
+        char name[16], log[256];
+        for (unsigned k = 0; k < sizeof records / sizeof *records; k++) {
+            snprintf(log, sizeof log, "%02x%s", same_places[i], records[k] + 2);
+            feed(0xB126, log);
+        }
+        snprintf(name, sizeof name, "B126 v%d", same_places[i]);
+        check(name, "tx rx tm rank ranks", "2 2 3 2 [1,2,0,0");
+    }
     puts(failed ? "FAILED" : "old_lte_test: ok");
     return failed;
 }

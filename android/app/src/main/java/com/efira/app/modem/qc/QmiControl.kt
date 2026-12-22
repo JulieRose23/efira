@@ -46,25 +46,28 @@ internal class QmiControl(
     }
 
     /**
-     * Asks whether the modem keeps separate NSA and SA band lists ([QmiForcing.probe]) with two no-op writes. A
-     * permanent answer goes to [keep], so the next app start does not ask again.
+     * Asks whether the modem keeps separate NSA and SA band lists ([QmiForcing.probe]) and takes an NR mode, with
+     * no-op writes. A permanent answer goes to [keep], so the next app start does not ask again.
      */
     private fun probe(sim: Int, selection: QmiSelection) {
-        val (sa, nsa) = QmiForcing.probe(selection).toList().map { request -> request?.let { pipe.ask(QmiService.NAS, it, simClient(sim), write = true, waitMs = CONTROL_WAIT_MS) } }
-        val lists = QmiNrLists(QmiForcing.listTaken(sa), QmiForcing.listTaken(nsa))
+        fun ask(request: QmiRequest?) = request?.let { pipe.ask(QmiService.NAS, it, simClient(sim), write = true, waitMs = CONTROL_WAIT_MS) }
+        val (sa, nsa) = QmiForcing.probe(selection).toList().map(::ask)
+        val mode = ask(selection.nrMode?.let(QmiForcing::mode))
+        val lists = QmiNrLists(QmiForcing.listTaken(sa), QmiForcing.listTaken(nsa), QmiForcing.valueTaken(mode))
         nrLists = lists
-        if (QmiForcing.lasting(sa) && QmiForcing.lasting(nsa)) keep(lists)
+        if (QmiForcing.lasting(sa) && QmiForcing.lasting(nsa) && (mode == null || QmiForcing.lasting(mode))) keep(lists)
         fun said(answer: QmiPipe.Answer?) = if (answer == null) "not reported" else QmiForcing.failure(answer)?.takeUnless { QmiForcing.noEffect(answer) } ?: "taken"
         journal(sim, "NR band lists: " + when (lists.separate) {
             true -> "SA and NSA apart"
             false -> "one for both — SA: ${said(sa)}, NSA: ${said(nsa)}"
             null -> "not known — SA: ${said(sa)}, NSA: ${said(nsa)}"
-        })
+        } + if (lists.mode == false) "; it takes no NR mode" else "")
     }
 
     /**
      * Forcing for a SIM (1, 2): reads what the modem holds, sends the requests [change] derives from it one by one
-     * (none for a plain read), then reads again after a pause, as the modem acknowledges a change before applying it.
+     * (none for a plain read), then reads until the modem shows them ([settled]), as it may acknowledge a change before
+     * applying it.
      * A [change] this modem cannot take (throws IllegalArgumentException) is reported as the failure. The second value
      * is the error, null if none. A read writes nothing, except the first read on a modem whose NR band lists are not
      * known yet ([probe]), which writes each back unchanged.
@@ -90,9 +93,9 @@ internal class QmiControl(
         // Each failure under its request's name, then what was not sent.
         val failures = ArrayList<Pair<String, String>>()
         var unsent = emptyList<QmiRequest>()
-        val sent = ArrayList<QmiRequest>()
+        val taken = ArrayList<QmiRequest>()
+        var silent = false
         for ((index, request) in requests.withIndex()) {
-            sent += request
             var answer: QmiPipe.Answer? = null
             var failure: String? = null
             var off: RadioOff? = null
@@ -112,34 +115,54 @@ internal class QmiControl(
                 if (QmiForcing.refusedForGood(got)) break
                 if (attempt < ATTEMPTS) pause(RETRY_MS)
             }
-            if (failure == null) continue
+            if (failure == null) {
+                taken += request
+                continue
+            }
             // A separate NR list written blind (the modem never said whether it keeps one) and refused with 17: the
             // modem keeps one list for both, which the NR request before it has reset.
             val blind = if (several && answer?.reply?.error == QMI_MISSING_ARGUMENT) QmiForcing.blindList(request, before) else null
             if (blind != null) {
                 journal(sim, "${QmiForcing.name(request)}: QMI error $QMI_MISSING_ARGUMENT, so the modem keeps one NR list for both")
-                nrLists = QmiNrLists(if (blind == BandFamily.NR_SA) false else nrLists?.sa, if (blind == BandFamily.NR_NSA) false else nrLists?.nsa)
+                nrLists = QmiNrLists(if (blind == BandFamily.NR_SA) false else nrLists?.sa, if (blind == BandFamily.NR_NSA) false else nrLists?.nsa, nrLists?.mode)
                 continue
             }
             failures += QmiForcing.name(request) to failure
             // No answer at all, with the radio on or off: the modem or the helper is away, and the rest would wait out
             // the same timeout.
             if (answer?.reply == null || off?.silent == true) {
+                silent = true
                 unsent = requests.drop(index + 1)
                 break
             }
         }
         val failure = forcingFailures(failures, unsent.map(QmiForcing::name), several)
-        if (sent.isNotEmpty()) pause(SETTLE_MS)
+        // What went unanswered may still be applied, unseen until then.
+        if (silent) pause(SETTLE_MS)
+        var now = if (silent) held(sim, sure = false) else settled(sim, taken)
         // Reading the NR lock may fail briefly after changing it: retry until it answers.
-        if (sent.any(QmiForcing::changesNrLock)) {
-            for (attempt in 1..ATTEMPTS) {
+        if (now.nrLock == null && taken.any(QmiForcing::changesNrLock)) {
+            for (attempt in 2..ATTEMPTS) {
+                pause(RETRY_MS)
                 if (pipe.ask(QmiService.NAS, QmiNrLock.REQUEST, simClient(sim), waitMs = CONTROL_WAIT_MS).reply?.ok == true) break
-                if (attempt < ATTEMPTS) pause(RETRY_MS)
             }
+            now = held(sim, sure = false)
         }
-        val now = held(sim, sure = false)
         return now to (failure ?: now.failure)
+    }
+
+    /**
+     * What the SIM is held to once it reads as [taken] asked ([QmiForcing.shownBy]), or after [SETTLE_MS] where it does
+     * not (an X52 reads so at once).
+     */
+    private fun settled(sim: Int, taken: List<QmiRequest>): QmiHeld {
+        var waited = 0L
+        while (true) {
+            val now = held(sim, sure = false)
+            if (waited >= SETTLE_MS || taken.all { QmiForcing.shownBy(it, now) }) return now
+            pause(SETTLE_STEP_MS)
+            waited += SETTLE_STEP_MS
+        }
     }
 
     /**
@@ -258,10 +281,14 @@ internal class QmiControl(
         /** How long to wait for the answer to a change, or to a read alongside it. */
         const val CONTROL_WAIT_MS = 3_000
 
-        /** Tries per change and their spacing; [SETTLE_MS] is the time the modem gets to apply changes. */
+        /**
+         * Tries per change and their spacing; [SETTLE_MS] is the longest the modem gets to show changes, read every
+         * [SETTLE_STEP_MS].
+         */
         const val ATTEMPTS = 4
         const val RETRY_MS = 1_500L
         const val SETTLE_MS = 1_200L
+        const val SETTLE_STEP_MS = 100L
 
         /**
          * For [radioOff]: the wait after entering low power (an X52 refuses a request sent at once), and

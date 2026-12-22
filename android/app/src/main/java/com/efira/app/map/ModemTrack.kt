@@ -540,5 +540,11 @@ object ModemTrack {
     private fun collection(features: CharSequence): String =
         if (features.isEmpty()) MapEngine.EMPTY else """{"type":"FeatureCollection","features":[$features]}"""
 
-    fun hex(color: Int): String = String.format("#%06X", color and 0xFFFFFF)
+    /** "#RRGGBB"; not by String.format, whose set-up on some Androids costs more than the track around it. */
+    fun hex(color: Int): String {
+        val out = CharArray(7)
+        out[0] = '#'
+        for (digit in 1..6) out[digit] = "0123456789ABCDEF"[(color ushr (24 - 4 * digit)) and 0xF]
+        return String(out)
+    }
 }

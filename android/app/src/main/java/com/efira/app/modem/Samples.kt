@@ -1,6 +1,10 @@
 package com.efira.app.modem
 
 import com.efira.app.modem.qc.DiagCarrier
+import com.efira.app.modem.qc.downMbps
+import com.efira.app.modem.qc.nrDownMbps
+import com.efira.app.modem.qc.nrUpMbps
+import com.efira.app.modem.qc.upMbps
 import kotlin.math.log10
 
 /** Default chart window: the last two minutes, regardless of the reading rate. */
@@ -30,6 +34,7 @@ class Sample(
     val s1Rsrp: Double?,
     val s1Sinr: Double?,
     val s1Rssi: Double?,
+    /** PUSCH transmit power; the phone's as its source gives it where that names no channel. */
     val pusch: Double?,
     val down: Double?,
     val up: Double?,
@@ -116,7 +121,7 @@ internal fun sampleOf(at: Long, sim: SimRadio): Sample? {
         return Sample(
             at = at, cellId = cell.cellId, rsrp = cell.rsrp, rsrq = cell.rsrq, sinr = cell.sinr, rssi = cell.rssi,
             s1Rsrp = scell?.rsrp, s1Sinr = scell?.sinr, s1Rssi = scell?.rssi,
-            pusch = pcell?.ulPower, down = diag?.takeIf { it.ratesMeasured }?.totalMbps, up = diag?.takeIf { it.ratesMeasured }?.totalUlMbps, rbs = pcell?.rbs,
+            pusch = pcell?.ulPower ?: diag?.totals?.nrTxPower, down = diag?.downMbps, up = diag?.upMbps, rbs = pcell?.rbs,
             mods = pcell?.mods, ulMods = pcell?.ulMods, ranks = null, rat = Rat.NR, band = bandOf(cell),
         )
     }
@@ -165,13 +170,13 @@ internal fun sampleOf(at: Long, sim: SimRadio): Sample? {
     return Sample(
         at = at, cellId = cell.cellId, rsrp = cell.rsrp, rsrq = cell.rsrq, sinr = cell.sinr, rssi = cell.rssi,
         s1Rsrp = second?.rsrp, s1Sinr = second?.sinr, s1Rssi = second?.let { rssiOf(it) },
-        pusch = first?.ulPower, down = diag?.takeIf { it.ratesMeasured }?.totalMbps, up = diag?.takeIf { it.ratesMeasured }?.totalUlMbps, rbs = first?.rbs,
+        pusch = first?.ulPower ?: diag?.totals?.lteTxPower, down = diag?.downMbps, up = diag?.upMbps, rbs = first?.rbs,
         mods = sum(carriers.map { it.mods }), ulMods = sum(carriers.map { it.ulMods }), ranks = first?.ranks,
-        nrDown = diag?.takeIf { it.ratesMeasured }?.nr?.takeIf { it.isNotEmpty() }?.sumOf { it.mbps },
-        nrUp = diag?.takeIf { it.ratesMeasured }?.nr?.takeIf { it.isNotEmpty() }?.sumOf { it.ulMbps ?: 0.0 },
+        nrDown = diag?.takeIf { it.nr.isNotEmpty() }?.nrDownMbps,
+        nrUp = diag?.takeIf { it.nr.isNotEmpty() }?.nrUpMbps,
         nrRsrp = leg?.rsrp, nrSinr = leg?.sinr, nrRsrq = leg?.rsrq, nrRssi = leg?.rssi,
-        // The leg's uplink: the cell group's PCell carrier, else any carrier that transmitted.
-        nrPusch = leg?.let { diag?.nr?.let { nr -> (nr.firstOrNull { it.pcell == true && it.ulPower != null } ?: nr.firstOrNull { it.ulPower != null })?.ulPower } },
+        // The leg's uplink: the cell group's PCell carrier, else any carrier that transmitted, else NR's as a whole.
+        nrPusch = leg?.let { diag?.nr?.let { nr -> (nr.firstOrNull { it.pcell == true && it.ulPower != null } ?: nr.firstOrNull { it.ulPower != null })?.ulPower } ?: diag?.totals?.nrTxPower },
         rat = cell.rat, ta = cell.timingAdvance.takeIf { cell.rat == Rat.LTE }, band = bandOf(cell), nrBand = leg?.let(::bandOf),
         rxDifferences = diag?.let { d -> d.caCarriers.ifEmpty { d.carriers.filter { it.slot == 0 } }.map(::rxDifference).takeIf { list -> list.any { it != null } } },
     )

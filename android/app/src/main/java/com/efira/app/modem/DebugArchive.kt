@@ -109,6 +109,14 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
             // of other MediaTek modems, such as Dimensity 5G.
             val layout = File(context.filesDir, "modem/md1_mdmlayout.bin")
             if (layout.isFile) layout.copyTo(File(work, "modem-log/md1_mdmlayout.bin").apply { parentFile?.mkdirs() }, overwrite = true)
+            // The modem's own database (firmware, no SIM or network data), where the app found no way to read NVRAM in it.
+            val read = File(context.filesDir, "modem/mtk_nvram.json")
+            val found = if (read.isFile) runCatching { org.json.JSONObject(read.readText()) }.getOrNull() else null
+            if (found != null && !found.has("protocol")) {
+                write("modem-log/mtk-nvram.txt", found.optString("missing"))
+                val database = File(context.filesDir, "modem/md1_mddb.edb")
+                if (database.isFile) database.copyTo(File(work, "modem-log/md1_mddb.edb").apply { parentFile?.mkdirs() }, overwrite = true)
+            }
         }
         // Every CA combination packet received (the raw payloads above are truncated): hardware capabilities only, no
         // SIM or network data.

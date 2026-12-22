@@ -513,6 +513,10 @@ static int64_t sip_mono_ms(void) {
 }
 #endif
 
+/*
+ * First thing in the helper, whether the capture is wanted or not: descriptor 0 is its stdin, /dev/null, which poll()
+ * always finds readable. (Not an initializer, which would put the whole struct into the file.)
+ */
 static void sip_cap_init(struct sip_cap *c, sip_cap_cb cb) {
     memset(c, 0, sizeof *c);
     c->pkt_fd = -1;
@@ -1635,6 +1639,17 @@ static void sip_cap_on_xfrm(struct sip_cap *c) {
     sip_xfrm_drain(c, 0);
 }
 
+/*
+ * What poll() said of the two sockets (0 for one it was not asked about). An error alone (an interface went down) is
+ * cleared by reading; a socket that is no more is let go. Left alone, either would end every following poll() at once.
+ */
+static void sip_cap_ready(struct sip_cap *c, short pkt, short xfrm) {
+    if (xfrm & (POLLIN | POLLERR)) sip_cap_on_xfrm(c);
+    if (pkt & (POLLIN | POLLERR)) sip_cap_on_pkt(c);
+    if ((xfrm & (POLLHUP | POLLNVAL)) && c->xfrm_fd >= 0) { close(c->xfrm_fd); c->xfrm_fd = -1; }
+    if ((pkt & (POLLHUP | POLLNVAL)) && c->pkt_fd >= 0) { close(c->pkt_fd); c->pkt_fd = -1; }
+}
+
 #else
 
 static inline int sip_cap_wanted(void) { return 0; }
@@ -1642,6 +1657,7 @@ static inline int sip_cap_open(struct sip_cap *c, sip_cap_cb cb) { sip_cap_init(
 static inline void sip_cap_close(struct sip_cap *c) { c->active = 0; }
 static inline void sip_cap_on_pkt(struct sip_cap *c) { (void)c; }
 static inline void sip_cap_on_xfrm(struct sip_cap *c) { (void)c; }
+static inline void sip_cap_ready(struct sip_cap *c, short pkt, short xfrm) { (void)c; (void)pkt; (void)xfrm; }
 
 #endif
 

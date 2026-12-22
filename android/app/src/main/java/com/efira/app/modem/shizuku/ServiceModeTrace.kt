@@ -73,7 +73,7 @@ internal object ServiceModeTrace {
         mergeReason = why
     }
 
-    /** The background window's view: [key] is one of opened, check, gone (where the task went), error, display. */
+    /** The background window's view: [key] is one of opened, check, gone (where the task went), dial, error. */
     @Synchronized
     fun window(key: String, text: String) {
         window[key] = "${time(System.currentTimeMillis())} ${maskGuti(text)}"

@@ -3,13 +3,16 @@ package com.efira.app.modem
 import com.efira.app.modem.asn1.MessageDecoder
 import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Message
+import com.efira.app.modem.qc.RachConfig
+import com.efira.app.modem.qc.RachGrant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
-/** Uplink cyclic prefix from synthetic SIBs and handover commands (UPER-encoded). */
+/** Uplink cyclic prefix and random access settings from synthetic SIBs and handover commands (UPER-encoded). */
 class BroadcastTrackerTest {
     private val decoder = MessageDecoder { File("src/main/assets", it).inputStream() }
     private val tracker = BroadcastTracker { decoder.decode(it) }
@@ -55,5 +58,57 @@ class BroadcastTrackerTest {
         assertEquals(mapOf(BroadcastTracker.key(0, 1300, 77) to true), tracker.uplinkPrefixes())
         assertTrue(tracker.on(rrc(DL_DCCH, HANDOVER_TO_NORMAL)))
         assertEquals(mapOf(BroadcastTracker.key(0, 1300, 77) to false), tracker.uplinkPrefixes())
+    }
+
+    @Test
+    fun sib2AndAHandoverNameTheRandomAccessSettings() {
+        assertTrue(tracker.on(rrc(BCCH, SIB2_NORMAL)))
+        val settings = LteAccessSettings(prachConfigIndex = 3, frequencyOffset = 5, rootSequence = 300, zeroCorrelationZone = 10, highSpeed = false, msg3Offset = 4)
+        assertEquals(settings, tracker.accessSettings(0, 1500, 51)!!.copy(common = null))
+        val common = tracker.accessSettings(0, 1500, 51)!!.common!!
+        assertEquals(listOf(52, 52, -104, 2, 10, 10, 64, 5), with(common) { listOf(preambles, groupASize, targetPower, rampingStep, maxPreambles, responseWindow, contentionTimerMs, maxMsg3Transmissions) })
+        assertNull(tracker.accessSettings(1, 1500, 51))
+        // The handover's target: only the root sequence.
+        assertTrue(tracker.on(rrc(DL_DCCH, HANDOVER_TO_NORMAL)))
+        assertEquals(LteAccessSettings(rootSequence = 5, handoverPreamble = 0), tracker.accessSettings(0, 1300, 77))
+        // The modem's own settings stay.
+        val own = RachConfig(-98, 2, 40, 48, 10, 64, null, null, null, 6, null, null, null, null, 5, 10)
+        val filled = settings.fill(own)
+        assertEquals(6, filled.prachConfigIndex)
+        assertEquals(300, filled.rootSequence)
+        assertEquals(4, filled.msg3Offset)
+        assertNull(filled.maxPower)
+    }
+
+    /** A handover contends unless its command assigned the preamble; the target's settings are the command's. */
+    @Test
+    fun aHandoversKindComesFromItsTarget() {
+        val target = LteAccessSettings(prachConfigIndex = 3, common = RachConfig(-104, 2, 28, 36, 10, 64, null, null, null, null, null, null, null, null, 5, 10))
+        fun handover(preamble: Int) = RachAccess(
+            1_000, RachReason.HANDOVER, null, null, null,
+            listOf(RachAttempt(preamble = preamble, grant = RachGrant(false, 0, 6, false, false), rbStart = 13, rbCount = 3, mcs = 0, result = RachResult.SUCCESS, closed = true)),
+        )
+        val dedicated = handover(35).on(target.copy(handoverPreamble = 35))
+        assertEquals(false, dedicated.contention)
+        assertNull(dedicated.last!!.rbCount)
+        assertNull(dedicated.last!!.contentionPassed)
+        assertEquals(36, dedicated.config!!.preambles)
+        assertEquals(3, dedicated.config!!.prachConfigIndex)
+        // The command is not known: neither is the kind.
+        assertNull(handover(35).on(target).contention)
+        val random = handover(12).on(target.copy(handoverPreamble = 0))
+        assertEquals(true, random.contention)
+        assertEquals(3, random.last!!.rbCount)
+        assertEquals(true, random.last!!.contentionPassed)
+    }
+
+    @Test
+    fun aMessageWithoutItsCellTakesTheServingOne() {
+        val bytes = ByteArray(SIB2_NORMAL.length / 2) { SIB2_NORMAL.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        val message = L3.lteRrcMessage(1, 5_000, 1, "BCCH-DL-SCH", bytes, null, null)
+        assertTrue(tracker.isCandidate(message))
+        assertFalse(tracker.on(message))
+        assertTrue(tracker.on(message, 2850 to 438))
+        assertEquals(300, tracker.accessSettings(0, 2850, 438)!!.rootSequence)
     }
 }

@@ -53,7 +53,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.flowWithLifecycle
 import com.efira.app.R
 import com.efira.app.EfiraApp
 import com.efira.app.core.CellFiles
@@ -93,6 +95,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
@@ -234,6 +237,7 @@ internal fun ModemMapPage(
     // Every track cell as resolved where it first served.
     var seen by remember { mutableStateOf<Map<Long, com.efira.app.modem.ResolvedCell>>(emptyMap()) }
     val live = cursor?.log == null
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     // SIM switch: the old track fades out (150 ms) while the next is built, then the next fades in (250 ms). Only the
     // opacity changes, a plain number, so the map lays nothing out again.
     val trackFade = remember { Animatable(1f) }
@@ -262,8 +266,8 @@ internal fun ModemMapPage(
         val swap = track.size > 0 && ((trackSlot != null && trackSlot != slot) || (trackNrOnly != null && trackNrOnly != nrOnly))
         val fadeOut = if (swap) launch { trackFade.animateTo(0f, tween(TRACK_OUT_MS, easing = TRACK_EASE)) } else null
         val naming = namings.getOrPut(slot) { CellNaming() }
-        // The revision is a state flow: updates during a build collapse into the newest.
-        val updates: Flow<Long> = if (live) services.modem.revision else flowOf(0L)
+        // Updates during a build collapse into the newest; none while the app is off screen.
+        val updates: Flow<Long> = if (live) services.modem.revision.flowWithLifecycle(lifecycle).conflate() else flowOf(0L)
         updates.collect {
             val (view, samples, labelJson) = withContext(Dispatchers.Default) {
                 val places = shown.placesUpTo()
@@ -579,7 +583,7 @@ internal fun ModemMapPage(
             motion = null
             return@LaunchedEffect
         }
-        val updates: Flow<Long> = if (heldAt == null) services.modem.revision else flowOf(0L)
+        val updates: Flow<Long> = if (heldAt == null) services.modem.revision.flowWithLifecycle(lifecycle).conflate() else flowOf(0L)
         updates.collect {
             motion = withContext(Dispatchers.Default) {
                 ModemTrack.speedAt(shown.placesUpTo(heldAt ?: Long.MAX_VALUE), heldAt ?: System.currentTimeMillis())
@@ -1124,6 +1128,10 @@ internal fun ModemMapPage(
             val plain = fileShown == null && placing == null && !cellsOpen && !gpsTest && !searching
             var legendAt by remember { mutableStateOf(0f to 0f) }
             var buttonsAt by remember { mutableStateOf(0f to 0f) }
+            // The credits line stands over the flag button, whose height animates; a panel in their place has none.
+            var markRoom by remember { mutableIntStateOf(0) }
+            LaunchedEffect(engine, plain) { snapshotFlow { if (plain) markRoom else 0 }.collect { engine.creditsLift = it } }
+            DisposableEffect(engine) { onDispose { engine.creditsLift = 0 } }
             // Beside the pages, the window's left edge is theirs.
             val legendCovered by remember(tabs, embedded) { derivedStateOf { !embedded && tabs.any { it.covers(-1, legendAt.first, legendAt.second) } } }
             val buttonsCovered by remember(tabs) { derivedStateOf { tabs.any { it.covers(1, buttonsAt.first, buttonsAt.second) } } }
@@ -1140,13 +1148,19 @@ internal fun ModemMapPage(
             ) {
                 // Switches to the plan's cells halfway through the plan's fade.
                 val planCells = indoorUi?.walkCells.takeIf { planFade > 0.5f }
-                TrackLegend(
-                    metric, legends, rat, planCells ?: track.cells, cellTitle, inView.takeIf { planCells == null },
-                    handovers && planCells == null, speedDown && planCells == null, speedUp && planCells == null,
-                    onMetric = { settings.modemMapMetric.set(it) },
-                    modifier = Modifier.onGloballyPositioned { if (plain && !inShot()) bottom = it.boundsInRoot().top.toInt() },
-                    footer = { com.efira.app.ui.map.LegendCredit(engine, hidden = planFade > 0.5f) },
-                )
+                Column {
+                    // Weighted, so measured after the legend: on a short screen the open metric list keeps its height.
+                    Box(Modifier.weight(1f, fill = false).onSizeChanged { markRoom = it.height }) {
+                        MapMarkButton(session != null && cursor?.log == null && car == null && !planOn, services, onMarks = { marksOpen = true })
+                    }
+                    TrackLegend(
+                        metric, legends, rat, planCells ?: track.cells, cellTitle, inView.takeIf { planCells == null },
+                        handovers && planCells == null, speedDown && planCells == null, speedUp && planCells == null,
+                        onMetric = { settings.modemMapMetric.set(it) },
+                        modifier = Modifier.onGloballyPositioned { if (plain && !inShot()) bottom = it.boundsInRoot().top.toInt() },
+                        footer = { com.efira.app.ui.map.LegendCredit(engine, hidden = planFade > 0.5f) },
+                    )
+                }
             }
 
             androidx.compose.animation.AnimatedVisibility(
@@ -1164,7 +1178,6 @@ internal fun ModemMapPage(
                 if (zoomOf != null && mapButtons < 1f) IndoorZoom(zoomOf, Modifier.graphicsLayer { alpha = 1f - mapButtons })
                 if (mapButtons > 0f) Column(Modifier.graphicsLayer { alpha = mapButtons }, horizontalAlignment = Alignment.End) {
                     if (searchable) FileSearchButton(fileSearch::show, Modifier.padding(bottom = 6.dp))
-                    MapMarkButton(session != null && cursor?.log == null && car == null, services, onMarks = { marksOpen = true })
                     com.efira.app.ui.main.MapControls(
                         bearing = { bearing },
                         pitch = { pitch },

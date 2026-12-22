@@ -292,7 +292,16 @@ object LogFormat {
         val packed = when (codec) {
             LZMA2 -> {
                 dictionary = Integer.highestOneBit(maxOf(length, LZMA2Options.DICT_SIZE_MIN) - 1) shl 1
-                val options = LZMA2Options(preset).apply { dictSize = dictionary.coerceIn(LZMA2Options.DICT_SIZE_MIN, MAX_DICTIONARY) }
+                val options = LZMA2Options(preset).apply {
+                    dictSize = dictionary.coerceIn(LZMA2Options.DICT_SIZE_MIN, MAX_DICTIONARY)
+                    if (preset == LZMA2Options.PRESET_DEFAULT) {
+                        // Hash chains instead of binary trees: records pack 2–3.5 times as fast, 1–3 % bigger. A log being
+                        // written packs half a megabyte every minute, for as long as the phone is read.
+                        matchFinder = LZMA2Options.MF_HC4
+                        niceLen = 48
+                        depthLimit = 24
+                    }
+                }
                 dictionary = options.dictSize
                 val buffer = ByteArrayOutputStream(length / 6 + 64)
                 options.getOutputStream(FinishableWrapperOutputStream(buffer)).use { it.write(raw, 0, length) }

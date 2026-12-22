@@ -46,6 +46,7 @@ import com.efira.app.map.MapStyles
 import com.efira.app.map.ModemLinks
 import com.efira.app.modem.FileMatch
 import com.efira.app.ui.components.LocalModalHost
+import com.efira.app.ui.components.MODAL_SHADE
 import com.efira.app.ui.components.ModalHost
 import com.efira.app.ui.components.ModalHostLayer
 import com.efira.app.ui.components.clearOfSides
@@ -61,6 +62,9 @@ import com.efira.app.ui.modem.ModemSection
 import com.efira.app.ui.modem.NoMapNotice
 import com.efira.app.ui.modem.rememberMapDrawable
 import com.efira.app.ui.settings.SettingsScreen
+import com.efira.app.ui.settings.coversBlur
+import com.efira.app.ui.settings.coversShade
+import com.efira.app.ui.settings.coversWhole
 import com.efira.app.ui.theme.appColors
 import com.efira.app.ui.modem.barAway
 
@@ -95,6 +99,8 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
     val navShift by animateFloatAsState(if (!settingsOpen && (fullScreen || barAway)) 1f else 0f, spring(dampingRatio = 0.85f, stiffness = 380f), label = "nav")
     val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val navBottom = maxOf(12.dp, bottomInset + 4.dp)
+    // The pages' blur as last drawn (px), for the bars over identities in screenshots
+    val pageBlur = remember { floatArrayOf(0f) }
     val modalBlur by animateFloatAsState(if (modalHost.anyVisible) 1f else 0f, tween(if (modalHost.anyVisible) 200 else 160), label = "modal-blur")
 
     // The map engine is created when its section first opens (or the map first stands beside the modem pages), then kept.
@@ -157,7 +163,8 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
                 // Blur under a screenshot (ui/shot)
                 val radius = maxOf(4.dp.toPx() * modalBlur, com.efira.app.ui.shot.underShot(this, shutter))
                 renderEffect = if (radius > 0.5f) BlurEffect(radius, radius, TileMode.Clamp) else null
-            },
+                pageBlur[0] = radius
+            }.coversBlur { pageBlur[0] }.coversShade { MODAL_SHADE * modalBlur },
           ) {
           // What the shutter captures; not the bar or sheets
           com.efira.app.ui.shot.ShotSource(shutter) {
@@ -191,6 +198,7 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
                         settingsOpen = false
                         modemNav.section = ModemSection.MAP
                     },
+                    modifier = coversWhole(),
                 )
             }
             }
@@ -211,7 +219,8 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
                     .graphicsLayer {
                         translationY = navShift * 120.dp.toPx()
                         alpha = 1f - navShift
-                    },
+                    }
+                    .coversWhole { navShift <= 0f },
             )
             }
             com.efira.app.ui.settings.ImportSheet(services)

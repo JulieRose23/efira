@@ -17,6 +17,8 @@ internal data class ServiceModeReading(
     val kind: ServiceModeKind?,
     /** The fresh report reached a reading: one SIM's serving cell matched it. */
     val merged: Boolean = false,
+    /** When the menu last logged a row, wall clock ms: it logs only while it is on a screen. 0: never. */
+    val rowAt: Long = 0L,
 ) {
     companion object {
         val NONE = ServiceModeReading(fresh = false, slot = null, kind = null)
@@ -31,6 +33,8 @@ internal data class ServiceModeReading(
  */
 internal class ShellSamsung(
     private val clock: () -> Long = System::currentTimeMillis,
+    /** The SIM slot the background window opened the menu on; null without the window. */
+    private val opened: () -> Int? = { null },
 ) {
     private val log = ServiceModeLog()
 
@@ -46,7 +50,8 @@ internal class ShellSamsung(
     @Volatile
     private var mergedSlot: Int? = null
 
-    private var lastSummary: String? = null
+    /** Technology of the page last journaled; null while the menu gives none. */
+    private var journaled: String? = null
 
     @Volatile
     private var tail: Running? = null
@@ -70,7 +75,7 @@ internal class ShellSamsung(
 
     fun reading(now: Long = clock()): ServiceModeReading {
         val report = fresh(now)
-        return ServiceModeReading(report != null, report?.let { mergedSlot ?: it.simSlot }, lastKind, merged = report != null && mergedSlot != null)
+        return ServiceModeReading(report != null, report?.let { mergedSlot ?: it.simSlot }, lastKind, merged = report != null && mergedSlot != null, rowAt = log.rowAtMs)
     }
 
     /** Starts following `ModemServiceMode:I` if not already running. */
@@ -90,14 +95,14 @@ internal class ShellSamsung(
     /** Feeds one raw `logcat -b main -v epoch -s ModemServiceMode:I` line. */
     @Synchronized
     internal fun onLine(raw: String) {
-        val done = log.onLine(raw)
+        val done = log.onLine(raw, clock())
         if (log.destroyedNow) {
             ServiceModeTrace.destroyed(clock())
             drop()
             // The closed screen's kind no longer describes what is on screen.
             lastKind = null
-            if (lastSummary != null) {
-                lastSummary = null
+            if (journaled != null) {
+                journaled = null
                 ModemJournal.add("Samsung ServiceMode closed")
             }
             return
@@ -110,7 +115,7 @@ internal class ShellSamsung(
     /** Enriches [reading] with the freshest service mode report when exactly one SIM's serving cell matches it. */
     fun apply(reading: Reading.Cells): Reading.Cells {
         val report = fresh(reading.snapshot.takenAt) ?: return reading
-        val merge = report.mergeInto(reading)
+        val merge = report.mergeInto(reading, opened())
         mergedSlot = merge.slot
         ServiceModeTrace.merged(merge.slot, merge.reason)
         return merge.reading
@@ -125,7 +130,7 @@ internal class ShellSamsung(
             heardAt = 0L
             lastKind = null
             mergedSlot = null
-            lastSummary = null
+            journaled = null
         }
     }
 
@@ -155,10 +160,16 @@ internal class ShellSamsung(
         }
         latest = report
         heardAt = now
-        val summary = describe(report)
-        if (summary != lastSummary) {
-            lastSummary = summary
-            ModemJournal.add(summary)
+        // One line per technology; the figures of the last screen are in [ServiceModeTrace].
+        val technology = when {
+            report.gsm != null -> "GSM"
+            report.primary == null -> "NR SA"
+            report.nr != null -> "LTE + NR"
+            else -> "LTE"
+        }
+        if (technology != journaled) {
+            journaled = technology
+            ModemJournal.add("Samsung ServiceMode: $technology")
         }
     }
 
@@ -201,6 +212,10 @@ internal class ShellSamsung(
         if (report.cqi != null) what += "CQI"
         if (report.dlModulation != null || report.ulModulation != null) what += "modulation"
         if (report.rbDl != null || report.rbUl != null) what += "RB"
+        report.totals?.let { t ->
+            if (listOf(t.lteDown, t.lteUp, t.nrDown, t.nrUp).any { it != null }) what += "Thput"
+            if (t.lteTxPower != null || t.nrTxPower != null) what += "Tx"
+        }
         report.gsm?.let { g -> if (g.rssiDbm != null) what += "RSSI" }
         when {
             report.secondaries.values.any { it.active } || report.nrSecondaries.any { it.active } -> what += "CA"

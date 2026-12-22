@@ -112,6 +112,7 @@ import androidx.compose.ui.unit.sp
 import com.efira.app.R
 import com.efira.app.modem.FileMatch
 import com.efira.app.modem.ModemEvent
+import com.efira.app.modem.asn1.FactKind
 import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.asn1.CapabilityCombos
 import com.efira.app.modem.asn1.CapabilityExchange
@@ -377,7 +378,7 @@ internal fun SignallingPage(
                             Text(message.line, style = AppType.smMedium, color = ModemInk.value, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 1.dp))
                             val found = remember(message, stations) { message.facts.map { stations?.of(it, message.at, written = true).orEmpty() } }
                             message.facts.forEachIndexed { index, fact ->
-                                val lines = if (found[index].any { it != null }) 2 else 1
+                                val lines = if (found[index].any { it != null } || fact.kind in LONG_FACTS) 2 else 1
                                 Box(Modifier.padding(vertical = 2.dp)) { FactChip(fact, factTextHidingIds(context, fact, found[index]), lines) }
                             }
                         }
@@ -664,6 +665,9 @@ internal class KeptList<T>(val list: List<T>, val at: Int, private val before: L
     fun holds(moment: List<T>): Boolean =
         moment === list || moment === before || moment.size in at + 1..list.size && moment[moment.size - 1] === list[moment.size - 1]
 }
+
+/** Facts that rarely fit one line. */
+private val LONG_FACTS = setOf(FactKind.MEASURES, FactKind.LOOK_FOR_NR, FactKind.PUBLIC_WARNING_TEXT)
 
 /** The message an arrow step waits to show until it is decoded. */
 private class Stepping {

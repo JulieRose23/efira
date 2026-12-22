@@ -1572,27 +1572,39 @@ internal object NasNr {
     )
     private val UE_REQUEST_TYPES = mapOf(1 to "NAS signalling connection release", 2 to "rejection of paging")
 
+    /** Table 9.11.3.2.1. */
     private val MM_CAUSES = mapOf(
         3 to "illegal UE", 5 to "PEI not accepted", 6 to "illegal ME", 7 to "5GS services not allowed", 9 to "UE identity cannot be derived by the network",
         10 to "implicitly de-registered", 11 to "PLMN not allowed", 12 to "tracking area not allowed", 13 to "roaming not allowed in this tracking area",
         15 to "no suitable cells in tracking area", 20 to "MAC failure", 21 to "synch failure", 22 to "congestion", 23 to "UE security capabilities mismatch",
         24 to "security mode rejected, unspecified", 26 to "non-5G authentication unacceptable", 27 to "N1 mode not allowed", 28 to "restricted service area",
-        31 to "redirection to EPC required", 62 to "no network slices available", 65 to "maximum number of PDU sessions reached",
-        67 to "insufficient resources for specific slice and DNN", 69 to "insufficient resources for specific slice", 71 to "ngKSI already in use",
-        72 to "non-3GPP access to 5GCN not allowed", 73 to "serving network not authorized", 90 to "payload was not forwarded",
+        31 to "redirection to EPC required", 36 to "IAB-node operation not authorized", 43 to "LADN not available", 62 to "no network slices available",
+        65 to "maximum number of PDU sessions reached", 67 to "insufficient resources for specific slice and DNN",
+        69 to "insufficient resources for specific slice", 71 to "ngKSI already in use", 72 to "non-3GPP access to 5GCN not allowed",
+        73 to "serving network not authorized", 74 to "temporarily not authorized for this SNPN", 75 to "permanently not authorized for this SNPN",
+        76 to "not authorized for this CAG or authorized for CAG cells only", 77 to "wireline access area not allowed",
+        78 to "PLMN not allowed to operate at the present UE location", 79 to "UAS services not allowed",
+        80 to "disaster roaming for the determined PLMN not allowed", 81 to "selected N3IWF is not compatible with the allowed NSSAI",
+        82 to "selected TNGF is not compatible with the allowed NSSAI", 90 to "payload was not forwarded",
         91 to "DNN not supported or not subscribed in the slice", 92 to "insufficient user-plane resources for the PDU session",
-        95 to "semantically incorrect message", 96 to "invalid mandatory information", 97 to "message type non-existent or not implemented",
-        111 to "protocol error, unspecified",
-    )
+        93 to "onboarding services terminated", 94 to "user plane positioning not authorized",
+    ) + NasLte.PROTOCOL_ERRORS
+
+    /** Table 9.11.4.2.1. */
     private val SM_CAUSES = mapOf(
         8 to "operator determined barring", 26 to "insufficient resources", 27 to "missing or unknown DNN", 28 to "unknown PDU session type",
         29 to "user authentication or authorization failed", 31 to "request rejected, unspecified", 32 to "service option not supported",
-        33 to "requested service option not subscribed", 35 to "PTI already in use", 36 to "regular deactivation", 38 to "network failure",
-        39 to "reactivation requested", 43 to "invalid PDU session identity", 50 to "PDU session type IPv4 only allowed",
-        51 to "PDU session type IPv6 only allowed", 54 to "PDU session does not exist", 67 to "insufficient resources for specific slice and DNN",
-        68 to "not supported SSC mode", 69 to "insufficient resources for specific slice", 70 to "missing or unknown DNN in a slice",
-        81 to "invalid PTI value", 111 to "protocol error, unspecified",
-    )
+        33 to "requested service option not subscribed", 34 to "service option temporarily out of order", 35 to "PTI already in use",
+        36 to "regular deactivation", 37 to "5GS QoS not accepted", 38 to "network failure", 39 to "reactivation requested",
+        41 to "semantic error in the TFT operation", 42 to "syntactical error in the TFT operation", 43 to "invalid PDU session identity",
+        44 to "semantic errors in packet filters", 45 to "syntactical errors in packet filters", 46 to "out of LADN service area", 47 to "PTI mismatch",
+        50 to "PDU session type IPv4 only allowed", 51 to "PDU session type IPv6 only allowed", 54 to "PDU session does not exist",
+        57 to "PDU session type IPv4v6 only allowed", 58 to "PDU session type Unstructured only allowed", 59 to "unsupported 5QI value",
+        61 to "PDU session type Ethernet only allowed", 67 to "insufficient resources for specific slice and DNN", 68 to "not supported SSC mode",
+        69 to "insufficient resources for specific slice", 70 to "missing or unknown DNN in a slice", 81 to "invalid PTI value",
+        82 to "maximum data rate per UE for user-plane integrity protection is too low", 83 to "semantic error in the QoS operation",
+        84 to "syntactical error in the QoS operation", 85 to "invalid mapped EPS bearer identity", 86 to "UAS services not allowed",
+    ) + NasLte.PROTOCOL_ERRORS
 
     private val SECURITY = listOf("plain", "integrity protected", "integrity protected and ciphered", "integrity protected, new security context", "integrity protected and ciphered, new security context")
 

@@ -3,7 +3,9 @@ package com.efira.app.ui.settings
 import android.app.Activity
 import android.graphics.HardwareRenderer
 import android.graphics.PixelFormat
+import android.graphics.RenderEffect
 import android.graphics.RenderNode
+import android.graphics.Shader
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -26,14 +28,22 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.addOutline
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
-import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.node.DrawModifierNode
@@ -49,11 +59,13 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
 import com.efira.app.ui.glass.GlassNode
+import com.efira.app.ui.glass.GlassState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.lang.ref.WeakReference
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
@@ -100,6 +112,9 @@ internal class ScreenshotCover(private val activity: Activity) {
     private var surface: Surface? = null
     private var renderer: HardwareRenderer? = null
     private val picture = RenderNode("Efira covered")
+
+    /** The bars over blurred pages, with the pages' blur. */
+    private val softBars = RenderNode("Efira covers blurred")
     private var size = IntSize.Zero
 
     /** True once the copy is on its layer, so the window may be left out of screenshots. */
@@ -121,8 +136,8 @@ internal class ScreenshotCover(private val activity: Activity) {
     private var frames = 0
 
     /**
-     * True when the last copy left out covers under whole panels. [waitsFrom]: when a newer frame began waiting to see
-     * whether that still holds.
+     * True when the last copy left out covers under panels assumed whole. [waitsFrom]: when a newer frame began waiting to
+     * see whether that still holds.
      */
     private var settled = false
     private var waitsFrom = 0L
@@ -302,7 +317,10 @@ internal class ScreenshotCover(private val activity: Activity) {
         copy(panelsWhole = false)
     }
 
-    /** Copies the window's last frame with covers. [panelsWhole]: no panel over an identity is coming or going. */
+    /**
+     * Copies the window's last frame with covers. [panelsWhole]: the window has been still, so no panel over an identity
+     * is coming or going. Panels that say it themselves ([coversWhole]) need no still window.
+     */
     private fun copy(panelsWhole: Boolean) {
         val node = node?.takeIf { it.isAttached } ?: return
         val recording = node.recording ?: return
@@ -322,10 +340,9 @@ internal class ScreenshotCover(private val activity: Activity) {
             drawLayer(recording)
             // The recording carries its own scale; the bars take the same.
             scale(node.scale) {
-                for (cover in covers) {
-                    val radius = min(cover.place.height / 2, 5.dp.toPx())
-                    drawRoundRect(cover.color, cover.place.topLeft, cover.place.size, CornerRadius(radius))
-                }
+                val (soft, sharp) = covers.partition { it.blur > 0f }
+                if (soft.isNotEmpty()) clipPath(found.over, ClipOp.Difference) { drawSoft(soft) }
+                for (cover in sharp) drawBar(cover)
             }
         }
         picture.endRecording()
@@ -343,6 +360,39 @@ internal class ScreenshotCover(private val activity: Activity) {
             }
         }
         request.syncAndDraw()
+    }
+
+    private fun DrawScope.drawBar(cover: Cover, wider: Float = 0f) {
+        val place = cover.place.inflate(wider)
+        drawRoundRect(cover.color, place.topLeft, place.size, CornerRadius(min(cover.place.height / 2, 5.dp.toPx()) + wider))
+    }
+
+    /**
+     * Bars blurred as the pages under them. A blurred bar is thin at its edges and would let the identity through, so it
+     * is drawn wider, with the plain bar on top: at 1.5 sigma that one's edge differs by 7 %, too little to see.
+     */
+    private fun DrawScope.drawSoft(bars: List<Cover>) {
+        val radius = bars.maxOf { it.blur }
+        // Android's sigma for a blur radius.
+        val sigma = radius * 0.57735f + 0.5f
+        val wider = sigma * 1.5f
+        val room = wider + sigma * 3
+        val left = floor(max(bars.minOf { it.place.left } - room, -room))
+        val top = floor(max(bars.minOf { it.place.top } - room, -room))
+        val right = ceil(min(bars.maxOf { it.place.right }, size.width) + room)
+        val bottom = ceil(min(bars.maxOf { it.place.bottom }, size.height) + room)
+        if (right <= left || bottom <= top) return
+        val width = (right - left).toInt()
+        val height = (bottom - top).toInt()
+        softBars.setPosition(0, 0, width, height)
+        softBars.setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.DECAL))
+        val canvas = softBars.beginRecording(width, height)
+        CanvasDrawScope().draw(this, layoutDirection, Canvas(canvas), Size(width.toFloat(), height.toFloat())) {
+            translate(-left, -top) { for (bar in bars) drawBar(bar, wider) }
+        }
+        softBars.endRecording()
+        translate(left, top) { drawContext.canvas.nativeCanvas.drawRenderNode(softBars) }
+        for (bar in bars) drawBar(bar)
     }
 
     private fun afterFrames(count: Int, then: () -> Unit) {
@@ -577,12 +627,15 @@ private data class ScreenshotCoverElement(val cover: ScreenshotCover, val behind
     }
 }
 
-/** A bar over an identity, in the app's drawing coordinates. */
-internal data class Cover(val place: Rect, val color: Color)
+/** A bar over an identity, in the app's drawing coordinates. [blur]: radius of the blur the identity is under, px. */
+internal data class Cover(val place: Rect, val color: Color, val blur: Float = 0f)
 
-/** Covers for [all] identities, and for the parts [inSight] (not under a panel). */
-internal class Covers(val all: List<Cover>, val inSight: List<Cover>) {
-    /** True if some identity is under a panel. */
+/**
+ * Covers for [all] identities but those under a surely opaque panel ([coversWhole]), and for the parts [inSight] (not
+ * under any panel). [over]: the opaque panels above the blurred pages, whose bars must not blur onto them.
+ */
+internal class Covers(val all: List<Cover>, val inSight: List<Cover>, val over: Path = Path()) {
+    /** True if some identity is under a panel that may still be coming or going. */
     val hidden: Boolean = all != inSight
 }
 
@@ -650,7 +703,7 @@ internal class ScreenshotCoverNode(private val cover: ScreenshotCover, var behin
     }
 
     /**
-     * A bar over each identity. One under a whole blurring glass panel needs none; a moving panel or the fading launch
+     * A bar over each identity. One under a whole blurring glass panel needs none; a fading panel or the fading launch
      * animation shows it through, so bars blend from the launch background. On fading pages ([coversFade], [turn]) they
      * blend into the pages' background, opaque all the way: a fading bar would let the text through. [counts]: panels
      * that hide content (all, except the floating bar for the app's own shutter).
@@ -661,31 +714,58 @@ internal class ScreenshotCoverNode(private val cover: ScreenshotCover, var behin
         val density = requireDensity()
         val side = with(density) { COVER_SIDE.toPx() }
         val origin = requireLayoutCoordinates().boundsInWindow(clipBounds = false).topLeft
-        val over = CoveredIds.glass.map { state -> state.nodes.filter { it.isAttached }.map { Panel(it, density) }.filter { counts(it.coordinates) } }
+        val sets = CoveredIds.glass.map { state -> state to state.nodes.filter { it.isAttached }.map { Panel(it, density) }.filter { counts(it.coordinates) } }
         val all = ArrayList<Cover>()
         val inSight = ArrayList<Cover>()
         for (spot in CoveredIds.spots) {
-            val own = lerp(spot.background, spot.color, spot.opacity() * come)
+            if (!spot.isAttached) continue
+            val standing = spot.standing()
+            val own = Color.Black.copy(alpha = standing.shade).compositeOver(lerp(spot.background, spot.color, standing.opacity * come))
             val color = if (behind > 0f) lerp(own, cover.background, behind) else own
+            val blur = if (standing.blur > BLUR_LEAST) standing.blur else 0f
+            val above = above(spot, sets)
             spot.forEach { seen ->
                 val whole = Rect(seen.left - side, seen.top, seen.right + side, seen.bottom)
-                all += Cover(whole.translate(-origin.x, -origin.y), color)
+                var sure: Rect? = whole
                 var rest: Rect? = whole
-                for (set in over) {
-                    // Panels the identity sits on, and those before them, are beneath it.
-                    val own = set.indexOfLast { panel -> spot.isOn(panel.coordinates) }
-                    for (index in own + 1..set.lastIndex) rest = rest?.let { set[index].over(it) }
+                for (panel in above) {
+                    // A bar partly under an opaque panel outside its blur keeps its size: [Covers.over] cuts it once blurred.
+                    val cut = blur > 0f && panel.standing.whole && !panel.standing.blurs
+                    if (panel.standing.whole) sure = sure?.let { if (cut && panel.over(it) != null) it else panel.over(it) }
+                    rest = rest?.let { if (cut && panel.over(it) != null) it else panel.over(it) }
                 }
-                rest?.let { inSight += Cover(it.translate(-origin.x, -origin.y), color) }
+                sure?.let { all += Cover(it.translate(-origin.x, -origin.y), color, blur) }
+                rest?.let { inSight += Cover(it.translate(-origin.x, -origin.y), color, blur) }
             }
         }
-        return Covers(all, inSight)
+        val over = Path()
+        if (all.any { it.blur > 0f }) for ((_, panels) in sets) for (panel in panels) {
+            if (panel.standing.whole && !panel.standing.blurs) over.addPath(panel.outline(), -origin)
+        }
+        return Covers(all, inSight, over)
+    }
+
+    /**
+     * The panels above the identity. Beneath it are the ones it sits on and those before them, and all that its own
+     * panel blurs through (Settings under a sheet).
+     */
+    private fun above(spot: IdSpotsNode, sets: List<Pair<GlassState, List<Panel>>>): List<Panel> {
+        val beneath = HashSet<GlassState>()
+        val above = sets.map { (state, panels) ->
+            val own = panels.indexOfLast { spot.isOn(it.coordinates) }
+            if (own >= 0) generateSequence(state.base) { it.base }.forEach { beneath += it }
+            state to panels.subList(own + 1, panels.size)
+        }
+        return above.flatMap { (state, panels) -> if (state in beneath) emptyList() else panels }
     }
 }
 
 /** Time and starting scale of the pages' entrance after a rotation ([ScreenshotCoverNode.turn]). */
 private const val TURN_MS = 260
 private const val TURN_SCALE = 0.95f
+
+/** Blur radius, px, below which bars stay sharp, as the pages do. */
+private const val BLUR_LEAST = 0.5f
 
 /** Whether the text lies inside the node with these [coordinates]. */
 private fun IdSpotsNode.isOn(coordinates: LayoutCoordinates): Boolean {
@@ -698,13 +778,21 @@ private fun IdSpotsNode.isOn(coordinates: LayoutCoordinates): Boolean {
 }
 
 /** A glass panel: the area it surely covers, regardless of its corners. */
-private class Panel(node: GlassNode, density: Density) {
+private class Panel(node: GlassNode, private val density: Density) {
     val coordinates: LayoutCoordinates = node.requireLayoutCoordinates()
+    val standing: Standing = node.standing()
+    private val shape = node.shape
     private val bounds = coordinates.boundsInWindow()
-    private val corner = when (val shape = node.shape) {
+    private val corner = when (val shape = shape) {
         RectangleShape -> 0f
         is CornerBasedShape -> with(shape) { max(max(topStart.toPx(bounds.size, density), topEnd.toPx(bounds.size, density)), max(bottomStart.toPx(bounds.size, density), bottomEnd.toPx(bounds.size, density))) }
         else -> min(bounds.width, bounds.height) / 2
+    }
+
+    /** The panel's outline on the window. */
+    fun outline(): Path = Path().apply {
+        addOutline(shape.createOutline(bounds.size, LayoutDirection.Ltr, density))
+        translate(bounds.topLeft)
     }
 
     /** The part of [spot] visible past the panel; null if none. */

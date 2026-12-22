@@ -4,6 +4,7 @@ import com.efira.app.modem.asn1.NasLte.Element
 import com.efira.app.modem.asn1.NasLte.Form
 import com.efira.app.modem.asn1.NasLte.Halves
 import com.efira.app.modem.asn1.NasLte.Message
+import com.efira.app.modem.asn1.NasLte.PROTOCOL_ERRORS
 import com.efira.app.modem.asn1.NasLte.body
 import com.efira.app.modem.asn1.NasLte.cause
 import com.efira.app.modem.asn1.NasLte.half
@@ -406,11 +407,6 @@ internal object NasGsm {
 
     // ── Causes and other value names ──────────────────────────────────────
 
-    private val PROTOCOL_ERRORS = mapOf(
-        95 to "semantically incorrect message", 96 to "invalid mandatory information", 97 to "message type non-existent or not implemented",
-        98 to "message type not compatible with the protocol state", 99 to "information element non-existent or not implemented",
-        100 to "conditional IE error", 101 to "message not compatible with the protocol state", 111 to "protocol error, unspecified",
-    )
     private val RETRY = (48..63).associateWith { "retry upon entry into a new cell" }
 
     /** §10.5.5.14. */

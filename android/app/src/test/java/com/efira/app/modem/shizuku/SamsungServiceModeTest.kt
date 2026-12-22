@@ -1,6 +1,8 @@
 package com.efira.app.modem.shizuku
 
+import com.efira.app.modem.CallLink
 import com.efira.app.modem.CellRole
+import com.efira.app.modem.ImsVoice
 import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.RadioCell
 import com.efira.app.modem.RadioSnapshot
@@ -8,8 +10,14 @@ import com.efira.app.modem.Rat
 import com.efira.app.modem.Reading
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.SourceKind
+import com.efira.app.modem.SpeechCodecs
 import com.efira.app.modem.qc.DiagStats
+import com.efira.app.modem.qc.SourceTotals
+import com.efira.app.modem.qc.downMbps
+import com.efira.app.modem.qc.downMbpsOf
 import com.efira.app.modem.qc.toJson
+import com.efira.app.modem.qc.upMbps
+import com.efira.app.modem.qc.upMbpsOf
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -61,6 +69,59 @@ class SamsungServiceModeTest {
         // A fraction of any length is read as milliseconds.
         log.onLine("1797762387.5  1  1 I ModemServiceMode: Line 0 : BASIC INFORMATION")
         assertEquals(1_797_762_387_500L, log.settle(1_797_762_388_000L)!!.atMs)
+    }
+
+    @Test
+    fun theCallsCodecOfEveryLayout() {
+        fun call(page: List<String>, vararg rows: String) = read(page + rows).report!!.call
+        fun both(codec: String?) = SpeechCodecs(codec, codec)
+        // Snapdragon: one row, or the rate on the next one.
+        val lte = ServiceModeScreens.S_LTE_CA
+        assertNull(read(lte).report!!.call)
+        assertNull(call(lte, "AJB Init_buf:0 ms"))
+        assertEquals(ServiceModeCall(both("EVS-SWB 24.4")), call(lte, "FINAL IMEI Certi: PASS", "EVS:SWB", "24.4 kbit/s", "AJB Init_buf:59 ms"))
+        assertEquals(ServiceModeCall(both("EVS-FB 128")), call(lte, "EVS:FB 128 kbit/s", "AJB Init_buf:60 ms"))
+        assertEquals(ServiceModeCall(both("EVS-WB 13.2")), call(ServiceModeScreens.S26_NR_SA, "EVS:WB 13.2 kbit/s Ch-Aware Mo"))
+        assertEquals(ServiceModeCall(both("AMR-WB 23.85")), call(lte, "AMR:WB 23.85 kbit/s"))
+        assertEquals(ServiceModeCall(both("AMR 12.2")), call(lte, "AMR:NB 12.2 kbit/s"))
+        // No rate, or one the codec has not: the codec alone.
+        assertEquals(ServiceModeCall(both("EVS-SWB")), call(lte, "EVS:SWB", "AJB Init_buf:59 ms"))
+        assertEquals(ServiceModeCall(both("AMR-WB")), call(lte, "AMR:WB 24.4 kbit/s"))
+        // MediaTek's row without a call.
+        assertNull(call(ServiceModeScreens.M_NR_SA, "UNKNOWN - kbit/s", "No Active calls"))
+
+        // Exynos: each way apart, with the access and who called; a long codec name loses its bracket.
+        val exynos = ServiceModeScreens.E_LTE_CA
+        assertNull(read(exynos).report!!.call)
+        assertEquals(
+            ServiceModeCall(SpeechCodecs("EVS-FB 24.4", "EVS-FB 32"), ImsVoice.NR, outgoing = true),
+            call(ServiceModeScreens.E_NR_SA, "RAT:MO VoNR, CODEC:EVS_FB(48K)", "VC:DL : 24.400k, UL : 32.000k", "RX:IN:   0, TX:OUT:   1"),
+        )
+        assertEquals(ServiceModeCall(both("EVS-SWB 24.4"), ImsVoice.LTE, outgoing = false), call(exynos, "RAT:MT VoLTE, CODEC:EVS_SWB(32K", "VC:DL : 24.400k, UL : 24.400k"))
+        assertEquals(ServiceModeCall(both("AMR-WB 12.65"), ImsVoice.NR, outgoing = true), call(exynos, "RAT:MO VoNR, CODEC:AMR_WB(16K)", "VC:DL : 12.650k, UL : 12.650k"))
+        assertEquals(ServiceModeCall(both("AMR 12.2"), ImsVoice.LTE, outgoing = true), call(exynos, "RAT:MO VoLTE, CODEC:AMR_NB(8K)", "VC:DL : 12.200k, UL : 12.200k"))
+        // The older form names the bandwidth; the rate tells the codec, where only one has it.
+        assertEquals(ServiceModeCall(both("EVS-SWB 24.4"), ImsVoice.LTE), call(exynos, "VC : 24.400(VOLTE SWB)", "WB_AMR"))
+        assertEquals(ServiceModeCall(both("AMR-WB 23.85"), ImsVoice.LTE), call(exynos, "VC : 23.850(VOLTE WB)"))
+        assertEquals(ServiceModeCall(both(null), ImsVoice.LTE), call(exynos, "VC : 5.900(VOLTE NB)"))
+
+        // A 2G page's own `RAT: GSM(2G), Band:…` and codec rows are no IMS call.
+        assertNull(call(ServiceModeScreens.S_GSM_900, "AMR-NB 7.40 kbit /s"))
+        assertNull(read(ServiceModeScreens.E_GSM).report!!.call)
+    }
+
+    @Test
+    fun aCallGoesIntoTheReadingAndTheLog() {
+        val report = read(ServiceModeScreens.E_LTE_CA + listOf("RAT:MO VoLTE, CODEC:EVS_SWB(32K)", "VC:DL : 24.400k, UL : 13.200k")).report!!
+        val cell = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = report.primary!!.pci, arfcn = report.primary.earfcn)
+        val sim = SimRadio(1, 0, "Test", NetworkMode.LTE, listOf(cell))
+        val merged = report.mergeInto(Reading.Cells(RadioSnapshot(SourceKind.SHIZUKU, at, listOf(sim)))).reading
+        val diag = merged.snapshot.sims.single().diag!!
+        assertEquals(SpeechCodecs("EVS-SWB 24.4", "EVS-SWB 13.2"), diag.speech)
+        assertEquals(CallLink(null, null, null, ImsVoice.LTE, outgoing = true), diag.callLink)
+        val logged = DiagStats.parse(JSONObject(merged.stats.getValue(0)))!!
+        assertEquals(diag.speech, logged.speech)
+        assertEquals(diag.callLink, logged.callLink)
     }
 
     @Test
@@ -664,6 +725,20 @@ class SamsungServiceModeTest {
     }
 
     @Test
+    fun twoSimsOnOneCellAreToldByTheRowTheMenuWasOpenedOn() {
+        // Two SIMs of one network on one cell; the Exynos page names no SIM.
+        val report = read(ServiceModeScreens.E_LTE_ENDC_LOADED).report!!
+        val first = lteSim(446, 1275, "520", "04")
+        val both = readingOf(first, first.copy(subscriptionId = 2, slot = 1))
+        assertEquals("two SIMs match", report.mergeInto(both).reason)
+        assertEquals(1, report.mergeInto(both, opened = 1).slot)
+        assertEquals(0, report.mergeInto(both, opened = 0).slot)
+        // Not a reason to give a SIM the figures of a cell it is not on.
+        val apart = readingOf(first, lteSim(12, 1275, "520", "04").copy(subscriptionId = 2, slot = 1))
+        assertEquals(0, report.mergeInto(apart, opened = 1).slot)
+    }
+
+    @Test
     fun nsaLegAndGsmMerge() {
         val nsa = read(ServiceModeScreens.S_LTE_NSA).report!!
         val sim = SimRadio(
@@ -1046,6 +1121,84 @@ class SamsungServiceModeTest {
         val idleLte = diagOf(ServiceModeScreens.M_LTE_NSA_FULL.map { if (it.startsWith("LTE RRC")) "LTE RRC: IDLE BAND: 3" else it }, lteSim(373, 1300, "244", "91"))
         assertNull(idleLte.diag!!.carriers.first { it.slot == 0 }.cqi0)
         assertNull(idleLte.diag!!.carriers.first { it.slot == 0 }.rank)
+    }
+
+    @Test
+    fun ratesOfATechnologyAsAWhole() {
+        fun totals(rows: List<String>) = read(rows).report!!.totals
+        // Beside an NR leg its block splits one second between the two (203 + 18 = `TP ALL DL:221`); the LTE block's own
+        // `LTE TP ALL DL:36Mbps` counts another one.
+        assertEquals(
+            SourceTotals(lteDown = 18.0, lteUp = 0.0, nrDown = 203.0, nrUp = 1.0, lteTxPower = 16.0, nrTxPower = 16.0),
+            totals(ServiceModeScreens.E_LTE_ENDC_LOADED),
+        )
+        // No leg (its rows are all `--`): the LTE block's.
+        assertEquals(SourceTotals(lteDown = 0.0, lteUp = 1.0, lteTxPower = 22.0), totals(ServiceModeScreens.E_LTE_CA_CONFIGURED))
+        assertEquals(SourceTotals(lteDown = 0.0, lteUp = 0.0, lteTxPower = 3.0), totals(ServiceModeScreens.E_LTE_CA))
+        // A page without the row: none, not 0.
+        assertEquals(SourceTotals(lteTxPower = 21.0), totals(ServiceModeScreens.E_LTE_SHORT_CELL))
+        assertEquals(SourceTotals(nrDown = 0.0, nrUp = 114.0, nrTxPower = 16.0), totals(ServiceModeScreens.E_NR_SA_SPLIT))
+        assertEquals(SourceTotals(lteDown = 0.0, lteUp = 0.0, nrDown = 0.0, nrUp = 1.1, lteTxPower = 19.0, nrTxPower = 2.0), totals(ServiceModeScreens.M_LTE_NSA_FULL))
+        assertEquals(SourceTotals(nrDown = 0.0, nrTxPower = 20.0), totals(ServiceModeScreens.M_NR_SA))
+        // Snapdragon pages have powers only; one of a named channel is that channel's.
+        assertEquals(SourceTotals(lteTxPower = -13.0), totals(ServiceModeScreens.S_LTE_CA))
+        assertEquals(SourceTotals(nrTxPower = 15.0), totals(ServiceModeScreens.S26_NR_SA))
+        assertNull(totals(ServiceModeScreens.S26_NR_SA_CA))
+        assertEquals(SourceTotals(lteTxPower = 5.0), totals(ServiceModeScreens.S_LTE_NSA))
+        assertNull(totals(ServiceModeScreens.S_LTE_UNDER_1X))
+    }
+
+    @Test
+    fun noTransmitPowerWhileNothingIsSent() {
+        // An idle page keeps the last connection's.
+        fun idle(rows: List<String>, from: String, to: String) = read(rows.map { it.replace(from, to) }).report!!.totals
+        val lte = idle(ServiceModeScreens.E_LTE_CA, "RRC: CONNECTED", "RRC: IDLE")!!
+        assertNull(lte.lteTxPower)
+        assertEquals(0.0, lte.lteDown!!, 0.0)
+        assertNull(idle(ServiceModeScreens.E_NR_SA_REST, "RRC: CONNECTED", "RRC: IDLE")!!.nrTxPower)
+        assertNull(idle(ServiceModeScreens.S_LTE_CA, "LTE RRC:CONN", "LTE RRC:IDLE"))
+        assertNull(idle(ServiceModeScreens.S26_NR_SA, "NR_RRC: CONNECTED", "NR_RRC: IDLE"))
+        assertNull(idle(ServiceModeScreens.M_LTE_NSA_FULL, "LTE RRC: CONN", "LTE RRC: IDLE")!!.lteTxPower)
+        assertNull(idle(ServiceModeScreens.M_LTE_NSA_FULL, "ENDC Status: Active", "ENDC Status: Inactive")!!.nrTxPower)
+        assertNull(idle(ServiceModeScreens.M_NR_SA, "NR RRC: CONNECTED", "NR RRC: IDLE")!!.nrTxPower)
+        // EN-DC gone: the leg sends nothing.
+        assertNull(idle(ServiceModeScreens.E_LTE_ENDC_LOADED, "ENDC Status: Active", "ENDC Status: Inactive")!!.nrTxPower)
+        // Numbers printed for none.
+        assertNull(idle(ServiceModeScreens.E_LTE_CA, "Tx Pwr: 3", "Tx Pwr: 85")!!.lteTxPower)
+    }
+
+    @Test
+    fun totalsReachTheReadingAndTheLog() {
+        val sim = lteSim(446, 1275, "520", "04").let { sim -> sim.copy(cells = sim.cells.map { it.copy(cqi = 12) }) }
+        val diag = diagOf(ServiceModeScreens.E_LTE_ENDC_LOADED, sim).diag!!
+        assertEquals(221.0, diag.downMbps!!, 0.0)
+        assertEquals(1.0, diag.upMbps!!, 0.0)
+        assertEquals(221.0, diag.totalMbps, 0.0)
+        // Two active SCells: no carrier's own rate can be told. Neither has an uplink, so UL is the PCell's.
+        assertNull(diag.downMbpsOf(diag.carriers.first { it.slot == 0 }))
+        assertEquals(0.0, diag.upMbpsOf(diag.carriers.first { it.slot == 0 })!!, 0.0)
+        assertNull(diag.upMbpsOf(diag.carriers.first { it.slot > 0 }))
+        // The rank last reported; Android's CQI where the page has none.
+        val pcell = diag.carriers.first { it.slot == 0 }
+        assertEquals(listOf(1L, 0L, 0L, 0L), pcell.ranks)
+        assertEquals(12.0, pcell.cqi0!!, 0.0)
+        assertEquals(14.0, diagOf(ServiceModeScreens.M_LTE_NSA_FULL, lteSim(373, 1300, "244", "91").let { s -> s.copy(cells = s.cells.map { it.copy(cqi = 7) }) }).diag!!.carriers.first { it.slot == 0 }.cqi0!!, 0.0)
+
+        // Through a log and back; the history has the same rates and powers.
+        val again = DiagStats.parse(JSONObject(diag.toJson().toString()))
+        assertEquals(diag.totals, again.totals)
+        assertEquals(221.0, again.downMbps!!, 0.0)
+        val sample = com.efira.app.modem.sampleOf(at, sim.copy(diag = again, cells = diagOf(ServiceModeScreens.E_LTE_ENDC_LOADED, sim).cells))!!
+        assertEquals(listOf(221.0, 1.0, 203.0, 1.0, 16.0, 16.0), listOf(sample.down, sample.up, sample.nrDown, sample.nrUp, sample.pusch, sample.nrPusch))
+
+        // A page with no rate: unknown, in the history as well.
+        val quiet = diagOf(ServiceModeScreens.S_LTE_MOD_AFTER_CA, lteSim(44, 390, "234", "15")).diag!!
+        assertNull(quiet.downMbps)
+        assertNull(quiet.upMbps)
+        assertEquals(0.0, quiet.totalMbps, 0.0)
+        assertFalse(DiagStats(1_000L, emptyList(), ratesMeasured = false).toJson().has("totals"))
+        // A modem that counts has no use for them.
+        assertEquals(0.0, DiagStats(1_000L, emptyList()).downMbps!!, 0.0)
     }
 
     @Test

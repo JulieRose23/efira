@@ -75,6 +75,74 @@ class TickTimesTest {
         assertEquals(listOf(start + 50_000), times.signals(listOf(raw(start + 50_000, start + 61_000, base = 100))).map { it.at })
     }
 
+    /** A message [uptime] ms after a modem that started at [boot] began to count. */
+    private fun since(boot: Long, uptime: Long, arrived: Long = boot + uptime) =
+        QcLogRaw(number++, arrived, 1, 0x6217, byteArrayOf(), uptime * TickTimes.TICKS_A_SECOND / 1000)
+
+    @Test
+    fun aRestartAfterHoursIsNotTakenForKeptMessages() {
+        val times = TickTimes()
+        val boot = start - 3 * 3_600_000L
+        times.signals(listOf(since(boot, start - boot), since(boot, start + 1_500 - boot)))
+        assertEquals(listOf(start + 20_000), times.signals(listOf(since(boot, start + 20_000 - boot))).map { it.at })
+        // Starts again 4 s after its last message and speaks 4.3 s later; then again and again, as in a boot loop.
+        for (again in listOf(start + 24_000, start + 42_000, start + 60_000)) {
+            val first = listOf(since(again, 4_300), since(again, 4_500, again + 4_600))
+            assertEquals(first.map { it.at }, times.signals(first).map { it.at })
+            val on = since(again, 14_000)
+            assertEquals(listOf(on.at), times.signals(listOf(on)).map { it.at })
+        }
+        // A kept message is timed by the new count.
+        val last = start + 60_000
+        times.signals(listOf(since(last, 100_000)))
+        assertEquals(listOf(last + 80_000), times.signals(listOf(since(last, 80_000, last + 101_000))).map { it.at })
+    }
+
+    @Test
+    fun aRestartWithinABatchSplitsIt() {
+        val times = TickTimes()
+        val boot = start - 3_600_000L
+        times.signals(listOf(since(boot, start - boot), since(boot, start + 1_500 - boot)))
+        // Before the restart: one on time and one 30 s late. After it: two on time.
+        val again = start + 14_000
+        val batch = listOf(
+            since(boot, start + 10_000 - boot), since(boot, start - 20_000 - boot, start + 10_000),
+            since(again, 4_300), since(again, 5_000),
+        )
+        assertEquals(listOf(start - 20_000, start + 10_000, again + 4_300, again + 5_000), times.signals(batch).map { it.at })
+    }
+
+    @Test
+    fun aClockReadBeforeTheRestartIsNotGoneBackTo() {
+        val times = TickTimes()
+        val boot = start - 3_600_000L
+        val before = com.efira.app.modem.sec.SdmRaw.clock(start, (start - boot) * TickTimes.TICKS_A_SECOND / 1000)
+        // A session begun after the restart: the helper still gives the clock it read before.
+        val again = start + 60_000
+        val first = listOf(before, since(again, 5_000), since(again, 5_200))
+        assertEquals(listOf(start, again + 5_000, again + 5_200), times.signals(first).map { it.at })
+        // And gives it once more later.
+        val next = listOf(before, since(again, 600_000))
+        assertEquals(again + 600_000, times.signals(next).last().at)
+        assertEquals(listOf(again + 601_000), times.signals(listOf(since(again, 601_000))).map { it.at })
+    }
+
+    @Test
+    fun aTornPacketDoesNotSetTheClock() {
+        val times = TickTimes()
+        val boot = start - 3_600_000L
+        times.signals(listOf(since(boot, start - boot), since(boot, start + 1_500 - boot)))
+        // An LTE RRC packet of zeros, its time 1.5 h ahead; the helper read its clock from it.
+        val ahead = (start + 5_400_000 - boot) * TickTimes.TICKS_A_SECOND / 1000
+        val torn = QcLogRaw(number++, start + 2_000, 1, 0x6252, ByteArray(28), ahead)
+        val clock = com.efira.app.modem.sec.SdmRaw.clock(start + 2_000, ahead)
+        assertEquals(listOf(start + 2_000, start + 2_000), times.signals(listOf(clock, torn)).map { it.at })
+        assertEquals(listOf(start + 2_100), times.signals(listOf(since(boot, start + 2_100 - boot))).map { it.at })
+        // A whole one counts: channel, direction, length 2, two bytes.
+        val whole = QcLogRaw(number++, start + 9_000, 1, 0x6252, byteArrayOf(0, 0, 2, 0, 1, 2), (start + 4_000 - boot) * TickTimes.TICKS_A_SECOND / 1000)
+        assertEquals(listOf(start + 4_000), times.signals(listOf(whole)).map { it.at })
+    }
+
     @Test
     fun theHelpersClockTimesTheHandOverAtOnce() {
         val times = TickTimes()

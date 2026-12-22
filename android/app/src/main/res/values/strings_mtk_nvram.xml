@@ -49,6 +49,7 @@
     <!-- Switches: known fields of the modem's own settings (SBP), in the app's words. -->
     <string name="nvram_switches">Switches</string>
     <string name="nvram_sw_note">Known settings of the modem\'s own, in plain words. The modem keeps them in two records, one per SIM; a change applies after the phone restarts.</string>
+    <string name="nvram_sw_note_one">Known settings of the modem\'s own, in plain words. A change applies after the phone restarts.</string>
     <string name="nvram_sw_none">This modem\'s database has none of the known switches. Every field is under Records.</string>
     <string name="nvram_sw_on">On</string>
     <string name="nvram_sw_off">Off</string>

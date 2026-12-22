@@ -761,7 +761,7 @@ class SdmOlderInterfaceTest {
         val dup15 = com.efira.app.modem.qc.QcLogRaw(2, 1005L, 1, SdmRaw.signalCode(0x02, 0x15), byteArrayOf(0, 4))
         assertNull(SdmDecode.log(dup15, state))
 
-        // 0x15 RACH_FAILURE (note 0 = FAIL_AT_MSG2 -> result 1) attaches to the following 0x17 failed attempt.
+        // 0x15 RACH_FAILURE (note 0 = FAIL_AT_MSG2) says what the following 0x17 does: no response (result 1).
         val fail15 = com.efira.app.modem.qc.QcLogRaw(3, 1150L, 1, SdmRaw.signalCode(0x02, 0x15), byteArrayOf(1, 0))
         assertNull(SdmDecode.log(fail15, state))
         val end17 = com.efira.app.modem.qc.QcLogRaw(4, 1155L, 1, SdmRaw.signalCode(0x02, 0x17), hex("32000000a20005000123ffffffffffffffff00"))

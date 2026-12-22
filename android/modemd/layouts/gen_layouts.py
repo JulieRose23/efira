@@ -18,6 +18,7 @@ class Log:
     def __init__(self, code, title):
         self.code, self.title = code, title
         self.columns = []      # (name, is_number, how many)
+        self.optional = 0      # how many of the last columns a row may leave out
         self.shares = None     # the log whose columns these are
         self.fits = []         # (size: a number or a column, [(field, bits past its end)])
         self.rows = []         # (version text, cells: a list of lists)
@@ -48,13 +49,14 @@ def read_source():
             fail(number, "a row before any log")
         elif words[0] == "cols" and words[1] == "=":
             log.shares = next((l for l in logs if l.code == words[2]), None) or fail(number, f"no log {words[2]}")
-            log.columns = log.shares.columns
+            log.columns, log.optional = log.shares.columns, log.shares.optional
         elif words[0] == "cols":
             for word in words[1:]:
-                m = re.fullmatch(r"([a-z][a-z0-9_]*)(?:\[(\d+)\])?(=?)", word)
-                if not m:
+                m = re.fullmatch(r"([a-z][a-z0-9_]*)(?:\[(\d+)\])?(=?)(\??)", word)
+                if not m or (log.optional and not m.group(4)):
                     fail(number, f"not a column: {word}")
                 log.columns.append((m.group(1), m.group(3) == "=", int(m.group(2) or 1)))
+                log.optional += m.group(4) == "?"
         elif words[0] == "fits":
             size = words[1].rstrip(":")
             fields = [(w.split("+")[0], int(w.split("+")[1]) if "+" in w else 0) for w in words[2:]]
@@ -63,8 +65,11 @@ def read_source():
             like = next((r for r in log.rows if r[0] == words[2]), None) or fail(number, f"no version {words[2]}")
             log.rows.append((words[0], like[1], number))
         else:
-            if len(words) != 1 + len(log.columns):
+            missing = 1 + len(log.columns) - len(words)
+            if not 0 <= missing <= log.optional:
                 fail(number, f"{len(words) - 1} cells for {len(log.columns)} columns")
+            for _, is_number, count in log.columns[len(log.columns) - missing:]:
+                words.append(",".join(["0" if is_number else "-"] * count))
             cells = []
             for word, (name, is_number, count) in zip(words[1:], log.columns):
                 parts = word.split(",")

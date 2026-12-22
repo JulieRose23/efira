@@ -46,7 +46,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  * its fixes are true again.
  */
 class PhonePlace(private val context: Context, private val guarded: StateFlow<Boolean>) {
-    private val guard = SpoofGuard(say = { ModemJournal.add(it) })
+    private val prefs = context.getSharedPreferences("spoof_guard", Context.MODE_PRIVATE)
+    private val guard = SpoofGuard(clockProven = prefs.getBoolean(CLOCK_PROVEN, false), say = { ModemJournal.add(it) })
     private val telephony: TelephonyManager? = context.getSystemService(TelephonyManager::class.java)
 
     /** Number of current GNSS listeners, and since when there has been none. */
@@ -167,8 +168,13 @@ class PhonePlace(private val context: Context, private val guarded: StateFlow<Bo
         private var network = 0L
         private var witness: Location? = null
 
+        /** The receiver's own fixes behind the fused ones, for their time: those the fused provider asks for anyway. */
+        private val behind = LocationListenerCompat(::tellClock)
+        private var hearsBehind = false
+
         // Compat listener: before Android 11 the platform's provider callbacks lack default bodies, breaking a lambda.
         private val fromSky = LocationListenerCompat { fix ->
+            tellClock(fix)
             // A mock location is set on purpose: accepted unchecked.
             if (!guarded || mocked(fix) || guard.satellites(fix.weighed(SystemClock.elapsedRealtime()))) {
                 takenAt = SystemClock.elapsedRealtime()
@@ -204,6 +210,7 @@ class PhonePlace(private val context: Context, private val guarded: StateFlow<Bo
                 manager.removeUpdates(fromSky)
                 sky = nextSky
                 if (nextSky != null) ask(nextSky, everyMs, fromSky)
+                hearBehind(guarded && nextSky == LocationManager.FUSED_PROVIDER)
             }
             val nextNetwork = when {
                 source == GpsSource.NETWORK || spoofed || (source == GpsSource.ALL && !fused) -> everyMs
@@ -220,6 +227,24 @@ class PhonePlace(private val context: Context, private val guarded: StateFlow<Bo
         fun stop() {
             manager.removeUpdates(fromSky)
             manager.removeUpdates(fromNetwork)
+            hearBehind(false)
+        }
+
+        private fun tellClock(fix: Location) {
+            if (!guarded || fix.provider != LocationManager.GPS_PROVIDER || mocked(fix)) return
+            guard.timed(SkyClock.gap(context, fix), SystemClock.elapsedRealtime())
+            if (guard.clockProven && !prefs.getBoolean(CLOCK_PROVEN, false)) prefs.edit().putBoolean(CLOCK_PROVEN, true).apply()
+        }
+
+        /** Passive: costs no power, the receiver runs for others. */
+        private fun hearBehind(on: Boolean) {
+            if (on == hearsBehind || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+            hearsBehind = on
+            if (!on) return manager.removeUpdates(behind)
+            runCatching {
+                val request = LocationRequest.Builder(LocationRequest.PASSIVE_INTERVAL).setMinUpdateIntervalMillis(0).build()
+                manager.requestLocationUpdates(LocationManager.GPS_PROVIDER, request, ContextCompat.getMainExecutor(context), behind)
+            }
         }
 
         private fun ask(provider: String, everyMs: Long, listener: LocationListenerCompat) {
@@ -359,5 +384,8 @@ class PhonePlace(private val context: Context, private val guarded: StateFlow<Bo
         const val FORGET_MS = 300_000L
 
         const val UNKNOWN_ACCURACY_M = 1_000.0
+
+        /** Whether this phone's receiver was ever seen telling the right time. */
+        const val CLOCK_PROVEN = "clock_proven"
     }
 }

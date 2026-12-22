@@ -48,12 +48,12 @@ def read_tables():
         elif words[0] == "cols" and words[1] == "=":
             columns_of[code] = columns_of[words[2]]
         elif words[0] == "cols":
-            columns_of[code] = [re.fullmatch(r"([a-z0-9_]+)(?:\[\d+\])?=?", w).group(1) for w in words[1:]]
+            columns_of[code] = [re.fullmatch(r"([a-z0-9_]+)(?:\[\d+\])?(=?)\??", w).groups() for w in words[1:]]
         elif len(words) == 3 and words[1] == "=":
             logs[code].append(Row(words[0], next(r for r in logs[code] if r.text == words[2]).cells))
         else:
-            cells = {}
-            for word, name in zip(words[1:], columns_of[code]):
+            cells = {name: [0] if number else [None, None] for name, number in columns_of[code]}   # for those a row leaves out
+            for word, (name, _) in zip(words[1:], columns_of[code]):
                 cells[name] = [None if p == "-" else tuple(map(int, p.split(":"))) if ":" in p else int(p) for p in word.split(",")]
             logs[code].append(Row(words[0], cells))
     return logs

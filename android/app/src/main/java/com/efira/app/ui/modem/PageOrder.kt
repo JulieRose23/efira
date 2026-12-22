@@ -4,10 +4,13 @@ import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedSim
 import com.efira.app.modem.SourceKind
 
-/** Modem pages; [key] is persisted in saved orders and must never change. */
+/**
+ * Modem pages; [key] is persisted in saved orders and must never change. [NR_DOWN]: the NR leg's downlink beside LTE; on SA
+ * NR's is [CA_DOWN].
+ */
 internal enum class ModemPage(val key: String) {
     GRAPH("graph"), RACH("rach"), SESSIONS("sessions"), MIMO("mimo"), CA_UP("ca-ul"), SPATIAL("spatial"), CA_DOWN("ca-dl"),
-    LTE_UP("lte-ul"), DUAL("dual"), CELLS("cells"), CARRIERS("carriers"), GNSS("gnss"), CONFIG("config"), DATA("data"), DEDICATED("dedicated"),
+    LTE_UP("lte-ul"), NR_DOWN("dual"), CELLS("cells"), CARRIERS("carriers"), GNSS("gnss"), CONFIG("config"), DATA("data"), DEDICATED("dedicated"),
     SIGNALLING("signalling"), EVENTS("events"),
 }
 
@@ -50,9 +53,10 @@ internal fun pageSetOf(source: SourceKind?, sim: ResolvedSim, l1: Boolean = fals
 /** Returns the default pages and order for [set]. Pages fed by modem diagnostics need root (or [l1]). */
 internal fun defaultPages(source: SourceKind?, set: PageSet, l1: Boolean = false): List<ModemPage> {
     val rooted = source?.rooted == true
-    // MediaTek L1 read through the RIL ([l1]) has no signalling, RACH or Dedicated Mode data. Without root, sessions
-    // and data metrics come from Android's APIs (more via Shizuku).
-    if (!rooted && l1) return defaultPages(SourceKind.MEDIATEK, set) - setOf(ModemPage.RACH, ModemPage.SIGNALLING, ModemPage.DEDICATED)
+    // Carrier figures without root ([l1]) come without signalling or Dedicated Mode data, and without random accesses:
+    // their page holds the call alone, while one is up ([ShownRows.missing]). Without root, sessions and data metrics
+    // come from Android's APIs (more via Shizuku).
+    if (!rooted && l1) return defaultPages(SourceKind.MEDIATEK, set) - setOf(ModemPage.SIGNALLING, ModemPage.DEDICATED)
     if (!rooted) {
         val linked = source == SourceKind.SHIZUKU || source == SourceKind.ANDROID
         return listOfNotNull(
@@ -65,7 +69,7 @@ internal fun defaultPages(source: SourceKind?, set: PageSet, l1: Boolean = false
             ModemPage.CELLS, ModemPage.GNSS, ModemPage.DATA, ModemPage.CONFIG, ModemPage.SIGNALLING, ModemPage.EVENTS,
         )
         PageSet.NSA -> listOf(
-            ModemPage.GRAPH, ModemPage.RACH, ModemPage.SESSIONS, ModemPage.DEDICATED, ModemPage.CA_DOWN, ModemPage.LTE_UP, ModemPage.CA_UP, ModemPage.DUAL,
+            ModemPage.GRAPH, ModemPage.RACH, ModemPage.SESSIONS, ModemPage.DEDICATED, ModemPage.CA_DOWN, ModemPage.LTE_UP, ModemPage.CA_UP, ModemPage.NR_DOWN,
             ModemPage.CELLS, ModemPage.CARRIERS, ModemPage.GNSS, ModemPage.DATA, ModemPage.CONFIG, ModemPage.SIGNALLING, ModemPage.EVENTS,
         )
         PageSet.LTE, PageSet.PLAIN -> listOf(
@@ -96,10 +100,32 @@ private val HIDDEN_PAGES = setOf(ModemPage.CARRIERS, ModemPage.GNSS)
 /** Pages that need no serving cell: all the pager shows while there is none and none kept. */
 internal val UNSERVED_PAGES = setOf(ModemPage.CELLS, ModemPage.SIGNALLING, ModemPage.EVENTS)
 
-/** Returns the pages for the SIM's mode, in the saved order for that mode or the default. */
-internal fun pagesFor(source: SourceKind?, sim: ResolvedSim, l1: Boolean, orders: PageOrders): List<ModemPage> {
+/** Returns the pages for the SIM's mode, in the saved order for that mode or the default; none of [without]. */
+internal fun pagesFor(source: SourceKind?, sim: ResolvedSim, l1: Boolean, orders: PageOrders, without: Set<ModemPage> = emptySet()): List<ModemPage> {
     val set = pageSetOf(source, sim, l1)
-    return ordered(defaultPages(source, set, l1), orders.of(set))
+    return ordered(defaultPages(source, set, l1) - without, orders.of(set))
+}
+
+/**
+ * What [page] of [set] shows, whichever set it is in: a matrix of a direction and a technology has a page of its own only
+ * beside the other technology. Different for each page of a set.
+ */
+internal fun contentOf(page: ModemPage, set: PageSet): ModemPage = when {
+    set == PageSet.SA && page == ModemPage.CA_DOWN -> ModemPage.NR_DOWN
+    set == PageSet.LTE && page == ModemPage.CA_UP -> ModemPage.LTE_UP
+    else -> page
+}
+
+/** The page among [pages] of [set] with [content]; without one, the other technology's matrix of the same direction. */
+internal fun pageShowing(content: ModemPage, pages: List<ModemPage>, set: PageSet): ModemPage? {
+    val other = when (content) {
+        ModemPage.NR_DOWN -> ModemPage.CA_DOWN
+        ModemPage.CA_DOWN -> ModemPage.NR_DOWN
+        ModemPage.CA_UP -> ModemPage.LTE_UP
+        ModemPage.LTE_UP -> ModemPage.CA_UP
+        else -> null
+    }
+    return pages.firstOrNull { contentOf(it, set) == content } ?: other?.let { pages.firstOrNull { page -> contentOf(page, set) == it } }
 }
 
 /**
@@ -161,7 +187,8 @@ internal fun pageTitle(page: ModemPage, set: PageSet, source: SourceKind?): Stri
     }
     return when (page) {
         ModemPage.GRAPH -> if (plain) "Cell Graphing" else "$mode Cell Graphing"
-        ModemPage.RACH -> when (set) {
+        // Without root it holds the call alone.
+        ModemPage.RACH -> if (android) (if (set == PageSet.SA) "VoNR Analysis" else "VxLTE Analysis") else when (set) {
             PageSet.SA -> "SA Access Channel"
             PageSet.NSA -> "NSA Access Channel"
             PageSet.GSM -> "GSM RACH Analysis"
@@ -184,7 +211,7 @@ internal fun pageTitle(page: ModemPage, set: PageSet, source: SourceKind?): Stri
             else -> "LTE CA Matrix DL"
         }
         ModemPage.LTE_UP -> "LTE CA Matrix UL"
-        ModemPage.DUAL -> "NSA Dual Connectivity"
+        ModemPage.NR_DOWN -> "NSA CA Matrix DL"
         ModemPage.CELLS -> "Cell Table"
         ModemPage.CARRIERS -> "Site Carriers"
         ModemPage.GNSS -> "GNSS"

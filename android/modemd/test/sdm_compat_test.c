@@ -206,7 +206,18 @@ static void test_voice_pdcp_703(void) {
           "7.03 voice_record: pdus=%u bytes=%u rtp=%u", rtp[1].voice_pdus, rtp[1].voice_bytes, rtp[1].voice_rtp);
 }
 
+/* The first character device of a list is the DM port: a missing path and a plain file are passed over. */
+static void test_dm_port(void) {
+    const char *const second[] = { "/dev/no_such_dm0", __FILE__, "/dev/null", "/dev/zero" };
+    const char *const none[] = { "/dev/no_such_dm0", "/" };
+    const char *found = first_port(second, 4);
+    CHECK(found && !strcmp(found, "/dev/null"), "dm port: %s", found ? found : "none");
+    CHECK(first_port(none, 2) == NULL, "dm port found among none");
+    CHECK(DM_PORTS_N == 2 && !strcmp(DM_PORTS[0], "/dev/umts_dm0") && !strcmp(DM_PORTS[1], "/dev/nr_dm0"), "dm port order");
+}
+
 int main(void) {
+    test_dm_port();
     test_lte_dl_older_icds();
     test_lte_ul_older_icds();
     test_nr_phy_sinr_and_csi();

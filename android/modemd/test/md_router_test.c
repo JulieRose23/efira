@@ -119,6 +119,9 @@ static int router = -1;                       /* its end of the pair */
 static volatile int holder_pid;               /* the pid it reports as session holder (0: nobody) */
 static volatile int switch_result;            /* its answer to the switch (0 or -errno) */
 static volatile int asked_con_all, asked_md_pid, asked_deinit, switched_pid, switch_size, switch_mode, switch_devices;
+static volatile int remote_mask = 1;          /* the remote processors it lists: one, the external modem (processor 1) */
+static volatile int mask_equips;              /* the equipments of the log masks set, a bit each */
+static volatile int mask_items, ranges_asked; /* the last such mask's length in codes; operation 1, answered 0x9E1 for 0xB */
 static volatile int masks_on, masks_off, events_on, events_off, event_bits_asked, event_mask_bits;
 static volatile int mask_has_2568, mask_has_2567, efs_seen, refused_seen, unanswered_seen;
 static uint8_t event_mask[512];
@@ -169,6 +172,17 @@ static void command(const uint8_t *c, int n) {
     }
     if (n >= 8 && c[0] == 0x73) {
         uint32_t op = le32(c + 4);
+        if (op == 3) mask_equips |= 1 << (le32(c + 8) & 15);
+        if (op == 3) mask_items = (int)le32(c + 12);
+#ifdef MD_ROUTER_PARTS
+        if (op == 1) {
+            uint8_t r[12 + 64] = { 0x73, 0, 0, 0, 1 };
+            r[12 + 4 * 0xB] = 0xE1; r[12 + 4 * 0xB + 1] = 9;
+            ranges_asked++;
+            send_packet(r, sizeof r);
+            return;
+        }
+#endif
         if (op == 3) masks_on++;
         if (op == 0) masks_off++;
         uint8_t a[16] = { 0x73, 0, 0, 0 };
@@ -237,8 +251,8 @@ static void *router_main(void *arg) {
             router_answer(0x160000, &r, 4);
         } else if (word == 9) {
             asked_deinit++;
-        } else if (word == 0x33) {             /* remote processors: one, the external modem (processor 1) */
-            uint16_t remote = 1;
+        } else if (word == 0x33) {
+            uint16_t remote = (uint16_t)remote_mask;
             router_answer(0x10000, &remote, 2);
         } else if (word == 0x20) {
             int n = 0, esc = 0;
@@ -321,6 +335,7 @@ static void send_log(int sim, uint16_t code) {
     send_packet(p, 12 + log);
 }
 
+#ifndef MD_ROUTER_PARTS          /* second_modem_test.c takes the fake router alone */
 int main(void) {
     int pair[2];
     assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0);
@@ -672,3 +687,4 @@ int main(void) {
     printf(failed ? "FAILED\n" : "all passed\n");
     return failed;
 }
+#endif

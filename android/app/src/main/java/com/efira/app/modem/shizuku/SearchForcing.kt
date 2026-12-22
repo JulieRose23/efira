@@ -2,6 +2,7 @@ package com.efira.app.modem.shizuku
 
 import com.efira.app.R
 import com.efira.app.modem.CellRole
+import com.efira.app.modem.OlderLockRules
 import com.efira.app.modem.RadioCell
 import com.efira.app.modem.Rat
 import com.efira.app.modem.qc.gsmBandsForArfcn
@@ -22,6 +23,8 @@ internal class Phone(
     val samsungMenu: Boolean = false,
     /** The build fingerprint: what was learnt against one firmware is asked again after an update. */
     val firmware: String = "",
+    /** The radio is known to say yes to 3G channels and hold none (a Pixel's, seen on an Exynos 5400). */
+    val drops3gChannels: Boolean = false,
 ) {
     /** NR bands for radios that take only eight: those this phone has used, then the SIM country's. Set per change. */
     @Volatile
@@ -167,6 +170,15 @@ internal class SearchForcing(
             memory["${PreferencesMemory.IGNORES_LOCKS}.${phone.model}"] = if (value) phone.firmware else null
         }
 
+    private fun ignoresOlderKey(rat: Rat) = "${PreferencesMemory.IGNORES_OLDER}.${phone.model}.${rat.name.lowercase()}"
+
+    /**
+     * Whether the SIM can be locked to channels of [rat] (GSM or WCDMA). Never on Qualcomm: its radio interface keeps
+     * only the channel's band, and any GSM list costs GSM 1800 ([gsm1800]).
+     */
+    fun locksOlder(rat: Rat): Boolean = !phone.qualcomm && !ignoresLocks && !(rat == Rat.WCDMA && phone.drops3gChannels) &&
+        memory[ignoresOlderKey(rat)].let { it == null || it != phone.firmware }
+
     /** After "anything" this radio reported GSM without 1800: it doesn't give the band back, or its modem lacks it. */
     private var unseen1800: Boolean
         get() = memory["${PreferencesMemory.UNSEEN_1800}.${phone.model}"] != null
@@ -206,7 +218,7 @@ internal class SearchForcing(
 
     /** What was learnt about this phone's radio, for the debug archive. */
     fun learnt(): String = "wants channels: $wantsChannels, holds bands alone: $bandsAloneHold, names every network: $namesEveryNetwork, " +
-        "no GSM 1800 after release: $unseen1800, GSM 1800 back after release: $restores1800, ignores locks: $ignoresLocks, first list: " +
+        "no GSM 1800 after release: $unseen1800, GSM 1800 back after release: $restores1800, ignores locks: $ignoresLocks, doesn't hold channels of: ${listOf(Rat.GSM, Rat.WCDMA).filter { memory[ignoresOlderKey(it)] != null }.map { it.label }}, first list: " +
         listOf("lte", "nr", "lte+nr").joinToString(", ") { "$it=${memory["${PreferencesMemory.FIRST_LIST}.${phone.model}.$it"] ?: 0}" }
 
     /** An old Qualcomm radio: can't report what it holds, and "anything" only restores its last list. */
@@ -409,9 +421,9 @@ internal class SearchForcing(
         return null
     }
 
-    /** A channel the phone is registered on despite a channel lock that leaves it out ("EARFCN 75"). */
-    fun strayChannel(kept: KeptSearches, cells: List<RadioCell>): String? {
-        for (rat in listOf(Rat.LTE, Rat.NR)) {
+    /** A channel of [rats] the phone is registered on despite a channel lock that leaves it out ("EARFCN 75"). */
+    fun strayChannel(kept: KeptSearches, cells: List<RadioCell>, rats: List<Rat> = listOf(Rat.LTE, Rat.NR)): String? {
+        for (rat in rats) {
             val locked = kept.channels(rat) ?: continue
             val on = cells.firstOrNull { it.rat == rat && it.role == CellRole.PRIMARY && it.arfcn != null && it.arfcn !in locked } ?: continue
             return "${channelName(rat)} ${on.arfcn}"
@@ -546,6 +558,7 @@ internal class SearchForcing(
             }
         }
 
+        if (!modern && !phone.qualcomm) dropped(sim, rat, was, saved, known) { it.bands.isNotEmpty() }
         if (blind) {
             // Finding a cell on the chosen bands means the radio obeys: no need to wait longer.
             val now = settled(sim, BLIND_RECHECKS, quick = true) { !it.onModern() || strayBand(kept, it) != null }
@@ -719,13 +732,74 @@ internal class SearchForcing(
         return listOf(Remark(R.string.shizuku_band_only, label(rat, band)))
     }
 
-    /** Releases every channel lock; band locks stay (a suspended one applies again). */
-    suspend fun freeChannels(sim: Sim, known: Map<Rat, List<Int>>): List<Remark> {
+    /**
+     * Locks the SIM to whole [channels] of [rat] (GSM or WCDMA). They hold it only while it is on that technology, which
+     * is the caller's to see to. A radio may say yes and hold nothing: what it reports, if it does, and the channel the
+     * SIM is on afterwards decide. A lock not held is taken back; one the radio dropped, or ignored with a locked cell
+     * in sight, isn't tried again on this firmware.
+     */
+    suspend fun lockOlder(sim: Sim, rat: Rat, channels: List<Int>, pcs1900: Boolean, known: Map<Rat, List<Int>>): List<Remark> {
+        if (!locksOlder(rat)) throw Refusal(Remark(R.string.shizuku_older_ignored, generation(rat)))
         val was = kept(sim)
-        val freed = was.pins.map { it.rat }.filter { was.bands(it) == null }.toSet()
+        val saved = memory[key(sim)]
+        val heard = sight(sim, false).orEmpty().any { it.rat == rat && it.arfcn in channels }
+        val bands = channels.flatMap { channel ->
+            val own = if (rat == Rat.GSM) gsmBandsForArfcn(channel) else wcdmaBandsForUarfcn(channel)
+            if (own.isEmpty()) throw Refusal(Remark(R.string.shizuku_channel_no_band, channel))
+            if (rat == Rat.GSM && own.size > 1) listOf(if (pcs1900) 1900 else 1800) else own
+        }.distinct().sorted()
+        val others = was.all.filterNot { it.pinned && it.rat == rat }
+        var failure: Refusal? = null
+        for (named in listOf(bands, emptyList())) {
+            val form = KeptSearches(listOf(Kept(rat, named, channels, pinned = true)) + others)
+            val failures = ArrayList<Refusal>()
+            if (!trySend(failures) { send(sim, form, known) }) {
+                failure = failures.last()
+                if (failure is Unanswered) throw failure
+                continue
+            }
+            dropped(sim, rat, was, saved, known) { it.channels.containsAll(channels) }
+            val now = settled(sim, DEFAULT_RECHECKS, quick = true) { strayChannel(form, it, listOf(rat)) != null }
+            val stray = now?.let { strayChannel(form, it, listOf(rat)) } ?: return emptyList()
+            log("SIM ${sim.number}: still on $stray: the radio doesn't follow the lock; back to the locks of before")
+            // With no locked cell in sight, staying put proves nothing about the radio.
+            if (heard) memory[ignoresOlderKey(rat)] = phone.firmware
+            sendBack(sim, was, saved, known)
+            throw Refusal(Remark(R.string.shizuku_channel_ignored, stray))
+        }
+        throw failure ?: Rejected(Remark(R.string.shizuku_search_refused))
+    }
+
+    private fun generation(rat: Rat) = if (rat == Rat.GSM) "2G" else "3G"
+
+    private suspend fun sendBack(sim: Sim, was: KeptSearches, saved: String?, known: Map<Rat, List<Int>>) {
+        if (!trySend { send(sim, was, known) }) log("the locks of before were not sent again")
+        keep(sim, saved)
+        if (phone.mediatek) restartRadio(sim)
+    }
+
+    /**
+     * Refuses a 2G or 3G lock just taken when the radio reports its locks and none of them is it ([held]). A Shannon
+     * radio does so with 3G: it says yes, holds none of it and puts an earlier list of channels back in force, LTE's too.
+     */
+    private suspend fun dropped(sim: Sim, rat: Rat, was: KeptSearches, saved: String?, known: Map<Rat, List<Int>>, held: (Search) -> Boolean) {
+        fun List<Search>.has() = any { it.rat == rat && held(it) }
+        val said = settledReport(sim) { !it.has() } ?: return
+        if (said.has()) return
+        log("SIM ${sim.number}: the radio took a ${rat.label} lock and holds $said")
+        memory[ignoresOlderKey(rat)] = phone.firmware
+        sendBack(sim, was, saved, known)
+        throw Refusal(Remark(R.string.shizuku_older_ignored, generation(rat)))
+    }
+
+    /** Releases the channel locks of [rats]; band locks stay (a suspended one applies again). */
+    suspend fun freeChannels(sim: Sim, known: Map<Rat, List<Int>>, rats: Set<Rat> = ALL_RATS.toSet()): List<Remark> {
+        val was = kept(sim)
+        val pins = was.pins.filter { it.rat in rats }
+        val freed = pins.map { it.rat }.filter { was.bands(it) == null }.toSet()
         val before = reportedBefore(sim)
         overwriteLists(sim, freed, known)
-        val kept = KeptSearches(was.bandLocks)
+        val kept = KeptSearches(was.all - pins.toSet())
         send(sim, kept, known)
         return afterRelease(sim, freed, was, kept, known, before)
     }
@@ -926,6 +1000,9 @@ internal class SearchForcing(
             Rat.GSM -> "$band"
             else -> "B$band"
         }
+
+        /** [lockOlder]'s locks: whole channels, up to six as over the modem's own item, on a SIM held to their RAT. */
+        val OLDER_RULES = OlderLockRules(channels = mapOf(Rat.GSM to 6, Rat.WCDMA to 6), codes = emptySet(), narrows = true)
 
         fun channelName(rat: Rat): String = when (rat) {
             Rat.LTE -> "EARFCN"

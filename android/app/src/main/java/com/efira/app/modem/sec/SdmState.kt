@@ -17,6 +17,9 @@ class SdmState {
     /** Per SIM: what its LTE random access needs from its readings. */
     internal val rachStates = HashMap<Int, RachState>()
 
+    /** LTE preamble records (0x55) come from this modem, for either SIM. */
+    internal var preamblesLogged = false
+
     /** The CID each 2G serving cell was read with, for readings that carry none of their own. */
     internal val cellIdOf = HashMap<GsmCellKey, Int>()
 
@@ -53,6 +56,7 @@ class SdmState {
         val copy = SdmState()
         for ((slot, cells) in accessCells) copy.accessCells[slot] = cells.mapTo(ArrayDeque()) { it.copy() }
         for ((sim, rach) in rachStates) copy.rachStates[sim] = rach.copy()
+        copy.preamblesLogged = preamblesLogged
         copy.cellIdOf.putAll(cellIdOf)
         copy.paddingLikeCells.addAll(paddingLikeCells)
         copy.carrierOf.putAll(carrierOf)
@@ -80,9 +84,19 @@ class SdmState {
     /** What a SIM's random access needs from its readings: cell settings, path loss, last preamble and L1 failure event. */
     internal class RachState(
         var config: RachConfig? = null, var preambles: Int? = null, var pathloss: Double? = null, var preamble: Int? = null,
-        var failure: Int? = null, var lastTriggerAt: Long = Long.MIN_VALUE,
+        var lastTriggerAt: Long = Long.MIN_VALUE,
+        /** A preamble is out and its attempt has not ended. */
+        var open: Boolean = false,
+        /** The access's cause code and preambles so far. */
+        var cause: Int? = null, var tries: Int = 0,
+        /** The last answered attempt's temporary C-RNTI and time, and the last failure's time (ms, [SdmDecode.clock]). */
+        var answeredRnti: Int? = null, var answeredAt: Long? = null, var failedAt: Long? = null,
+        /** Uplink width in resource blocks by PCI (0x06). */
+        val uplinkBlocks: HashMap<Int, Int> = HashMap(),
     ) {
-        fun copy() = RachState(config, preambles, pathloss, preamble, failure, lastTriggerAt)
+        fun copy() = RachState(
+            config, preambles, pathloss, preamble, lastTriggerAt, open, cause, tries, answeredRnti, answeredAt, failedAt, HashMap(uplinkBlocks),
+        )
     }
 
     /**

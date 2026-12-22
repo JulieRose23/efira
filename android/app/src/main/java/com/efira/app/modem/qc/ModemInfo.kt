@@ -640,7 +640,7 @@ data class SimFiles(
 
         private fun text(bytes: ByteArray): String = String(bytes.filter { (it.toInt() and 0xFF) != 0xFF }.toByteArray(), Charsets.ISO_8859_1).filter { it >= ' ' }.trim()
 
-        /** USIM services by number (TS 31.102 §4.2.8). */
+        /** USIM services by number (TS 31.102 V20.1.0 §4.2.8); 26, 33, 50 and 98 have no function, and 33 must be set. */
         val SERVICE_NAMES: Map<Int, String> = mapOf(
             1 to "Local Phone Book", 2 to "Fixed Dialling Numbers", 3 to "Extension 2", 4 to "Service Dialling Numbers",
             5 to "Extension 3", 6 to "Barred Dialling Numbers", 7 to "Extension 4", 8 to "Outgoing Call Information",
@@ -649,13 +649,13 @@ data class SimFiles(
             15 to "Cell Broadcast Message Identifier", 16 to "Cell Broadcast Message Identifier Ranges", 17 to "Group Identifier Level 1",
             18 to "Group Identifier Level 2", 19 to "Service Provider Name", 20 to "User controlled PLMN selector with Access Technology",
             21 to "MSISDN", 22 to "Image", 23 to "Localised Service Areas", 24 to "eMLPP", 25 to "Automatic Answer for eMLPP",
-            27 to "GSM Access", 28 to "Data download via SMS-PP", 29 to "Data download via SMS-CB", 30 to "Call Control by USIM",
-            31 to "MO-SMS Control by USIM", 32 to "RUN AT COMMAND", 34 to "Enabled Services Table", 35 to "APN Control List",
-            36 to "Depersonalisation Control Keys", 37 to "Co-operative Network List", 38 to "GSM security context",
+            26 to "Reserved", 27 to "GSM Access", 28 to "Data download via SMS-PP", 29 to "Data download via SMS-CB", 30 to "Call Control by USIM",
+            31 to "MO-SMS Control by USIM", 32 to "RUN AT COMMAND", 33 to "Reserved (always 1)", 34 to "Enabled Services Table",
+            35 to "APN Control List", 36 to "Depersonalisation Control Keys", 37 to "Co-operative Network List", 38 to "GSM security context",
             39 to "CPBCCH Information", 40 to "Investigation Scan", 41 to "MExE", 42 to "Operator controlled PLMN selector with Access Technology",
             43 to "HPLMN selector with Access Technology", 44 to "Extension 5", 45 to "PLMN Network Name", 46 to "Operator PLMN List",
             47 to "Mailbox Dialling Numbers", 48 to "Message Waiting Indication Status", 49 to "Call Forwarding Indication Status",
-            51 to "Service Provider Display Information", 52 to "MMS", 53 to "Extension 8", 54 to "Call control on GPRS by USIM",
+            50 to "Reserved", 51 to "Service Provider Display Information", 52 to "MMS", 53 to "Extension 8", 54 to "Call control on GPRS by USIM",
             55 to "MMS User Connectivity Parameters", 56 to "Network's indication of alerting", 57 to "VGCS Group Identifier List",
             58 to "VBS Group Identifier List", 59 to "Pseudonym", 60 to "User controlled PLMN selector for I-WLAN",
             61 to "Operator controlled PLMN selector for I-WLAN", 62 to "User controlled WSID list", 63 to "Operator controlled WSID list",
@@ -669,7 +669,7 @@ data class SimFiles(
             86 to "Allowed CSG Lists", 87 to "Call control on EPS PDN connection by USIM", 88 to "HPLMN Direct Access", 89 to "eCall Data",
             90 to "Operator CSG Lists", 91 to "SM over IP", 92 to "CSG Display Control", 93 to "Communication Control for IMS by USIM",
             94 to "Extended Terminal Applications", 95 to "UICC access to IMS", 96 to "NAS configuration by USIM",
-            97 to "PWS configuration by USIM", 99 to "URI support by UICC", 100 to "Extended EARFCN support", 101 to "ProSe",
+            97 to "PWS configuration by USIM", 98 to "Reserved", 99 to "URI support by UICC", 100 to "Extended EARFCN support", 101 to "ProSe",
             102 to "USAT Application Pairing", 103 to "Media Type support", 104 to "IMS call disconnection cause",
             105 to "URI support for MO SHORT MESSAGE CONTROL", 106 to "ePDG configuration Information support",
             107 to "ePDG configuration Information configured", 108 to "ACDC support", 109 to "Mission Critical Services",
@@ -684,8 +684,12 @@ data class SimFiles(
             135 to "Trusted non-3GPP access networks by USIM", 136 to "Multiple records of NAS security context",
             137 to "Pre-configured CAG information list", 138 to "SOR-CMCI storage in USIM", 139 to "5G ProSe",
             140 to "Disaster roaming information in USIM", 141 to "Pre-configured eDRX parameters", 142 to "5G NSWO support",
-            143 to "PWS configuration for SNPN in USIM", 144 to "Higher Priority PLMN search via NG-RAN satellite access",
+            143 to "PWS configuration for SNPN in USIM",
+            144 to "Multiplier Coefficient for Higher Priority PLMN search via NG-RAN satellite access",
             145 to "KAUSF derivation configuration", 146 to "Network Identifier for SNPN",
+            147 to "5MBS UE pre-configuration", 148 to "Operator controlled signal threshold per access technology",
+            149 to "A2X", 150 to "IMS Data Channel Indication", 151 to "Operator controlled Lower Selection-priority PLMN (LSP)",
+            152 to "Periodic PLMN search timer for non-LSP",
         )
     }
 }

@@ -24,6 +24,7 @@ import com.efira.app.R
 import com.efira.app.modem.GnssState
 import com.efira.app.modem.GnssWatch
 import com.efira.app.modem.Rat
+import com.efira.app.modem.SkyClock
 import com.efira.app.modem.ResolvedSim
 import com.efira.app.ui.settings.Card
 import com.efira.app.ui.theme.AppType
@@ -89,7 +90,7 @@ internal fun GnssPage(sim: ResolvedSim?, active: Boolean) {
     }
     now.fix?.let { fix ->
         Text(
-            stringResource(R.string.gnss_fix, fix.accuracy.roundToInt(), now.clockGapS ?: 0),
+            stringResource(R.string.gnss_fix, fix.accuracy.roundToInt(), abs(now.clock?.let { it.ms / 1000 } ?: now.clockGapS ?: 0)),
             style = AppType.xs, color = colors.mutedForeground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
         )
     }
@@ -116,7 +117,7 @@ internal fun signs(state: GnssState, sim: ResolvedSim?): List<String> = buildLis
             ta != null && metres > ta + TA_MARGIN_M && metres > 3 * ta -> add(stringResource(R.string.gnss_spoof_ta, (metres / 1000).roundToInt(), String.format(java.util.Locale.US, "%.1f", ta / 1000)))
         }
     }
-    if (GnssWatch.clockOff(state.clockGapS)) add(stringResource(R.string.gnss_spoof_clock, abs(state.clockGapS ?: 0)))
+    state.clock?.takeIf { SkyClock.off(it.ms) }?.let { add(stringResource(R.string.gnss_spoof_clock, abs(it.ms / 1000))) }
 }
 
 @Composable

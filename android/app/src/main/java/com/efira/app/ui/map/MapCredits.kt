@@ -322,10 +322,10 @@ private class LineSeen {
  * map; may collapse after five seconds or on the first map touch, the info button keeping it). Shown when the map
  * becomes visible ([shown]) or its sources change (another style, not the same style reloaded for the theme); hidden
  * after [LINE_UP_MS], on the first touch of the map, when the credits open, or while something covers the map
- * ([inFront] false). Placed over the legend on the button's side when the button is level with the floating bar, else
- * level with the button on the opposite side, 12 dp from the edge ([acrossIcon]). Animates in from 96 % and back
- * toward its edge; a tap opens the credits. Place it directly over the map, below its panels and menus, so it also
- * appears in screenshots of the map.
+ * ([inFront] false). Placed over the legend and the buttons on it ([MapEngine.creditsLift]) on the button's side when
+ * the button is level with the floating bar, else level with the button on the opposite side, 12 dp from the edge
+ * ([acrossIcon]). Animates in from 96 % and back toward its edge; a tap opens the credits. Place it directly over the
+ * map, below its panels and menus, so it also appears in screenshots of the map.
  */
 @Composable
 fun MapCreditsLine(engine: MapEngine, state: MapCreditsState, shown: Boolean, inFront: Boolean) {
@@ -442,9 +442,9 @@ fun MapCreditsLine(engine: MapEngine, state: MapCreditsState, shown: Boolean, in
                 val y = if (child.height <= size) icon.y + (size - child.height) / 2 else icon.y + size - child.height
                 child.place(x, y)
             } else {
-                // Over the legend (or whatever takes its place).
+                // Over the legend (or whatever takes its place) and the buttons on it.
                 val x = if (room.left) room.side + margin else constraints.maxWidth - room.side - margin - child.width
-                child.place(x, constraints.maxHeight - room.bottom - gap - child.height + if (shot) engine.shotDrop() else 0)
+                child.place(x, constraints.maxHeight - room.bottom - engine.creditsLift - gap - child.height + if (shot) engine.shotDrop() else 0)
             }
         }
     }

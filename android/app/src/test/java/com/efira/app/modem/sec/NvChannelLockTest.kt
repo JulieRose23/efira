@@ -15,6 +15,18 @@ class NvChannelLockTest {
     /** The list as an Exynos 5400's SIM 1 holds it unlocked: 0x0000FFFF, then zeros. */
     private val unlocked = listOf(bytes(0xFF, 0xFF, 0, 0)) + List(9) { bytes(0, 0, 0, 0) }
 
+    /** The RIL's own lock of one channel: the list's other elements stay 0, which is no channel. */
+    @Test
+    fun zerosAreUnusedElements() {
+        val list = listOf(ShannonNv.bytesOf(3200, 4)) + List(9) { ByteArray(4) }
+        assertEquals(listOf(3200), NvChannelLock.held(byteArrayOf(1), list))
+        assertEquals(listOf(1, 3, 65535, 3200), NvChannelLock.record(byteArrayOf(1), list).toList())
+        // Never locked: 65535 and zeros.
+        val fresh = listOf(byteArrayOf(-1, -1, 0, 0)) + List(9) { ByteArray(4) }
+        assertEquals(emptyList<Int>(), NvChannelLock.held(byteArrayOf(1), fresh))
+        assertEquals(0, NvChannelLock.record(byteArrayOf(1), fresh)[0])
+    }
+
     private val use = "!LTEL3.Use Only Fixed Earfcn List"
     private val list = "!LTEL3.Fixed Earfcn List"
 

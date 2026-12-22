@@ -59,6 +59,8 @@ import kotlin.math.roundToInt
 internal data class PageDots(
     val pages: List<ModemPage>, val pager: PagerState, val paged: List<ModemPage>, val set: PageSet, val source: SourceKind?, val l1: Boolean,
     val span: Int = 1, val beside: PagerState? = null,
+    /** Pages of the set the SIM's source can never fill. */
+    val without: Set<ModemPage> = emptySet(),
 ) {
     /** The pager's pages; scrubbing the dots turns it alone. */
     val count get() = paged.size
@@ -173,6 +175,7 @@ internal fun PageDotsRow(dots: PageDots, modifier: Modifier, onLongPress: () -> 
     }
     val on = colors.primary
     val off = colors.foreground.copy(alpha = 0.2f)
+    val contents = remember(dots.pages, dots.set) { dots.pages.map { contentOf(it, dots.set) } }
     Spacer(
         modifier
             .then(touch)
@@ -192,12 +195,12 @@ internal fun PageDotsRow(dots: PageDots, modifier: Modifier, onLongPress: () -> 
             .glass(LocalGlass.current, CircleShape, colors.glassControl)
             .drawBehind {
                 val lit = FloatArray(dots.pages.size)
-                if (scrub.moving || !lightShown(lit, dots.pager, dots.pages)) {
+                if (scrub.moving || !lightShown(lit, dots.pager, contents)) {
                     // Under the finger: the span from it covers the pager's pages.
                     val at = scrub.at(dots.pager.at)
                     for (index in dots.paged.indices) light(lit, dots.pages.indexOf(dots.paged[index]), minOf(index + 1f, at + dots.span) - maxOf(index.toFloat(), at))
                 }
-                dots.beside?.let { lightShown(lit, it, dots.pages) }
+                dots.beside?.let { lightShown(lit, it, contents) }
                 val step = DOT_STEP.toPx()
                 val left = size.width / 2 - step * (lit.size - 1) / 2
                 for (index in lit.indices) drawCircle(lerp(off, on, lit[index]), DOT.toPx() / 2, Offset(left + step * index, size.height / 2))
@@ -206,15 +209,16 @@ internal fun PageDotsRow(dots: PageDots, modifier: Modifier, onLongPress: () -> 
 }
 
 /**
- * Lights in [lit] the dots of [pages] by how much of each is in [pager]'s view; false before its first layout. Read
- * off the pages as laid out, by key: a page's index moves when the set changes, before these dots know.
+ * Lights in [lit] the dots of the pages with [contents] by how much of each is in [pager]'s view; false before its first
+ * layout. Read off the pages as laid out, by key ([contentOf]): a page's index moves when the set changes, before these
+ * dots know.
  */
-private fun lightShown(lit: FloatArray, pager: PagerState, pages: List<ModemPage>): Boolean {
+private fun lightShown(lit: FloatArray, pager: PagerState, contents: List<ModemPage>): Boolean {
     val info = pager.layoutInfo
     if (info.pageSize <= 0 || info.visiblePagesInfo.isEmpty()) return false
     for (page in info.visiblePagesInfo) {
         val seen = minOf(page.offset + info.pageSize, info.viewportEndOffset) - maxOf(page.offset, info.viewportStartOffset)
-        light(lit, pages.indexOf(page.key as? ModemPage ?: continue), seen / info.pageSize.toFloat())
+        light(lit, contents.indexOf(page.key as? ModemPage ?: continue), seen / info.pageSize.toFloat())
     }
     return true
 }

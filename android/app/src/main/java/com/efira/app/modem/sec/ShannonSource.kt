@@ -234,7 +234,7 @@ class ShannonSource(
         private const val FIRST_ANSWER_MS = 3_000L
 
         /** modemd/efira-sdmd.c's VERSION; bumped whenever what it requests from the modem or returns changes. */
-        const val HELPER_VERSION = "57"
+        const val HELPER_VERSION = "60"
 
         /**
          * SIM slots a reading includes: those the phone lists, once it lists any. A slot without a SIM (card removed,

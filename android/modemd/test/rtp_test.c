@@ -41,31 +41,31 @@ static void feed(int sub, uint64_t us, const uint8_t *body, int n) {
     decode_locked(sub, 1, log, LOG_HEADER + n);
 }
 
-/* Feeds a v11 packet (v2–v22 layout): direction 0 received / 1 sent, RAT NR5G in the upper 5 bits, a [size]-byte
- * payload with 8 bytes logged. */
-static void packet_v11(int sub, uint64_t us, int sent, uint32_t ssrc, uint16_t seq, uint32_t ts, int codec, int media, int size) {
+/* Feeds a v11 packet (v2–v22 layout): direction 0 received / 1 sent, RAT NR5G in the upper 5 bits, a [payload] of so
+ * many bytes after the RTP header (12), of which 8 follow. */
+static void packet_v11(int sub, uint64_t us, int sent, uint32_t ssrc, uint16_t seq, uint32_t ts, int codec, int media, int payload) {
     uint8_t p[RTP_HEAD + 8] = { 11, (uint8_t)(sent | 3 << 3) };
     put16(p, 2, seq);
     put32(p, 4, ssrc);
     put32(p, 8, ts);
     p[12] = (uint8_t)codec;
     p[13] = (uint8_t)media;
-    put16(p, 14, (uint32_t)size);
-    put16(p, 16, 8);
+    put16(p, 14, (uint32_t)payload + 12);
+    put16(p, 16, (uint32_t)payload);
     memset(p + RTP_HEAD, 0x5A, 8);
     feed(sub, us, p, sizeof p);
 }
 
-/* Feeds a v20 audio packet: v11's head, then the audio part (marker, CMR, F, EVS FT mode, frame type, quality) and
- * 7 logged payload bytes. */
-static void packet_v20(int sub, uint64_t us, int sent, uint32_t ssrc, uint16_t seq, uint32_t ts, int codec, int io, int ft, int size) {
+/* Feeds a v20 audio packet: v11's head with the packet's [size] and the [logged] payload's, then the audio part (marker,
+ * CMR, F, EVS FT mode, frame type, quality) and 7 payload bytes. */
+static void packet_v20(int sub, uint64_t us, int sent, uint32_t ssrc, uint16_t seq, uint32_t ts, int codec, int io, int ft, int size, int logged) {
     uint8_t p[RTP_HEAD + 11 + 7] = { 20, (uint8_t)(sent | 3 << 3) };
     put16(p, 2, seq);
     put32(p, 4, ssrc);
     put32(p, 8, ts);
     p[12] = (uint8_t)codec;
     put16(p, 14, (uint32_t)size);
-    put16(p, 16, 7);
+    put16(p, 16, (uint32_t)logged);
     uint8_t *a = p + RTP_HEAD;
     a[0] = 0; a[1] = 0xFF; a[2] = 0;
     if (codec == 7) { a[3] = (uint8_t)io; a[4] = (uint8_t)ft; a[5] = 1; } else { a[3] = (uint8_t)ft; a[4] = 1; }
@@ -87,15 +87,15 @@ static void event(int sub, int id, const uint8_t *payload, int n) {
     event_from(0, e, at + 11 + n);
 }
 
-/* Feeds a v1 packet: direction, SSRC, sequence number, timestamp, payload type, size. */
-static void packet_v1(int sub, uint64_t us, int sent, uint32_t ssrc, uint16_t seq, uint32_t ts, int pt, int size) {
+/* Feeds a v1 packet: direction, SSRC, sequence number, timestamp, payload type, payload bytes. */
+static void packet_v1(int sub, uint64_t us, int sent, uint32_t ssrc, uint16_t seq, uint32_t ts, int pt, int payload) {
     uint8_t p[RTP_HEAD_V1] = { 1, (uint8_t)sent };
     put32(p, 2, ssrc);
     put16(p, 6, seq);
     put32(p, 8, ts);
     p[12] = (uint8_t)pt;
-    put16(p, 13, (uint32_t)size);
-    put16(p, 15, 0);
+    put16(p, 13, (uint32_t)payload + 12);
+    put16(p, 15, (uint32_t)payload);
     feed(sub, us, p, sizeof p);
 }
 
@@ -120,6 +120,18 @@ static void check(const char *what, const char *key, const char *wanted) {
 }
 
 static void stats(int sub) { test_ms += 1000; write_stats(out, sizeof out, sub); }
+
+/* A second of a new v20 stream on SIM 2, every packet with the same frame type and sizes: [wanted] is the payload's. */
+static void sized(const char *what, int sent, int codec, int ft, int size, int logged, int wanted) {
+    static uint32_t ssrc = 0x5000;
+    static uint64_t from = 90000000000ull;
+    char said[160];
+    ssrc++; from += 1000000;
+    for (int i = 0; i < 50; i++) packet_v20(2, from + (uint64_t)i * 20000, sent, ssrc, (uint16_t)i, 320u * (uint32_t)i, codec, 0, ft, size, logged);
+    stats(2);
+    snprintf(said, sizeof said, "[1000,50,%d,0,%d,-1,0.00,16000,50,0,null,null,%u]", 50 * wanted, wanted, ssrc);
+    check(what, sent ? "rtp_up" : "rtp_down", said);
+}
 
 /* RFC 3550 jitter over transit differences in µs: the expected value for the stream below. */
 static double jitter_of(const double *d, int n) {
@@ -201,14 +213,14 @@ int main(void) {
     /* EVS on SIM 2, v20: frame types give the rate, the EVS_PARAMS event the bandwidth (SWB). Before the event the
      * name has no bandwidth; silence (SID, no data) keeps the speech rate; AMR-WB IO frames are named as such. */
     const uint64_t t1 = t0 + 20000000;
-    for (int i = 0; i < 5; i++) packet_v20(2, t1 + (uint64_t)i * 20000, 0, 0xE5, (uint16_t)i, 320u * (uint32_t)i, 7, 0, 4, 45);
-    packet_v20(2, t1, 1, 0xE6, 1, 0, 7, 0, 12, 18);
+    for (int i = 0; i < 5; i++) packet_v20(2, t1 + (uint64_t)i * 20000, 0, 0xE5, (uint16_t)i, 320u * (uint32_t)i, 7, 0, 4, 45, 33);
+    packet_v20(2, t1, 1, 0xE6, 1, 0, 7, 0, 12, 18, 6);
     stats(2);
     check("EVS before its event", "speech", "[\"EVS 13.2\",\"EVS\"]");
     const uint8_t params[11] = { 1, 0, 0, 0, 2, 2, 1, 6, 0, 0, 0 };
     event(2, 2883, params, sizeof params);
-    for (int i = 5; i < 10; i++) packet_v20(2, t1 + (uint64_t)i * 20000, 0, 0xE5, (uint16_t)i, 320u * (uint32_t)i, 7, 0, i < 8 ? 6 : 12, 73);
-    packet_v20(2, t1 + 20000, 1, 0xE6, 2, 320, 7, 1, 2, 44);
+    for (int i = 5; i < 10; i++) packet_v20(2, t1 + (uint64_t)i * 20000, 0, 0xE5, (uint16_t)i, 320u * (uint32_t)i, 7, 0, i < 8 ? 6 : 12, i < 8 ? 73 : 18, i < 8 ? 61 : 6);
+    packet_v20(2, t1 + 20000, 1, 0xE6, 2, 320, 7, 1, 2, 44, 32);
     stats(2);
     check("EVS-SWB", "speech", "[\"EVS-SWB 24.4\",\"EVS IO 12.65\"]");
     /* Nothing on SIM 1. */
@@ -220,8 +232,8 @@ int main(void) {
     check("after the EVS call", "speech", "none");
     const uint8_t init[4] = { 0, 0, 4, 30 };
     event(2, 2141, init, sizeof init);
-    for (int i = 0; i < 3; i++) packet_v20(2, t1 + 9000000 + (uint64_t)i * 20000, 0, 0xE7, (uint16_t)i, 320u * (uint32_t)i, 7, 0, 3, 25);
-    for (int i = 0; i < 3; i++) packet_v20(2, t1 + 9000000 + (uint64_t)i * 20000, 1, 0xE8, (uint16_t)i, 320u * (uint32_t)i, 1, 0, 2, 33);
+    for (int i = 0; i < 3; i++) packet_v20(2, t1 + 9000000 + (uint64_t)i * 20000, 0, 0xE7, (uint16_t)i, 320u * (uint32_t)i, 7, 0, 3, 36, 24);
+    for (int i = 0; i < 3; i++) packet_v20(2, t1 + 9000000 + (uint64_t)i * 20000, 1, 0xE8, (uint16_t)i, 320u * (uint32_t)i, 1, 0, 2, 45, 33);
     stats(2);
     check("the next call", "speech", "[\"EVS-WB 9.6\",\"AMR-WB 12.65\"]");
     kept = &raw_ring[k][(raw_count[k] - 1) % RAW_KEEP];
@@ -233,5 +245,21 @@ int main(void) {
     feed(1, t0, odd, sizeof odd);
     stats(1);
     check("v23", "rtp_logs", "[133,1,23]");
+
+    /* The payload's size: the packet's without the RTP header. */
+    stats(2);
+    sized("AMR-WB 23.85", 0, 1, 8, 73, 61, 61);
+    sized("AMR-WB SID", 1, 1, 9, 19, 7, 7);
+    sized("EVS 96", 0, 7, 10, 252, 240, 240);
+    sized("a payload cut in the log", 0, 1, 8, 73, 20, 61);
+    sized("one size in both fields", 0, 1, 8, 61, 61, 61);
+    sized("less than a header", 0, 1, 9, 5, 0, 0);
+    /* EVS 128: a received packet's size is only its low byte (332 as 76). Header-full adds a byte or two. */
+    sized("EVS 128 sent", 1, 7, 11, 332, 320, 320);
+    sized("EVS 128 received", 0, 7, 11, 76, 64, 320);
+    sized("EVS 128 received, header-full", 0, 7, 11, 78, 66, 322);
+    sized("EVS 128 received, its payload's size whole", 0, 7, 11, 76, 320, 320);
+    sized("EVS SID received", 0, 7, 12, 18, 6, 6);
+    sized("EVS 24.4 received", 0, 7, 6, 73, 61, 61);
     return failed;
 }

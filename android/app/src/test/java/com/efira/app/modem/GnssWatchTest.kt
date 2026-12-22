@@ -1,7 +1,6 @@
 package com.efira.app.modem
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -17,11 +16,9 @@ class GnssWatchTest {
     }
 
     @Test
-    fun distanceAndClock() {
+    fun distance() {
         // Kyiv – Lviv, about 470 km.
         val metres = GnssWatch.distance(50.4501, 30.5234, 49.8397, 24.0297)
         assertTrue(metres in 465_000.0..475_000.0)
-        assertFalse(GnssWatch.clockOff(2))
-        assertTrue(GnssWatch.clockOff(-120))
     }
 }

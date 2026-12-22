@@ -125,39 +125,66 @@ data class ForcingPreset(
         if (cells?.isEmpty() == true) cellsCommand(state)?.let { return it }
         if (nrCells?.isEmpty() == true) nrCellsCommand(state)?.let { return it }
         if (!every) strayLock(state, technologies)?.let { return it }
+        if (state.lockOnRestart) {
+            val lteLock = cellsCommand(state).takeIf { it is ForcingCommand.LockCells && Rat.LTE in technologies }
+            // The modem takes no network while a cell lock waits for its restart: the network first.
+            if (lteLock != null || nrCellsCommand(state) is ForcingCommand.LockNrCell) plmnCommand(state)?.let { return it }
+            // A Shannon LTE lock rewrites the band choice and leaves LTE alone: bands set before it would be set twice.
+            if (lteLock != null) return lteLock
+        }
         // Shannon holds an NR SA lock through its band choice: NR only, the lock's band (otherwise it reports other
         // bands in a connection and is handed over). With the template's NR cell locked, a list narrowed to that band
         // or emptied, and NR only, come from the lock; restoring them would release the cell.
         val lockBand = if (every) null else heldNrBand(state)
         fun lockMade(family: BandFamily, wanted: Set<Int>): Boolean =
             lockBand != null && state.allowed(family).let { it.isEmpty() || it == setOf(lockBand) && lockBand in wanted }
+        val bands = LinkedHashMap<BandFamily, Set<Int>>()
         for (family in state.families.sortedBy { BAND_ORDER.indexOf(it) }) {
             if (every) {
                 if (bandsFor(family)?.isEmpty() == true) continue
             } else if (!relevant(family, technologies)) continue
             val hardware = state.hardware[family].orEmpty()
             val wanted = bandsFor(family)?.intersect(hardware)?.takeIf { it.isNotEmpty() } ?: state.open(family)
-            if (wanted.isNotEmpty() && state.allowed(family) != wanted && !lockMade(family, wanted)) return ForcingCommand.Bands(family, wanted)
+            if (wanted.isNotEmpty() && state.allowed(family) != wanted && !lockMade(family, wanted)) bands[family] = wanted
         }
-        if (Rat.NR in technologies && state.nrModeSettable) {
+        val mode = if (Rat.NR in technologies && state.nrModeSettable) {
             val wanted = nrMode ?: NrMode.BOTH
             // Without a mode in the template, keep the modem's own (a phone may hold a SIM to NSA itself).
             val off = if (nrMode == null) state.modeForced && state.nrMode != NrMode.BOTH else state.nrMode != wanted || state.nrModeText != null
-            if (off) return ForcingCommand.Mode(wanted)
+            wanted.takeIf { off }
+        } else {
+            null
         }
+        val held = state.technologies intersect state.available
+        val technologiesOff = held != technologies && !(lockBand != null && held == setOf(Rat.NR) && Rat.NR in technologies)
+        val choice = bands.size + (if (mode != null) 1 else 0) + (if (technologiesOff) 1 else 0)
+        if (state.choiceAtOnce && !every && lockBand == null && choice > 0) {
+            // Each of them alone has the modem look for a network anew. The network with them, unless a cell lock follows.
+            val network = if (cellsCommand(state) == null && nrCellsCommand(state) == null) plmnCommand(state) as? ForcingCommand.LockPlmn else null
+            if (choice > 1 || network != null) {
+                if (usage != null && state.usage != null && state.usage != usage) return ForcingCommand.Usage(usage)
+                return ForcingCommand.Choice(technologies, bands, mode, network)
+            }
+        }
+        bands.entries.firstOrNull()?.let { (family, wanted) -> return ForcingCommand.Bands(family, wanted) }
+        if (mode != null) return ForcingCommand.Mode(mode)
         // Usage before technologies: a voice-centric phone limited to NR SA without voice would leave 5G before it
         // becomes data-centric. After bands and mode, since it may drop service for a few seconds (Shannon reattaches).
         if (usage != null && state.usage != null && state.usage != usage) return ForcingCommand.Usage(usage)
-        val held = state.technologies intersect state.available
-        if (held != technologies && !(lockBand != null && held == setOf(Rat.NR) && Rat.NR in technologies)) return ForcingCommand.Technologies(technologies)
+        if (technologiesOff) return ForcingCommand.Technologies(technologies)
         // Cells after the rest (locking to a cell not heard also drops service). A Shannon LTE lock rewrites the band
         // choice, which is then set again. NR cell after LTE.
         cellsCommand(state)?.let { return it }
         nrCellsCommand(state)?.let { return it }
         // Network last: locked to one that refuses the SIM, the phone has only limited service.
-        if (plmn != null && !plmn.manual) return ForcingCommand.ReleasePlmn.takeIf { state.plmn?.manual == true }
-        if (plmn != null && state.plmn?.holds(plmn) != true) return ForcingCommand.LockPlmn(plmn.mcc, plmn.mnc, plmn.mncDigits)
-        return null
+        return plmnCommand(state)
+    }
+
+    /** The network command [state] still needs for [plmn]; null when none. */
+    private fun plmnCommand(state: Forcing): ForcingCommand? = when {
+        plmn == null -> null
+        !plmn.manual -> ForcingCommand.ReleasePlmn.takeIf { state.plmn?.manual == true }
+        else -> ForcingCommand.LockPlmn(plmn.mcc, plmn.mnc, plmn.mncDigits).takeIf { state.plmn?.holds(plmn) != true }
     }
 
     /**
@@ -180,23 +207,57 @@ data class ForcingPreset(
      * Applies the template from [start], one change at a time through [force], each computed from the modem's answer
      * to the previous one; [onStep] is called before each is sent. Stops at the first failure, or when a change is
      * answered with the same state (not taken); earlier changes are then rolled back to [start] ([PresetResult.undone]
-     * when that succeeded).
+     * when that succeeded). [settle] ends the changes, however they went, where [force] left a modem restart to it; true
+     * when it restarted the modem.
      */
-    suspend fun applyFrom(start: Forcing, force: suspend (ForcingCommand) -> ForcingResult, onStep: (ForcingCommand) -> Unit = {}): PresetResult {
+    suspend fun applyFrom(start: Forcing, force: suspend (ForcingCommand) -> ForcingResult, settle: (suspend () -> Boolean)? = null, onStep: (ForcingCommand) -> Unit = {}): PresetResult {
+        var restarted = false
+        val result = try {
+            changeFrom(start, force, onStep)
+        } finally {
+            // A page closed midway must not leave the locks waiting.
+            if (settle != null) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { restarted = settle() }
+        }
+        return if (restarted) PresetResult(result.state?.copy(lockPending = false), result.error, result.note, result.undone, result.changes) else result
+    }
+
+    private suspend fun changeFrom(start: Forcing, force: suspend (ForcingCommand) -> ForcingResult, onStep: (ForcingCommand) -> Unit): PresetResult {
         missing(start)?.let { return PresetResult(start, it.ifEmpty { "nothing to hold" }, null) }
         val done = steps(start, force, onStep)
         if (done.error == null || done.changes == 0) return done
+        // A GSM or 3G lock released on the way comes back last, over the choice its release restored: over the narrowed
+        // one of [start], its next release would leave the SIM on that technology alone.
+        val base = done.freed ?: start
         // Nothing was forced before: clear all, which also returns the NR mode to the modem (on Shannon, a mode set by
         // name stays user-set and is reported as manual on the other SIM too).
         val now = done.state ?: start
-        val back = if (!start.any) {
+        val back = if (!base.any) {
             onStep(ForcingCommand.ClearAll(now))
             val result = force(ForcingCommand.ClearAll(now))
             PresetResult(result.state, result.error, result.note)
         } else {
-            of(start, exact = true).steps(now, force, onStep, every = true)
+            of(base, exact = true).steps(now, force, onStep, every = true)
         }
-        return PresetResult(back.state ?: done.state, done.error, done.note, undone = back.error == null)
+        var state = back.state ?: done.state
+        var failed = back.error != null
+        if (!failed && done.freed != null) for (lock in olderLocks(start)) {
+            onStep(lock)
+            val result = force(lock)
+            state = result.state ?: state
+            failed = failed || result.error != null || result.state?.cells(lock.rat).isNullOrEmpty()
+        }
+        return PresetResult(state, done.error, done.note, undone = !failed)
+    }
+
+    /** The commands that set the GSM and 3G locks [state] holds. */
+    private fun olderLocks(state: Forcing): List<ForcingCommand.LockCellOf> = listOf(Rat.WCDMA, Rat.GSM).mapNotNull { rat ->
+        val held = state.cells(rat).orEmpty()
+        val first = held.firstOrNull() ?: return@mapNotNull null
+        val gsm = state.allowed(BandFamily.GSM)
+        ForcingCommand.LockCellOf(
+            rat, first.earfcn, first.pci.takeIf { it >= 0 }, pcs1900 = rat == Rat.GSM && first.earfcn in 512..810 && 1900 in gsm && 1800 !in gsm,
+            more = held.drop(1).map { it.earfcn }, stay = rat == Rat.WCDMA && state.wcdmaStay == true,
+        )
     }
 
     private suspend fun steps(start: Forcing, force: suspend (ForcingCommand) -> ForcingResult, onStep: (ForcingCommand) -> Unit, every: Boolean = false): PresetResult {
@@ -204,9 +265,10 @@ data class ForcingPreset(
         var last: ForcingCommand? = null
         var note: String? = null
         var changes = 0
+        var freed: Forcing? = null
         repeat(MAX_STEPS) {
             val next = next(state, every) ?: return PresetResult(state, null, note, changes = changes)
-            if (next == last) return PresetResult(state, next.describe(), note, changes = changes)
+            if (next == last) return PresetResult(state, next.describe(), note, changes = changes, freed = freed)
             onStep(next)
             val result = force(next)
             result.note?.let { note = it }
@@ -215,19 +277,23 @@ data class ForcingPreset(
             // limited service is intended, so it is neither undone nor reported.
             val refusedButHeld = next is ForcingCommand.LockPlmn && result.error != null &&
                 now?.plmn?.let { it.manual && it.mcc == next.mcc && it.mnc == next.mnc } == true
-            if (now == null || result.error != null && !refusedButHeld) return PresetResult(now ?: state, result.error ?: "no answer", note, changes = changes + (if (now != null && now != state) 1 else 0))
+            if (now == null || result.error != null && !refusedButHeld) {
+                return PresetResult(now ?: state, result.error ?: "no answer", note, changes = changes + (if (now != null && now != state) 1 else 0), freed = freed)
+            }
             if (now != state) changes++
+            if (next is ForcingCommand.ReleaseCellOf) freed = now
             state = now
             last = next
         }
-        return PresetResult(state, next(state, every)?.describe(), note, changes = changes)
+        return PresetResult(state, next(state, every)?.describe(), note, changes = changes, freed = freed)
     }
 
     /**
      * Release of a cell lock [state] holds that the template leaves as it is ([cells] or [nrCells] null) but rules out:
-     * the lock's technology is not among [technologies], or its band not among the template's. A Shannon LTE lock writes
-     * "LTE, all bands" into the band choice, and LTE cannot be emptied under it. Before the bands, since a Shannon
-     * release puts back the band choice from before the lock. Null when there is none.
+     * the lock's technology is not among [technologies], or its band not among the template's; a GSM or 3G lock by its
+     * technology alone. A Shannon LTE lock writes "LTE, all bands" into the band choice, and LTE cannot be emptied under
+     * it. Before the bands, since a Shannon release puts back the band choice from before the lock. Null when there is
+     * none.
      */
     private fun strayLock(state: Forcing, technologies: Set<Rat>): ForcingCommand? {
         if (cells == null) state.lteCells?.firstOrNull()?.let { lock ->
@@ -240,6 +306,8 @@ data class ForcingPreset(
             val bands = bandsFor(BandFamily.NR_SA)?.takeIf { it.isNotEmpty() }
             if (Rat.NR !in technologies || band != null && bands != null && band !in bands) return ForcingCommand.ReleaseNrCell
         }
+        // Templates name no GSM or 3G lock; one stays only while its technology does.
+        for (rat in listOf(Rat.WCDMA, Rat.GSM)) if (!state.cells(rat).isNullOrEmpty() && rat !in technologies) return ForcingCommand.ReleaseCellOf(rat)
         return null
     }
 
@@ -363,9 +431,12 @@ data class ForcingPreset(
 
 /**
  * Result of applying a template: modem state, error, note from the access path. [undone]: it failed part way and its
- * changes were rolled back. [changes]: how many changes the modem took.
+ * changes were rolled back. [changes]: how many changes the modem took. [freed]: the state right after the template let
+ * go of a GSM or 3G lock; null when it did not.
  */
-class PresetResult(val state: Forcing?, val error: String?, val note: String?, val undone: Boolean = false, internal val changes: Int = 0)
+class PresetResult(
+    val state: Forcing?, val error: String?, val note: String?, val undone: Boolean = false, internal val changes: Int = 0, internal val freed: Forcing? = null,
+)
 
 /** Forcing templates saved on the phone, shared by both SIMs; [STARTERS] until the list is first edited. */
 class ForcingPresets private constructor(context: Context) {

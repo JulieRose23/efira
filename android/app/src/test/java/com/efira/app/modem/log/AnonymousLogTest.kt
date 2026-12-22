@@ -449,6 +449,9 @@ class AnonymousLogTest {
         val back = DiagStats.parse(JSONObject(parsed.toJson().toString()))
         assertEquals(parsed, back)
         assertEquals(3.6, back.nr.single().ulMacMbps!!, 1e-9)
+        val partial = DiagStats.parse(JSONObject(stats).put("lte_ul_part", true))
+        assertTrue(partial.lteUpPartial)
+        assertEquals(partial, DiagStats.parse(JSONObject(partial.toJson().toString())))
     }
 
     /** Fields reach anonymous logs only by hand (AnonymousLog.cell, DiagStatsJson): note each new one here. */
@@ -458,23 +461,26 @@ class AnonymousLogTest {
         assertEquals("arfcn band bandwidthKhz beam cellId cqi csiRsrp csiRsrq csiSinr mcc mnc pci rat role rsrp rsrq rssi sinr sinrReported tac timingAdvance timingAdvanceUs", fields(RadioCell::class.java))
         assertEquals("carrier carriers cells diag egprs limited mode packet slot subscriptionId", fields(SimRadio::class.java))
         assertEquals(
-            "callLink carriers cdma debug esmBearer evdo gprs gsm lteDownCounted lteDownModsCounted lteLayers lteNeighbours lteRrcState lteTimingAdvance lteUpCounted lteUpModsCounted nas nbiot nr nrDownByCarrier nrLayers nrNeighbours nrPrachPower nrRatesByCarrier nrRrcState nrTimingAdvance nrUnnamed nrUpByCarrier ratesMeasured rtpDown rtpLoss rtpUp speech subscriptions vocoder wcdma windowMs",
+            "callLink carriers cdma debug drx esmBearer evdo gprs gsm lteDownCounted lteDownModsCounted lteLayers lteNeighbours lteRrcState lteTimingAdvance lteUpCounted lteUpModsCounted lteUpPartial nas nbiot nr nrDownByCarrier nrLayers nrModem nrNeighbours nrPrachPower nrRatesByCarrier nrRrcState nrTimingAdvance nrUnnamed nrUpByCarrier ratesMeasured rtpDown rtpLoss rtpUp speech subscriptions totals vocoder wcdma windowMs",
             fields(DiagStats::class.java),
         )
         // lteRrcState (LTE RRC state text, Shannon 0x02:0x51) identifies nothing: written as is ("lte_rrc").
         // RTP loss, vocoder headers, non-identifying NAS states and the LTE ESM bearer context carry no SSRC/VSID/TMSI/GUTI.
         assertEquals("codec frames lost totalLost totalPkts type", fields(com.efira.app.modem.qc.DiagRtpLoss::class.java))
-        assertEquals("dir dropCnt drops frameHdr frames mediaId netId rate umtsBfi umtsFrames", fields(com.efira.app.modem.qc.DiagVocoder::class.java))
+        assertEquals("frameHdr frames mediaId rate umtsBfi umtsFrames", fields(com.efira.app.modem.qc.DiagVocoder::class.java))
         assertEquals("cmDom cmSrv emm emmSub", fields(com.efira.app.modem.qc.DiagNasState::class.java))
         assertEquals("bearerId contextType qci rbId state", fields(com.efira.app.modem.qc.DiagEsmBearer::class.java))
-        // callLink (RTCP round trip and RoHC rates of a call, efira-71; the RAT of its RTP, efira-81) identifies nothing:
+        // callLink (RTCP round trip and RoHC rates of a call, efira-71; the RAT of its RTP, efira-81; who called) identifies nothing:
         // written as is.
-        assertEquals("access rohcDown rohcUp roundTripMs", fields(com.efira.app.modem.CallLink::class.java))
+        assertEquals("access outgoing rohcDown rohcUp roundTripMs", fields(com.efira.app.modem.CallLink::class.java))
         // nrPrachPower (last preamble power, Qualcomm B884) identifies nothing: written as is.
+        // nrModem (NR from a modem beside the chip's, efira-134) serves only to find the leg in a raw round: not written.
         // subscriptions (helper logs by subscription and log code, efira-70) identify nothing: written as is.
         // nrUpByCarrier (Shannon uplink by carrier, helper v31) only says how the modem counted: written as is.
+        // lteUpPartial (LTE uplink counted without its blocks, raw Qualcomm logs) likewise: written as is ("lte_ul_part").
         // ratesMeasured (false where a text screen gives no rates: Samsung's service mode) only says whether the
-        // source counts rates: written as is.
+        // source counts rates: written as is. totals (rates and transmit powers of a technology from such a source)
+        // identify nothing: written as is.
         // nrUnnamed (Shannon: MAC rates of cells no record names) serves only with the SCG's RRC, which the copy zeroes:
         // not written.
         // lteDownCounted, lteDownModsCounted, lteUpCounted, lteUpModsCounted (Shannon: was the LTE scheduler read) are
@@ -517,7 +523,7 @@ class AnonymousLogTest {
         // bwp (a BWP id, 0–4) is written; bwps is not: the BWPs are derived again from the RRC, which the copy keeps
         // (RrcMask).
         assertEquals(
-            "arfcn band bandwidthMhz beamSinr bler bwp bwps cc cqi csiPorts csiRsrp csiSinr csiSinrRx dlArfcn dlGrants dlMacMbps dlPhyMbps heldDlTpPrb heldUlTpPrb layers maxLayers mbps mcs mods modulation pcell pci pscell rbs ri " +
+            "arfcn band bandwidthMhz beamSinr bler bwp bwps cc cqi csiPorts csiRsrp csiSinr csiSinrRx dciFormats dciLevels dlArfcn dlGrants dlMacMbps dlPhyMbps heldDlTpPrb heldUlTpPrb layers maxLayers mbps mcs mods modulation pcell pci pscell rbs ri " +
                 "rsrp rsrpRx rsrq rssi rssiRx rxAntennas scg scsKhz sinr sinrRx ssb transportBlocks ulArfcn ulBler ulConfigured ulGrants ulHeadroom ulLayers ulMacMbps ulMaxPower ulMbps ulMcs ulMods ulModulation " +
                 "ulPhyMbps ulPower ulPowerLimit ulPucch ulRbs ulSrs ulTxMode",
             fields(DiagNrCarrier::class.java),

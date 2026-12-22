@@ -4,10 +4,11 @@
  *
  *   efira-sdmd -uid <app uid> [-name <abstract socket name>]
  *
- * The modem's diagnostic monitor (DM) speaks Samsung's SDM framing over /dev/umts_dm0: 0x7F, two lengths, a stamp, the
- * direction (0xA0 to the modem, 0xA1 from it), a group (high three bits: the radio, i.e. the SIM, from 1; low five:
- * the group), a command, a timestamp, the payload, 0x7E. The vendor's DM daemon (dmd, init service "DM-daemon") keeps
- * the port open; this helper stops it while reading and restarts it on exit.
+ * The modem's diagnostic monitor (DM) speaks Samsung's SDM framing over /dev/umts_dm0 (/dev/nr_dm0 where a phone has only
+ * that, DM_PORTS): 0x7F, two lengths, a stamp, the direction (0xA0 to the modem, 0xA1 from it), a group (high three
+ * bits: the radio, i.e. the SIM, from 1; low five: the group), a command, a timestamp, the payload, 0x7E. The vendor's
+ * DM daemon (dmd, init service "DM-daemon") keeps the port open; this helper stops it while reading and restarts it on
+ * exit.
  *
  * The helper decodes nothing. It starts a DM session, selects the items the app reads, and keeps what comes: the last
  * packet of every periodic item (by radio, group and command) and, in a ring, the signalling (LTE and NR RRC and NAS)
@@ -55,13 +56,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "57"
-#define DM_PORT "/dev/umts_dm0"
+#define VERSION "60"
 #define DMD_SERVICE "DM-daemon"
 #define IDLE_MS 20000
 #define RING 256
@@ -74,6 +75,7 @@
 #define STREAM_IDLE_MS 20000
 #define MENU_WAIT_MS 4000
 #define MENU_QUIET_MS 40
+#define DM_ERROR_MS 100
 
 static int dm = -1;
 static struct sip_cap sip_cap;
@@ -222,6 +224,18 @@ static void stop_session(void) {
 
 /* ── The vendor's DM daemon ───────────────────────────────────────────── */
 
+/* The DM port by the kernel's name for the modem's link, in the order tried. nr_dm0 is not checked on a phone. */
+static const char *const DM_PORTS[] = { "/dev/umts_dm0", "/dev/nr_dm0" };
+#define DM_PORTS_N ((int)(sizeof DM_PORTS / sizeof DM_PORTS[0]))
+static const char *dm_port;
+
+/* The first of [paths] that is a character device; NULL when none is. */
+static const char *first_port(const char *const *paths, int count) {
+    struct stat st;
+    for (int i = 0; i < count; i++) if (stat(paths[i], &st) == 0 && S_ISCHR(st.st_mode)) return paths[i];
+    return NULL;
+}
+
 static int dmd_running(void) {
     char value[PROP_VALUE_MAX] = "";
     __system_property_get("init.svc." DMD_SERVICE, value);
@@ -256,7 +270,7 @@ static int port_held(void) {
             ssize_t n = readlink(link, target, sizeof target - 1);
             if (n <= 0) continue;
             target[n] = 0;
-            if (!strcmp(target, DM_PORT)) { held = 1; break; }
+            if (!strcmp(target, dm_port)) { held = 1; break; }
         }
         closedir(fds);
     }
@@ -285,23 +299,30 @@ static uint32_t packet_tick;
  * The modem clock against ours: the packet that arrived least after its tick says (the tick counts 32768 a second and
  * wraps every 36.4 h). At a session's start the modem hands over what it kept, minutes or hours of it at once, and
  * answers with its state, which is live; that answer then holds the least lag. A reading older than CLOCK_FRESH_MS
- * gives way to a packet on time within CLOCK_LIVE_MS, so the clock follows drift; a lag past CLOCK_RESTART_MS means the
- * modem restarted. Handed to the app with the signalling, which times what was kept by it.
+ * gives way to a packet on time within CLOCK_LIVE_MS, so the clock follows drift. A restarted modem counts from zero
+ * again and its packets lag like kept ones, but by a count shorter than the time since the last packet on time: it began
+ * after that one. A lag past CLOCK_OLD_MS is no kept packet's either. Handed to the app with the signalling, which
+ * times what was kept by it.
  */
 #define CLOCK_FRESH_MS 10000
 #define CLOCK_LIVE_MS 500
-#define CLOCK_RESTART_MS (12LL * 3600 * 1000)
+#define CLOCK_LATE_MS 1000
+#define CLOCK_OLD_MS (12LL * 3600 * 1000)
 static int64_t clock_at;
 static uint32_t clock_tick;
 static int clock_set;
+static int64_t clock_live;               /* when a packet last came on time */
 
 static void clock_seen(uint32_t tick) {
     if (tick == 0) return;
     int64_t now = now_ms();
     if (clock_set) {
         int64_t lag = now - clock_at - (int64_t)(int32_t)(tick - clock_tick) * 1000 / 32768;
-        if (lag > 0 && lag < CLOCK_RESTART_MS && !(now - clock_at > CLOCK_FRESH_MS && lag < CLOCK_LIVE_MS)) return;
+        int restarted = (lag > CLOCK_LATE_MS || lag < -CLOCK_LATE_MS) && now - (int64_t)tick * 1000 / 32768 > clock_live;
+        if (lag < CLOCK_LATE_MS) clock_live = now;
+        if (!restarted && lag > 0 && lag < CLOCK_OLD_MS && !(now - clock_at > CLOCK_FRESH_MS && lag < CLOCK_LIVE_MS)) return;
     }
+    clock_live = now;
     clock_at = now;
     clock_tick = tick;
     clock_set = 1;
@@ -1353,10 +1374,12 @@ static void packet(const uint8_t *p, int n) {
     /* p: from 0x7F to 0x7E. Header: 0x7F, len1 (2), 0, len2 (2), stamp (2), direction, group, command, time (4). */
     if (n < 16 || p[8] != 0xa1) return;
     packet_tick = p[11] | (p[12] << 8) | (p[13] << 16) | ((uint32_t)p[14] << 24);
-    clock_seen(packet_tick);
     int radio = p[9] >> 5, group = p[9] & 0x1f, command = p[10];
     const uint8_t *body = p + 15;
     int len = n - 16;
+    /* An LTE RRC packet whose stated length is not its size holds bytes of something else, and a time as wrong. */
+    int torn = group == 0x02 && command == 0x52 && (len < 4 || 4 + (body[2] | (body[3] << 8)) != len);
+    if (!torn) clock_seen(packet_tick);
     if (group == 0x08 && command == 0x08) { menu_drawn(body, len); return; }
     if (group == 0) {
         if (command == 0x01 && len > 57 && icd_major == 0) {
@@ -1830,12 +1853,14 @@ static void on_signal(int sig) { (void)sig; quit = 1; }
 int main(int argc, char **argv) {
     long app_uid = -1;
     const char *name = "efira_sdm";
+    sip_cap_init(&sip_cap, sdm_on_sip);
     for (int i = 1; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "-uid")) app_uid = strtol(argv[i + 1], NULL, 10);
         else if (!strcmp(argv[i], "-name")) name = argv[i + 1];
     }
     if (app_uid < 0) { fprintf(stderr, "usage: %s -uid <app uid> [-name <socket>]\n", argv[0]); return 2; }
-    if (access(DM_PORT, F_OK) != 0) { fprintf(stderr, "no Shannon DM port (%s)\n", DM_PORT); return 3; }
+    dm_port = first_port(DM_PORTS, DM_PORTS_N);
+    if (!dm_port) { fprintf(stderr, "no Shannon DM port (%s, %s)\n", DM_PORTS[0], DM_PORTS[1]); return 3; }
 
     int server = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_un a;
@@ -1856,9 +1881,9 @@ int main(int argc, char **argv) {
 
     dmd_stop();
     for (int i = 0; i < 60 && port_held(); i++) usleep(50000);
-    dm = open(DM_PORT, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    dm = open(dm_port, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (dm < 0) {
-        fprintf(stderr, "open %s: %s\n", DM_PORT, strerror(errno));
+        fprintf(stderr, "open %s: %s\n", dm_port, strerror(errno));
         dmd_restore();
         return 5;
     }
@@ -1895,8 +1920,9 @@ int main(int argc, char **argv) {
         }
         if (ready < 0) { if (errno == EINTR) continue; break; }
         if (pf[0].revents & POLLIN) { read_dm(); last_data = mono; restarted = 0; }
-        if (xfrm_i >= 0 && (pf[xfrm_i].revents & (POLLIN | POLLERR))) sip_cap_on_xfrm(&sip_cap);
-        if (pkt_i >= 0 && (pf[pkt_i].revents & POLLIN)) sip_cap_on_pkt(&sip_cap);
+        /* A port in error (the modem restarts) has nothing to read and ends every poll() at once. */
+        else if (pf[0].revents) usleep(DM_ERROR_MS * 1000);
+        sip_cap_ready(&sip_cap, pkt_i >= 0 ? pf[pkt_i].revents : 0, xfrm_i >= 0 ? pf[xfrm_i].revents : 0);
         menu_poll(mono_ms());
         sched_turn(mono);
         if (stream_level && mono - stream_asked > STREAM_IDLE_MS) stream_set(0);   /* the app stopped asking */

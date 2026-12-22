@@ -213,6 +213,9 @@ internal object ServiceModeScreens {
     /** The SIM menu a move onto another display brings up (leading spaces as logged). */
     val S26_MENU = listOf("BASIC INFORMATION", " [1] SIM1 INFORMATION", " [2] SIM2 INFORMATION")
 
+    /** The SIM menu of an Exynos phone with two SIMs. */
+    val MENU_STACK = listOf("Select STACK", "[1] STACK 1", "[2] STACK 2")
+
     /** Snapdragon, 5G SA n41 with an SA CA SCell, PUSCH power. */
     val S_NR_SA_N41 = listOf(
         "DEBUG INFO : 0 0 12 191 520110",

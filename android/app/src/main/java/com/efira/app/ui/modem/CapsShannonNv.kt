@@ -1,5 +1,6 @@
 package com.efira.app.ui.modem
 
+import com.efira.app.modem.SearchWords
 import com.efira.app.ui.settings.Segmented
 import com.efira.app.ui.settings.Segment
 import androidx.compose.animation.AnimatedVisibility
@@ -352,7 +353,7 @@ private fun ColumnScope.NvSearch(modem: ModemMonitor, visible: Boolean, onOpen: 
     val all = names
     val wanted = query.trim()
     val found = remember(all, wanted) {
-        all.orEmpty().let { list -> if (wanted.isEmpty()) list else list.filter { it.contains(wanted, ignoreCase = true) } }
+        all.orEmpty().let { list -> if (wanted.isEmpty()) list else list.filter { SearchWords.inAny(wanted, it) } }
     }
     LazyColumn(Modifier.weight(1f, fill = false), contentPadding = PaddingValues(bottom = LocalCapsBottom.current)) {
         error?.let { item { Problem(it) } }

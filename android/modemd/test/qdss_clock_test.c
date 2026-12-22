@@ -3,7 +3,8 @@
  * modem's clock: logs sent late, a block of another base that returns, a burst ahead, a dense late flush, lasting steps
  * ahead and behind (with logs of the old base sent late before, during and after them), a window that starts on
  * another base (with and without the recorder's time, [0xEE], or the log's span, --span), stray first logs, a lasting
- * step or a returning block soon after a window's start, sparse signalling, two lead bases, [0xED] after a step. Checks
+ * step or a returning block soon after a window's start, sparse signalling, two lead bases, [0xED] after a step, a few
+ * bad stamps far ahead (after a late log, in a row, within a step). Checks
  * what reaches the readings (S), the signalling (L) and the LTE serving cell lines (C): nothing of an event lost, no
  * second outside the log's own time, no second's transport blocks piled. Runs the reader as a program on stdin. On the
  * computer, in android/modemd:
@@ -477,6 +478,64 @@ int main(int argc, char **argv) {
     run();
     check(messages(0xB0C0, T0 + 24000, T0 + 330000) == 150 && messages(0xB0C0, T0 + 24000, T0 + 30000) <= 3 && last_second() <= T0 + 330000,
           "sparse step -1 h to the end, recorder: messages at their own spacing");
+
+    /* A log 5 s late, then one with a bad stamp 2 days ahead, then the clock: the bad stamp is no return to the clock. */
+    begin();
+    blocks(T0, 20);
+    log_at(0xB0C0, B0C0, sizeof B0C0, T0 + 15000);
+    log_at(0xB0C0, B0C0, sizeof B0C0, T0 + 2 * DAY);
+    blocks(T0 + 20000, 20);
+    run();
+    check(first_second() == T0 + 1000 && last_second() == T0 + 39990 && seconds_even() && all_blocks() == 4000 &&
+          most_blocks() <= 101 && messages(0xB0C0, T0 + 19000, T0 + 21000) == 2,
+          "a late log, then a bad stamp 2 days ahead: readings in the log's time, both kept");
+
+    /* Two bad stamps in a row, 3 and 2 days ahead: the second is no return from the first. */
+    begin();
+    blocks(T0, 20);
+    log_at(0xB0C0, B0C0, sizeof B0C0, T0 + 3 * DAY);
+    log_at(0xB0C0, B0C0, sizeof B0C0, T0 + 2 * DAY);
+    blocks(T0 + 20000, 20);
+    run();
+    check(first_second() == T0 + 1000 && last_second() == T0 + 39990 && seconds_even() && all_blocks() == 4000 &&
+          most_blocks() <= 101 && messages(0xB0C0, T0 + 19000, T0 + 21000) == 2,
+          "two bad stamps in a row, 3 and 2 days ahead: readings in the log's time, both kept");
+
+    /* A log 5 s late, a bad stamp 5 min ahead, the clock: less than CLOCK_FOLLOW is no return either. */
+    begin();
+    blocks(T0, 20);
+    log_at(0xB0C0, B0C0, sizeof B0C0, T0 + 15000);
+    log_at(0xB0C0, B0C0, sizeof B0C0, T0 + 320000);
+    blocks(T0 + 20000, 20);
+    run();
+    check(last_second() == T0 + 39990 && seconds_even() && all_blocks() == 4000 && most_blocks() <= 101,
+          "a late log, then a bad stamp 5 min ahead: readings in the log's time");
+
+    /* The clock 1 day behind for good; 2 s into it bad stamps 2 days ahead, half a day and 9 days behind the clock: the
+     * step goes on, no block of it piled or left out. */
+    begin();
+    blocks(T0, 25);
+    blocks(T0 + 25000 - DAY, 2);
+    log_at(0xB0C0, B0C0, sizeof B0C0, T0 + 2 * DAY);
+    blocks(T0 + 27000 - DAY, 1);
+    log_at(0xB0C0, B0C0, sizeof B0C0, T0 - DAY / 2);
+    blocks(T0 + 28000 - DAY, 1);
+    log_at(0xB0C0, B0C0, sizeof B0C0, T0 - 9 * DAY);
+    blocks(T0 + 29000 - DAY, 26);
+    run();
+    check(seconds_even() && last_second() >= T0 + 54000 && last_second() <= T0 + 56000 && all_blocks() == 5500 &&
+          most_blocks() <= 101 && messages(0xB0C0, T0 + 25000, T0 + 31000) == 3,
+          "step -1 d with bad stamps in it: goes on from the clock, no block lost");
+
+    /* A log 5 s late just before the clock steps 2 days ahead for good: a step, not a gap of 2 days. */
+    begin();
+    blocks(T0, 25);
+    log_at(0xB0C0, B0C0, sizeof B0C0, T0 + 20000);
+    blocks(T0 + 25000 + 2 * DAY, 30);
+    run();
+    check(seconds_even() && last_second() >= T0 + 54000 && last_second() <= T0 + 56000 && all_blocks() == 5500 &&
+          most_blocks() <= 101 && messages(0xB0C0, T0 + 24000, T0 + 26000) == 1,
+          "a late log, then a step +2 d for good: readings go on from the clock");
 
     printf("%s\n", failures ? "FAILED" : "all passed");
     free(bytes);

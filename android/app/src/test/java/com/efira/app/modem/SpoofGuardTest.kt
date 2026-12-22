@@ -24,12 +24,13 @@ class SpoofGuardTest {
     private fun net(at: LatLon, accuracy: Double = 30.0): Boolean = guard.network(Fix(at.lat, at.lon, accuracy, now))
 
     /** Feeds [seconds] fixes, one per second, at [place]; returns how many were accepted. */
-    private fun run(seconds: Int, hear: String? = "255", station: LatLon? = null, stations: List<Station> = emptyList(), cell: String? = null, network: ((Int) -> LatLon)? = null, place: (Int) -> LatLon): Int {
+    private fun run(seconds: Int, hear: String? = "255", station: LatLon? = null, stations: List<Station> = emptyList(), cell: String? = null, network: ((Int) -> LatLon)? = null, time: ((Int) -> SkyClock.Gap?)? = null, place: (Int) -> LatLon): Int {
         var taken = 0
         for (i in 0 until seconds) {
             guard.heard(setOfNotNull(hear), setOfNotNull(cell), now)
             guard.served(stations + listOfNotNull(station?.let { Station("${it.lat} ${it.lon}", it.lat, it.lon, 40_000.0, 40_000.0) }), now)
             if (network != null && i % 20 == 0) net(network(i))
+            if (time != null) guard.timed(time(i), now)
             if (sky(off(place(i), (i % 3).toDouble()))) taken++
             now += 1_000
         }
@@ -524,5 +525,109 @@ class SpoofGuardTest {
         assertTrue(NetworkReach.beyond("425", 30.1219, 31.4056))
         assertTrue(NetworkReach.beyond("255", 55.5961, 37.2675))
         assertTrue(NetworkReach.beyond("415", 41.2753, 28.7519))
+    }
+
+    // ── The satellites' time ──
+
+    private fun gap(seconds: Double, exact: Boolean = true) = SkyClock.Gap((seconds * 1000).toLong(), exact)
+    private val right = { _: Int -> gap(-0.4) }
+
+    @Test
+    fun falseTimeWithNothingElseToAsk() {
+        // Started while spoofed two kilometres off: no network location, no stations; only the time is an hour and a bit off.
+        run(5, hear = null, time = right) { kyiv }
+        now += 600_000
+        guard.begin(now)
+        assertEquals(0, run(30, hear = null, time = { gap(-4_123.0) }) { off(kyiv, 2_000.0) })
+        assertEquals(setOf(SpoofGuard.Sign.CLOCK), guard.spoofing.value!!.signs)
+        assertTrue(said.last(), "its time -4123 s off" in said.last())
+        // Never back while the time is false; back soon after it is right.
+        assertEquals(0, run(2_400, hear = null, time = { gap(-4_123.0) }) { off(kyiv, 2_000.0) })
+        run(40, hear = null, time = right) { kyiv }
+        assertNull(guard.spoofing.value)
+    }
+
+    @Test
+    fun rightTimeEndsANearSpoof() {
+        // The spoof was 400 m off, and nothing else tells the places apart: true fixes must not wait half an hour.
+        for (settled in listOf(true, false)) {
+            guard.forget(everything = true)
+            now += 600_000
+            guard.begin(now)
+            if (settled) run(120, hear = null, time = right) { kyiv } else run(1, hear = null, time = right) { kyiv }
+            if (!settled) now += 600_000
+            run(60, hear = null, time = { gap(-4_123.0) }) { off(kyiv, 400.0) }
+            assertNotNull("$settled", guard.spoofing.value)
+            val taken = run(60, hear = null, time = right) { kyiv }
+            assertNull("$settled", guard.spoofing.value)
+            assertTrue("$settled $taken", taken in 40..50)
+        }
+        // Right time alone does not bring back a place the network denies.
+        run(30, network = { kyiv }, time = right) { kyiv }
+        run(20, network = { kyiv }, time = { gap(-4_123.0) }) { lima }
+        assertEquals(0, run(120, network = { kyiv }, time = right) { lima })
+    }
+
+    @Test
+    fun falseTimeWhilePulledAwaySlowly() {
+        // No jump and no witness: from a settled location the spoof takes over in place.
+        run(120, hear = null, time = right) { kyiv }
+        val taken = run(60, hear = null, time = { gap(95.0) }) { off(kyiv, it * 15.0) }
+        assertTrue("$taken", taken <= 5)
+        assertEquals(setOf(SpoofGuard.Sign.CLOCK), guard.spoofing.value!!.signs)
+    }
+
+    @Test
+    fun receiverThatNeverToldTheTime() {
+        // A faulty driver: the time is always false, the place true.
+        assertEquals(300, run(300, hear = null, time = { gap(4_123.0) }) { off(kyiv, it * 20.0) })
+        assertNull(guard.spoofing.value)
+        assertFalse(guard.clockProven)
+    }
+
+    @Test
+    fun oneFalseReadingIsNothing() {
+        assertEquals(600, run(600, hear = null, time = { if (it > 90 && it % 7 == 0) gap(500.0) else gap(0.0) }) { off(kyiv, it * 20.0) })
+        assertNull(guard.spoofing.value)
+    }
+
+    @Test
+    fun falseTimeAtTheRightPlace() {
+        // An exact network location is right there too: nothing to protect from.
+        run(5, time = right, network = { kyiv }) { kyiv }
+        assertEquals(300, run(300, time = { gap(4_123.0) }, network = { kyiv }) { off(kyiv, 20.0) })
+        assertNull(guard.spoofing.value)
+        // It leaves that place: spoofed.
+        run(300, time = { gap(4_123.0) }, network = { kyiv }) { off(kyiv, it * 30.0) }
+        assertNotNull(guard.spoofing.value)
+    }
+
+    @Test
+    fun phoneClockIsNoProofByItself() {
+        // Before Android 13 only the phone's own clock is known, and it may be wrong after a start without internet.
+        run(5, hear = null, time = { gap(0.0, exact = false) }) { kyiv }
+        // Unsettled yet, it only waits ten seconds for other evidence.
+        val taken = run(300, hear = null, time = { gap(4_123.0, exact = false) }) { off(kyiv, it * 20.0) }
+        assertTrue("$taken", taken in 285..299)
+        assertNull(guard.spoofing.value)
+        // With the network location against the fix as well, it is.
+        guard.forget(everything = true)
+        now += 600_000
+        guard.begin(now)
+        assertEquals(0, run(5, network = { kyiv }, time = { gap(4_123.0, exact = false) }) { off(kyiv, 20_000.0) })
+        assertEquals(setOf(SpoofGuard.Sign.NETWORK, SpoofGuard.Sign.CLOCK), guard.spoofing.value!!.signs)
+        // True fixes come back although the phone's clock stays wrong.
+        run(40, network = { kyiv }, time = { gap(4_123.0, exact = false) }) { kyiv }
+        assertNull(guard.spoofing.value)
+    }
+
+    @Test
+    fun weekNumberStuckAfterSpoofing() {
+        // The place and the time of the week are true again, the date is 1024 weeks back: not held against the fix.
+        run(30, network = { kyiv }, time = right) { kyiv }
+        run(60, network = { kyiv }, time = { gap(-4_123.0) }) { lima }
+        run(40, network = { kyiv }, time = { gap(-619_315_200.0 + 3) }) { kyiv }
+        assertNull(guard.spoofing.value)
+        assertEquals(300, run(300, time = { gap(-619_315_200.0 + 3) }) { off(kyiv, it * 20.0) })
     }
 }

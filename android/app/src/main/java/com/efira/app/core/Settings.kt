@@ -264,8 +264,13 @@ class Settings(private val context: Context) {
      * that HAL is missing, and on a Pixel in debug builds (ShannonForcing.portOffered).
      */
     val shannonMenuOverPort: Stored<Boolean> = boolValue("shannonMenuOverPort", false)
-    /** Samsung without root: SIM slot (1 or 2) selected in the background `*#0011#` service mode virtual window. */
-    val samsungServiceModeSim: Stored<Int> = intValue("samsungServiceModeSim", 1)
+    /** Samsung without root: the `*#0011#` service mode is read in a background window (ServiceModeWindow). Default off. */
+    val samsungServiceMode: Stored<Boolean> = boolValue("samsungServiceMode", false)
+    /**
+     * The SIM it reads: 1, 2, or 0 for the one on the pages (ServiceModeWindow.AUTO). Under a new key: the old one,
+     * samsungServiceModeSim, holds a SIM picked when there was no Auto.
+     */
+    val samsungServiceModeSim: Stored<Int> = intValue("samsungServiceModeReads", 0)
     /** Location source ([GpsSource]). */
     val modemGps: Stored<GpsSource> = enumValue("modemGps", GpsSource.ALL, GpsSource.entries) { it.key }
     /** Checks GPS fixes for spoofing and uses network location while they are spoofed (PhonePlace). Default on. */

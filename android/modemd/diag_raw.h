@@ -317,6 +317,7 @@ static void stream_set(int level) {
     pid_t child = md_pid;
     pthread_mutex_unlock(&lock);
     if (child > 0) kill(child, SIGUSR2);
+    second_tell(SIGUSR2);
     if (level == 2) stream_crashes = modem_crashes();
 }
 

@@ -241,6 +241,12 @@ class MtkIcdTest {
         val one = MediatekSource.withRecords(cells(sim(0, Rat.LTE), sim(1, Rat.NR)), nr(1))
         assertNull(one.snapshot.sims[0].diag)
         assertNotNull(one.snapshot.sims[1].diag)
+        // …a record of stack 0 beside them takes no SIM, whichever comes first…
+        for (records in listOf(nr(0) + nr(1) + lte(2), nr(1) + lte(2) + nr(0))) {
+            val beside = MediatekSource.withRecords(cells(sim(0, Rat.NR), sim(1, Rat.LTE)), records)
+            assertEquals(248, beside.snapshot.sims[0].diag!!.nr[0].pci)
+            assertEquals(245, beside.snapshot.sims[1].diag!!.carriers[0].pci)
+        }
         // …or count from 0 where the modem does.
         val zero = MediatekSource.withRecords(cells(sim(0, Rat.NR), sim(1, Rat.NR)), nr(1), stacksFromZero = true)
         assertNull(zero.snapshot.sims[0].diag)

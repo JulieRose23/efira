@@ -45,7 +45,8 @@ class ShellSamsungTest {
         val report = reader.fresh(now)!!
         assertEquals(15.0, report.nr!!.sinr!!, 0.0)
         val lines = ModemJournal.recent().filter { it.text.startsWith("Samsung ServiceMode") }.drop(journalBefore)
-        assertEquals(listOf("Samsung ServiceMode: n41+n41 · RSRP RSRQ SINR width SCS Tx CA"), lines.map { it.text })
+        assertEquals(listOf("Samsung ServiceMode: NR SA"), lines.map { it.text })
+        assertTrue(reader.status!!, reader.status!!.contains("n41+n41 · RSRP RSRQ SINR width SCS Tx CA"))
 
         // The next screen's first rows do not replace the complete report.
         val next = ServiceModeScreens.log(ServiceModeScreens.S26_NR_SA_EARLIER, sec + 1)
@@ -56,6 +57,22 @@ class ShellSamsungTest {
         for (line in next.drop(2)) reader.onLine(line)
         now += ServiceModeLog.QUIET_MS
         assertEquals(26.0, reader.fresh(now)!!.nr!!.sinr!!, 0.0)
+        // Another cell of the same technology is no news for the journal.
+        assertEquals(1, ModemJournal.recent().filter { it.text.startsWith("Samsung ServiceMode") }.drop(journalBefore).size)
+    }
+
+    @Test
+    fun aScreenWhoseRowsComeLateIsNotCutShort() {
+        // The phone is busy: the rows, logged within milliseconds, reach the reader a second later and one by one.
+        var now = sec * 1_000L + 1_000
+        val reader = ShellSamsung(clock = { now })
+        for (line in ServiceModeScreens.log(ServiceModeScreens.E_LTE_ENDC_LOADED, sec)) {
+            reader.onLine(line)
+            assertNull(reader.fresh(now))
+            now += 10
+        }
+        now += ServiceModeLog.QUIET_MS
+        assertEquals(setOf(1, 2), reader.fresh(now)!!.secondaries.keys)
     }
 
     @Test
@@ -64,6 +81,7 @@ class ShellSamsungTest {
         val reader = ShellSamsung(clock = { now })
         // A screen replayed from the buffer, 30 s old, is not reported.
         for (line in ServiceModeScreens.log(ServiceModeScreens.S26_NR_SA, sec)) reader.onLine(line)
+        now += ServiceModeLog.QUIET_MS
         assertNull(reader.fresh(now))
         assertTrue(ServiceModeTrace.text()!!.contains("no report because: stale"))
 
@@ -84,8 +102,9 @@ class ShellSamsungTest {
         reader.onLine(ServiceModeScreens.destroyed(sec + 33))
         now = (sec + 33) * 1_000L
         assertFalse(reader.reading(now).fresh)
-        // The closed screen's kind is gone with it.
+        // The closed screen's kind is gone with it; when it was last heard is not.
         assertNull(reader.reading(now).kind)
+        assertEquals((sec + 32) * 1_000L, reader.reading(now).rowAt)
 
         // Fresh reports expire after FRESH_MS.
         for (line in ServiceModeScreens.log(ServiceModeScreens.S26_NR_SA, sec + 34)) reader.onLine(line)
@@ -105,7 +124,7 @@ class ShellSamsungTest {
         val merged = reader.apply(reading(now, other, s26Sim))
         assertEquals(19.0, merged.snapshot.sims[1].primary!!.sinr!!, 0.0)
         assertNull(merged.snapshot.sims[0].primary!!.sinr)
-        assertEquals(ServiceModeReading(true, 1, ServiceModeKind.SNAPDRAGON_NR, merged = true), reader.reading(now))
+        assertEquals(ServiceModeReading(true, 1, ServiceModeKind.SNAPDRAGON_NR, merged = true, rowAt = sec * 1_000L), reader.reading(now))
         assertTrue(ServiceModeTrace.text()!!.contains("into SIM 2"))
     }
 

@@ -79,6 +79,12 @@ class ShellReading(
     /** Receives events and data connections as raw logs under ShellLogs' codes, for the session log. */
     var onLogs: (List<QcLogRaw>) -> Unit = {}
 
+    /** On a Samsung: told true at each round while the service mode's log is followed, false once it no longer is. */
+    var onSamsung: (Boolean) -> Unit = {}
+
+    /** The SIM slot the background window has the service mode open on; null when it has it on none. */
+    var samsungSlot: () -> Int? = { null }
+
     /** True while the registry answers, so readings carry the shell-user data. */
     val active: Boolean get() = answeredAt != 0L && System.currentTimeMillis() - answeredAt < FRESH_MS
 
@@ -114,9 +120,6 @@ class ShellReading(
 
     /** One-line summary while Samsung service mode reports fresh data; null when idle. */
     val samsungStatus: String? get() = samsung?.status
-
-    /** True while Samsung service mode reports fresh data. */
-    val samsungOn: Boolean get() = samsung?.active == true
 
     /** What the Samsung service mode reader has now, for the background window. */
     internal fun samsungReading(): ServiceModeReading = samsung?.reading() ?: ServiceModeReading.NONE
@@ -314,6 +317,7 @@ class ShellReading(
                     forget()
                     tail?.stop()
                     tail = null
+                    if (samsung != null) onSamsung(false)
                     samsung?.stop()
                     samsung = null
                     oplus?.stop()
@@ -332,7 +336,8 @@ class ShellReading(
                     tail = runCatching { follow(runner) }.getOrNull()
                 }
                 if (ShellSamsung.likely()) {
-                    (samsung ?: ShellSamsung().also { samsung = it }).ensure(runner)
+                    (samsung ?: ShellSamsung(opened = { samsungSlot() }).also { samsung = it }).ensure(runner)
+                    onSamsung(true)
                 }
                 if (ShellOplus.likely()) {
                     (oplus ?: ShellOplus().also { oplus = it }).ensure(runner)
@@ -395,6 +400,7 @@ class ShellReading(
             }
         } finally {
             tail?.stop()
+            if (samsung != null) onSamsung(false)
             samsung?.stop()
             samsung = null
             oplus?.stop()

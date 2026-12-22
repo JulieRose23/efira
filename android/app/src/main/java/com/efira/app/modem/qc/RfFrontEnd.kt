@@ -13,14 +13,16 @@ package com.efira.app.modem.qc
  *   transceiver among them (Qualcomm, product 0xFED). X52 (RF card 627): 100 records of 17 bytes, 20 of
  *   them devices, the rest 0xFF. An 18-byte record has one more byte after the revision (not seen yet).
  * - [SCAN], the file a modem writes when it scans its buses at start-up, used when the command gives nothing (older
- *   modems): u32 words; a 7-word header (3rd: words per record, 4th: RF card, 5th: record count), then records with
- *   bus, manufacturer, product, revision, default and assigned USID, [fromScan].
+ *   modems, X105): u32 words; a 7-word header (3rd: words per record, 4th: RF card, 5th: record count), then records
+ *   with device type, index, bus, manufacturer, product, revision, default and assigned USID, [fromScan]. The first
+ *   record is the transceiver, without manufacturer or product: only its type says which one, [TRANSCEIVER_TYPES].
  * A record names its device by MIPI manufacturer ID (10 bits) and product ID; outside 0x100…0x9FF it is an empty slot.
  * USID is the address the modem assigned the device on its bus ("Assigned US ID" in the modem's own report).
  *
  * The modem's own RF device report ([REPORT], text written at start; 27 KB on an X52) says more: whether the RF card
  * and each RF part started ([RfReport.failures]), the transceiver name (its "TRANSCEIVER" part, [transceivers]), each
- * chip's role ("LOGICAL DEVICES" by type: PA, ASM, LNA…), and the mmWave RF card if any ([report]).
+ * chip's role ("LOGICAL DEVICES" by type: PA, ASM, LNA…), and the mmWave RF card if any ([report]). An X105 has no
+ * such file. Where nothing above names the transceiver, a GNSS log does ([GNSS_STATUS], [fromGnss]).
  */
 class RfFrontEnd(
     /** The RF card (the board's RF layout) the modem runs: 627 on an X52. */
@@ -33,7 +35,15 @@ class RfFrontEnd(
     val fromModem: Boolean,
     /** The modem's RF device report; null if none. */
     val report: RfReport? = null,
-)
+    /** The transceiver's name from the GNSS log ([RfFrontEnds.fromGnss]), where nothing else names it. */
+    private val gnssTransceiver: String? = null,
+) {
+    /** The transceiver names ("SDR735"): the listed devices', else the report's, else the GNSS log's; empty if unnamed. */
+    val transceivers: List<String>
+        get() = devices.filter { it.qlink }.mapNotNull { it.chip }.distinct()
+            .ifEmpty { report?.transceivers.orEmpty() }
+            .ifEmpty { listOfNotNull(gnssTransceiver) }
+}
 
 /** The modem's RF device report ([RfFrontEnds.REPORT]) as [RfFrontEnds.report] reads it. */
 class RfReport(
@@ -69,7 +79,7 @@ class RffeDevice(
     val bus: Int,
     /** Its bus address; null for the transceiver on QLink. */
     val usid: Int?,
-    /** The transceiver on the modem's QLink, not an RFFE device; [chip] is its name from the report, if any. */
+    /** The transceiver on the modem's QLink, not an RFFE device; [chip] is its name, if anything gave one. */
     val qlink: Boolean = false,
     private val transceiver: String? = null,
 ) {
@@ -88,10 +98,22 @@ object RfFrontEnds {
     const val SCAN = "/rfc/rffe_scan/rffe_scan.dat"
     const val REPORT = "/rfc/rfdevice_report.dat"
 
+    /** DIAG log "GNSS PRX RF HW Status Report", about one a second while GNSS runs. */
+    const val GNSS_STATUS = 0x147E
+
     private const val QUALCOMM = 0x217
     private const val QLINK = 0xFED
     private const val HEADER = 17
     private const val MAX_RECORDS = 4096
+    private const val MAX_WORDS = 256
+
+    /**
+     * Transceivers by device type in [SCAN]. Each modem software numbers its types anew (the generic device is 0x51 on
+     * an X52 and 0x61 on an X105), so a type counts only together with that file's generic one: generic to type.
+     * X52: as its own report names the device; X105: as its GNSS log does.
+     */
+    private val TRANSCEIVER_TYPES = mapOf((0x51 to 0x24) to "SDR735", (0x61 to 0x30) to "SDR885")
+    private val TRANSCEIVER_NAME = Regex("""(?:SDR|WTR)\d{3,4}[A-Z]?""")
 
     /** Parses the modem's reply to [QUERY]; null if it isn't one, or the modem refused. */
     fun fromModem(answer: ByteArray): RfFrontEnd? {
@@ -122,14 +144,21 @@ object RfFrontEnds {
         if (file.size < 28) return null
         val words = u32(file, 8)
         val count = u32(file, 16)
-        if (words < 11 || count !in 0..MAX_RECORDS) return null
+        if (words !in 11..MAX_WORDS || count !in 0..MAX_RECORDS) return null
+        val records = (0 until count).map { 28 + it * words * 4 }.takeWhile { it + 44 <= file.size }
+        // The commonest type is the generic device: every chip without a type of its own, and the empty slots.
+        val generic = records.groupingBy { u32(file, it) }.eachCount().maxByOrNull { it.value }?.key ?: -1
         val devices = ArrayList<RffeDevice>()
-        var at = 28
-        for (index in 0 until count) {
-            if (at + 44 > file.size) break
+        for ((index, at) in records.withIndex()) {
+            val type = u32(file, at)
+            val bus = u32(file, at + 12)
             val maker = u32(file, at + 16)
-            if (device(maker)) devices += RffeDevice(maker, u32(file, at + 20), u32(file, at + 24), u32(file, at + 12), u32(file, at + 36))
-            at += words * 4
+            when {
+                index == 0 && maker == 0 && type != generic ->
+                    devices += RffeDevice(QUALCOMM, QLINK, null, bus, null, qlink = true, transceiver = TRANSCEIVER_TYPES[generic to type])
+                // The RFFE revision register has 8 bits; an X105's RF card sets bit 31 over it for some chips.
+                device(maker) -> devices += RffeDevice(maker, u32(file, at + 20), u32(file, at + 24) and 0xFF, bus, u32(file, at + 36))
+            }
         }
         return RfFrontEnd(u32(file, 12), null, null, devices, fromModem = false)
     }
@@ -148,6 +177,20 @@ object RfFrontEnds {
             text.substringAfter("] ").substringBefore(" PRESENT").trim().takeIf { it.isNotEmpty() }?.let(names::add)
         }
         return names
+    }
+
+    /**
+     * The transceiver's name in a [GNSS_STATUS] log's payload: the GNSS receiver is part of the transceiver, and the log
+     * names its RF chip. Versions 5 (X52) and 8 (X105) write it as text (12 bytes at 40, zero-padded:
+     * "SDR735", "SDR885"), so it is looked for as text whatever the version; null where the log has none.
+     */
+    fun fromGnss(payload: ByteArray): String? = TRANSCEIVER_NAME.find(payload.toString(Charsets.ISO_8859_1))?.value
+
+    /** [list] with the transceiver called [name], where nothing names it yet. */
+    fun withGnss(list: RfFrontEnd, name: String): RfFrontEnd {
+        if (list.transceivers.isNotEmpty()) return list
+        val named = named(list, listOf(name))
+        return RfFrontEnd(named.card, named.platform, named.board, named.devices, named.fromModem, named.report, name)
     }
 
     /** [list] with its QLink devices named after [transceivers], in order (the last name for any beyond). */

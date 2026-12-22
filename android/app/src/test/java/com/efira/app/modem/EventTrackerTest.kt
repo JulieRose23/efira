@@ -166,6 +166,16 @@ class EventTrackerTest {
         val aggregated = sim(NetworkMode.LTE_CA, cell(72, 1600), RadioCell(rat = Rat.LTE, role = CellRole.SECONDARY, pci = 9, arfcn = 3050))
         assertEquals(listOf("LTE_CA_Activation", "LTE_SCell_Added"), ModemEvents.between(on72, aggregated, 1).map { it.title })
         assertEquals(listOf("LTE_CA_Deactivation", "LTE_SCell_Removed"), ModemEvents.between(aggregated, on72, 1).map { it.title })
+        // A text screen (Samsung's service mode) opened or closed between the two: its carriers became known or unknown,
+        // none was added. While it is there on both sides, or the modem itself lists them, a change is one.
+        val screen = com.efira.app.modem.qc.DiagStats(1_000L, emptyList(), ratesMeasured = false)
+        val listed = com.efira.app.modem.qc.DiagStats(1_000L, emptyList())
+        assertTrue(ModemEvents.between(on72, aggregated.copy(diag = screen), 1).isEmpty())
+        assertTrue(ModemEvents.between(aggregated.copy(diag = screen), on72, 1).isEmpty())
+        assertEquals(listOf("LTE_CA_Activation", "LTE_SCell_Added"), ModemEvents.between(on72.copy(diag = screen), aggregated.copy(diag = screen), 1).map { it.title })
+        assertEquals(listOf("LTE_CA_Activation", "LTE_SCell_Added"), ModemEvents.between(on72, aggregated.copy(diag = listed), 1).map { it.title })
+        // The serving cell is Android's all along.
+        assertEquals(listOf("LTE_Cell_Change"), ModemEvents.between(on80, aggregated.copy(diag = screen), 1).map { it.title })
         assertTrue(ModemEvents.between(on72, on72, 1).isEmpty())
     }
 

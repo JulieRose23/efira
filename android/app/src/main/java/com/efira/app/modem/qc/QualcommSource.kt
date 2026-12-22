@@ -99,6 +99,8 @@ class QualcommSource(
 
     /** The helper's last status for memory-device mode, for the journal. */
     private var diagMd = "off"
+    /** The state of the session on a 5G modem beside the chip's; null on a phone without one. */
+    private var diagNrModem: String? = null
 
     /** Each SIM's network (MCC, MNC as the cell gives them) by slot in the last round; [nrCycle] bars NR on it. */
     @Volatile
@@ -197,10 +199,34 @@ class QualcommSource(
      * modem's RF device report (RF start, chip roles, transceiver name, mmWave card), alone if neither gave a list.
      * Read-only, via the DIAG helper, once per app run since the hardware doesn't change. A modem that gave nothing
      * isn't asked again either: an unanswered command costs the helper 2 s each time. Null when neither gave a list.
+     * A transceiver none of them names is looked up on every call ([gnssTransceiver]): its log comes only once GNSS has run.
      * Throws when the helper can't be reached (then retried next time). Blocking: call off the main thread.
      */
     fun rfFrontEnd(): RfFrontEnd? {
-        if (frontEndRead) return frontEnd
+        if (!frontEndRead) readFrontEnd()
+        val known = frontEnd ?: return null
+        if (known.transceivers.isNotEmpty()) return known
+        val name = runCatching { gnssTransceiver() }.getOrNull() ?: return known
+        return RfFrontEnds.withGnss(known, name).also { frontEnd = it }
+    }
+
+    /**
+     * The transceiver's name from the newest GNSS logs the DIAG helper kept ([RfFrontEnds.fromGnss]); remembered for
+     * good once seen. Null until GNSS has run beside the helper, and on a modem whose log has no name.
+     */
+    private fun gnssTransceiver(): String? {
+        val prefs = context.getSharedPreferences("rf_front_end", Context.MODE_PRIVATE)
+        prefs.getString("transceiver", null)?.let { return it }
+        diag.ensure()
+        val logs = diag.request(JSONObject().put("cmd", "raw").put("code", "%04X".format(RfFrontEnds.GNSS_STATUS))).optJSONArray("logs") ?: return null
+        val name = (logs.length() - 1 downTo 0).firstNotNullOfOrNull { index ->
+            logs.optJSONObject(index)?.optString("hex")?.let { RfFrontEnds.fromGnss(hexToBytes(it)) }
+        } ?: return null
+        prefs.edit().putString("transceiver", name).apply()
+        return name
+    }
+
+    private fun readFrontEnd() {
         diag.ensure()
         val asked = runCatching { RfFrontEnds.fromModem(diagPacket(RfFrontEnds.QUERY)) }.getOrNull()
         val list = asked?.takeIf { it.devices.isNotEmpty() }
@@ -210,7 +236,6 @@ class QualcommSource(
         val report = runCatching { efsRead(RfFrontEnds.REPORT, FRONT_END_MAX)?.toString(Charsets.ISO_8859_1)?.let(RfFrontEnds::report) }.getOrNull()
         frontEnd = RfFrontEnds.withReport(list, report)
         frontEndRead = true
-        return frontEnd
     }
 
     @Volatile private var frontEnd: RfFrontEnd? = null
@@ -404,6 +429,62 @@ class QualcommSource(
         diag.ensure()
         val reply = diag.request(JSONObject().put("cmd", "modem_mode").put("mode", if (lowPower) "lpm" else "online"))
         if (!reply.optBoolean("ok")) throw IOException(reply.optString("error", "mode refused"))
+    }
+
+    /**
+     * Runs [work] with the radio off, then puts it back on, always. The modem forgets the networks its SIMs are held to
+     * as it enters low power ([PlmnLockMemory]), and again as it leaves it: those the app set are put back right after,
+     * before the SIM is registered elsewhere. Null on success, else the error.
+     */
+    private fun inLowPower(work: () -> Unit): String? {
+        val networks = (0..1).mapNotNull { slot -> plmnLocks.get(slot)?.takeIf { plmnHeld(slot, it) == PlmnKeeper.Held.KEPT }?.let { slot to it } }
+        var error: String? = null
+        try {
+            enterLowPower()
+            work()
+        } catch (failure: Exception) {
+            error = failure.message ?: failure.javaClass.simpleName
+        } finally {
+            runCatching { modemMode(lowPower = false) }.onFailure { error = error ?: (it.message ?: "online failed") }
+        }
+        for ((slot, lock) in networks) putPlmnBack(slot, lock)
+        return error
+    }
+
+    /** Holds the SIM in [slot] to [lock] again; when the modem does not take it, [keepPlmnLocks] tries later. */
+    private fun putPlmnBack(slot: Int, lock: com.efira.app.modem.PlmnLock) {
+        val request = QmiForcing.network(com.efira.app.modem.ForcingCommand.LockPlmn(lock.mcc, lock.mnc, lock.mncDigits))
+        var failure: String? = null
+        for (attempt in 1..PLMN_TRIES) {
+            failure = runCatching {
+                QmiForcing.failure(pipe.ask(QmiService.NAS, request, simClient(slot + 1, sure = true), write = true, waitMs = ONCE_WAIT_MS))
+            }.getOrElse { it.message ?: it.javaClass.simpleName }
+            Thread.sleep(PLMN_TRY_MS)
+            if (failure == null && plmnHeld(slot, lock) == PlmnKeeper.Held.KEPT) return
+        }
+        com.efira.app.modem.ModemJournal.add("PLMN lock $lock not put back after the radio was off" + (failure?.let { ": $it" } ?: ""), slot)
+    }
+
+    private fun plmnHeld(slot: Int, lock: com.efira.app.modem.PlmnLock): PlmnKeeper.Held = runCatching {
+        pipe.ask(QmiService.NAS, QmiSelection.REQUEST, simClient(slot + 1), waitMs = ONCE_WAIT_MS).reply?.let { PlmnKeeper.held(lock, it) }
+    }.getOrNull() ?: PlmnKeeper.Held.UNKNOWN
+
+    /**
+     * [modemMode] into low power, then waits until the modem says it is in it (0.1–0.6 s on an X52), or [LPM_SETTLE_MS]
+     * where it does not say. A setting sent while it is still on its way there is refused, or taken with the modem left
+     * without service.
+     */
+    private fun enterLowPower() {
+        modemMode(lowPower = true)
+        val until = android.os.SystemClock.elapsedRealtime() + LPM_SETTLE_MS
+        while (true) {
+            Thread.sleep(LPM_STEP_MS)
+            val mode = runCatching {
+                qmi.ensure()
+                pipe.ask(QmiService.DMS, QmiModemMode.READ, waitMs = ONCE_WAIT_MS, close = true).reply?.let(QmiModemMode::of)
+            }.getOrNull()
+            if (mode == QmiModemMode.LOW_POWER || android.os.SystemClock.elapsedRealtime() >= until) return
+        }
     }
 
     /**
@@ -640,21 +721,125 @@ class QualcommSource(
         }.getOrElse { "the channel lock was not written (${it.message ?: it.javaClass.simpleName})" }
     }
 
+    // ── GSM and 3G locks ──────────────────────────────────────────────────────────────────────────────────────────────
+
+    private val items = object : OlderLocks.Files {
+        override fun read(path: String, max: Int): ByteArray? = efsRead(path, max)
+        override fun write(path: String, content: ByteArray) = efsWrite(path, content, item = true)
+        override fun delete(path: String) = efsDelete(path)
+    }
+    private val olderLocks = OlderLocks(items)
+    private val lteBlacklist = LteBlacklist(items)
+
+    /** The LTE channels the SIM in [slot] must not camp on; null where the firmware has no such list, or it isn't known. */
+    fun lteBlocked(slot: Int): List<Int>? = runCatching { lteBlacklist.held(slot) }.getOrNull()
+
+    /** Writes [lteBlocked], read at the modem's start: the caller restarts it. */
+    fun lteBlockItem(slot: Int, channels: List<Int>): String? = synchronized(controlLock) {
+        runCatching {
+            lteBlacklist.write(slot, channels)
+            efsCommit()
+            null
+        }.getOrElse { "the blocked LTE channels were not written (${it.message ?: it.javaClass.simpleName})" }
+    }
+
+    /** The GSM and 3G locks of the SIM in [slot]; throws when the modem's files can't be read. */
+    internal fun olderHeld(slot: Int): OlderLocks.Held = olderLocks.held(slot)
+
+    /** Outcome of [gsmLock]: [read] false where the modem takes what was written only at its next start. */
+    class GsmLockResult(val read: Boolean, val error: String?)
+
+    /**
+     * Locks the SIM in [slot] to GSM [channels] (empty releases) and has the modem read them: its radio off and on,
+     * about two seconds without service on both SIMs. The modem reads the list then only if the SIM was on GSM as the
+     * radio went off (seen on an X52: turned off while the SIM was still leaving LTE, it came back unlocked), so a SIM
+     * just held to GSM is given [GSM_ARRIVE_MS] to get there.
+     */
+    fun gsmLock(slot: Int, channels: List<Int>): GsmLockResult = synchronized(controlLock) {
+        try {
+            olderLocks.writeGsm(slot, channels)
+        } catch (failure: Exception) {
+            return@synchronized GsmLockResult(read = false, "the GSM lock was not written (${failure.message ?: failure.javaClass.simpleName})")
+        }
+        if (!onGsm(slot, if (channels.isEmpty()) 0L else GSM_ARRIVE_MS)) {
+            runCatching { efsCommit() }
+            return@synchronized GsmLockResult(read = false, null)
+        }
+        GsmLockResult(read = true, inLowPower { efsCommit() })
+    }
+
+    /** Whether the SIM in [slot] has GSM service, full or limited, now or within [waitMs]. */
+    private fun onGsm(slot: Int, waitMs: Long): Boolean {
+        val until = android.os.SystemClock.elapsedRealtime() + waitMs
+        while (true) {
+            // TLV 0x12 of the system info: GSM's service status, 1 limited, 2 full.
+            val status = runCatching { pipe.ask(QmiService.NAS, QmiRequest(0x004D), simClient(slot + 1), waitMs = ROUND_WAIT_MS).done?.read(0x12) { u8() } }.getOrNull()
+            if (status == 1 || status == 2) return true
+            if (android.os.SystemClock.elapsedRealtime() >= until) return false
+            Thread.sleep(500)
+        }
+    }
+
+    /** Writes the 3G lock of the SIM in [slot] ([OlderLocks.writeWcdma]), read at the modem's start: the caller restarts it. */
+    fun wcdmaItem(slot: Int, channel: Int?, stay: Boolean): String? = synchronized(controlLock) {
+        runCatching {
+            olderLocks.writeWcdma(slot, channel, stay)
+            efsCommit()
+            null
+        }.getOrElse { "the 3G lock was not written (${it.message ?: it.javaClass.simpleName})" }
+    }
+
+    private val gsmBlocks = GsmBlockMemory(context)
+    private val gsmBlocksSentAt = HashMap<Int, Long>()
+
+    /** The GSM cells the SIM in [slot] is told to avoid. */
+    fun gsmBlocked(slot: Int): List<com.efira.app.modem.GsmCellId> = gsmBlocks.get(slot)
+
+    /** Has the SIM in [slot] avoid exactly [cells]: ends the other bars and bars these. Null on success, else the error. */
+    fun blockGsm(slot: Int, cells: List<com.efira.app.modem.GsmCellId>): String? = synchronized(controlLock) {
+        val wanted = cells.distinct()
+        if (wanted.size > GsmBlockMemory.MAX) return@synchronized "the list takes up to ${GsmBlockMemory.MAX} GSM cells"
+        qmi.ensure()
+        val refused = LinkedHashMap<com.efira.app.modem.GsmCellId, String>()
+        for (cell in gsmBlocks.get(slot) - wanted.toSet()) barGsm(slot, cell, bar = false)?.let { refused[cell] = it }
+        val taken = wanted.filter { cell -> barGsm(slot, cell, bar = true)?.also { refused[cell] = it } == null }
+        gsmBlocks.set(slot, taken)
+        gsmBlocksSentAt[slot] = android.os.SystemClock.elapsedRealtime()
+        refused.entries.joinToString("; ") { (cell, why) -> "GSM ${cell.short}: $why" }.ifEmpty { null }
+    }
+
+    private fun barGsm(slot: Int, cell: com.efira.app.modem.GsmCellId, bar: Boolean): String? =
+        QmiForcing.failure(pipe.ask(QmiService.NAS, QmiForcing.barGsm(cell, bar), simClient(slot + 1, sure = true), write = true, waitMs = QmiControl.CONTROL_WAIT_MS))
+
+    /**
+     * Bars the blocked GSM cells again every [GSM_BLOCK_AGAIN_MS]: the modem forgets them when it restarts, and takes
+     * no notice of a bar while it searches. Never fails the reading.
+     */
+    private fun keepGsmBlocks() {
+        for (slot in 0..1) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - (gsmBlocksSentAt[slot] ?: -GSM_BLOCK_AGAIN_MS) < GSM_BLOCK_AGAIN_MS) continue
+            gsmBlocksSentAt[slot] = now
+            val cells = gsmBlocks.get(slot).ifEmpty { continue }
+            runCatching {
+                pipe.ask(QmiService.NAS, cells.map { QmiForcing.barGsm(it, bar = true) }, simClient(slot + 1), write = true, waitMs = ROUND_WAIT_MS)
+            }
+        }
+    }
+
     private fun channelItem(slot: Int) = if (slot == 0) CHANNEL_ITEM else CHANNEL_ITEM + "_Subscription01"
 
     /**
      * Locks LTE to [channels] (one or two EARFCNs, any cell) or releases (empty): low power, DIAG LTE command 0x07 with
      * both channels (one channel twice; refused while the radio is on), the item written so a restart keeps it, then
-     * online. Checked on an X52. Null on success, else the error.
+     * online ([enterLowPower]). Seen on an X52. Null on success, else the error.
      */
     fun lteChannelLock(channels: List<Int>): String? = synchronized(controlLock) {
         val first = channels.getOrNull(0) ?: NO_CHANNEL
         val second = channels.getOrNull(1) ?: first
         diag.ensure()
         var error: String? = null
-        try {
-            modemMode(lowPower = true)
-            Thread.sleep(LPM_SETTLE_MS)
+        val radio = inLowPower {
             // Retried for up to 2 s until the modem accepts.
             val until = System.currentTimeMillis() + 2_000
             var reply: JSONObject
@@ -674,15 +859,8 @@ class QualcommSource(
                     efsCommit()
                 }
             }
-        } catch (failure: Exception) {
-            error = failure.message ?: failure.javaClass.simpleName
-        } finally {
-            runCatching {
-                Thread.sleep(500)
-                modemMode(lowPower = false)
-            }.onFailure { error = error ?: (it.message ?: "online failed") }
         }
-        error
+        error ?: radio
     }
 
     private fun u32(b: ByteArray, at: Int): Int =
@@ -946,7 +1124,10 @@ class QualcommSource(
         if (now < diagRetryAt || now < diagStatsAt) return null
         return try {
             diag.ensure()
-            val line = diag.requestLine(JSONObject().put("cmd", "stats").put("sim", sim))
+            val asked = JSONObject().put("cmd", "stats").put("sim", sim)
+            // Such a modem serves the SIM with mobile data, which its logs do not name.
+            if (diagNrModem != null) com.efira.app.modem.SimControl.dataSlot(context)?.let { asked.put("data", it + 1) }
+            val line = diag.requestLine(asked)
             val reply = JSONObject(line)
             if (!reply.optBoolean("ok")) throw IOException(reply.optString("error", "refused"))
             reply.optString("no_logs").takeIf { it.isNotEmpty() }?.let { why ->
@@ -965,6 +1146,14 @@ class QualcommSource(
             val md = reply.optString("md", "off")
             if (md != diagMd && md != "starting") com.efira.app.modem.ModemJournal.add("DIAG memory device: $md")
             if (md != "starting") diagMd = md
+            reply.optJSONObject("nr_modem")?.let { beside ->
+                val state = beside.optString("md")
+                if (state != diagNrModem && state != "starting") {
+                    val name = beside.optString("name").ifEmpty { "on processor 1" }
+                    com.efira.app.modem.ModemJournal.add("DIAG: the 5G modem beside the chip's ($name): $state; read ${beside.optJSONArray("logs")} (session, DCI, left), its clock ${beside.optLong("shift")} ms off")
+                }
+                if (state != "starting" || diagNrModem == null) diagNrModem = state
+            }
             // Running with a different choice than the current setting (changed since, or left from the last run):
             // the next round restarts it.
             val wanted = diagMdMode()
@@ -1067,6 +1256,7 @@ class QualcommSource(
         }
         signalling()
         keepPlmnLocks()
+        keepGsmBlocks()
         val reading = QcDecode.reading(QcRaw(System.currentTimeMillis(), sims))
         if (reading is Reading.Cells) {
             serving = reading.snapshot.sims.mapNotNull { sim ->
@@ -1091,7 +1281,7 @@ class QualcommSource(
 
     private companion object {
         /** modemd/efira-diagd.c HELPER_VERSION, bumped on every change; a running helper with another is replaced. */
-        const val DIAG_HELPER_VERSION = "efira-125"
+        const val DIAG_HELPER_VERSION = "efira-135"
 
         /** [diagProblem] while the modem is missing from the kernel's DIAG driver. */
         const val MODEM_OFF_DIAG = "the modem is not connected to the phone's DIAG driver, so no app can read its logs on this system; levels come from QMI"
@@ -1107,7 +1297,7 @@ class QualcommSource(
         const val DROPS_NEAR_MS = 30_000L
 
         /** modemd/efira-qmid.c VERSION, bumped the same way. */
-        const val QMI_HELPER_VERSION = "6"
+        const val QMI_HELPER_VERSION = "7"
 
         val ROUND = QmiReads.ROUND.map { QmiRequest(it.toInt(16)) }
 
@@ -1150,8 +1340,9 @@ class QualcommSource(
         /** The item's words before the channels, when written from scratch. */
         private val CHANNEL_WORDS = intArrayOf(2, 0, 5, 30, 90, 0, 0)
 
-        /** Low power lasts this long before the lock; sooner, the modem may refuse. */
+        /** The longest wait for low power, and how often the modem is asked for it ([enterLowPower]). */
         const val LPM_SETTLE_MS = 1_200L
+        const val LPM_STEP_MS = 40L
 
         /** The longest wait for the flash sync before a modem restart (an X52 needs over 1.5 s for 40 KiB). */
         const val SYNC_WAIT_MS = 15_000L
@@ -1161,9 +1352,19 @@ class QualcommSource(
         const val RESTART_WAIT_MS = 90_000L
         const val RESTART_SIM_MS = 12_000L
 
+        /** How long a SIM just held to GSM may take to get there (an X52 did in 1–3 s). */
+        const val GSM_ARRIVE_MS = 15_000L
+
+        /** How often the blocked GSM cells are barred again. */
+        const val GSM_BLOCK_AGAIN_MS = 60_000L
+
         /** How often a SIM's app-set PLMN lock is checked, and the minimum gap between two restores. */
         const val PLMN_LOOK_MS = 10_000L
         const val PLMN_AGAIN_MS = 30_000L
+
+        /** Tries to put a PLMN lock back after the radio was off, and the time before the modem is asked for it. */
+        const val PLMN_TRIES = 5
+        const val PLMN_TRY_MS = 60L
     }
 
     /**

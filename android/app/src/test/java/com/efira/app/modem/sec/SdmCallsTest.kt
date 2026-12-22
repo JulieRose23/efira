@@ -1,11 +1,15 @@
 package com.efira.app.modem.sec
 
 import com.efira.app.modem.CallState
+import com.efira.app.modem.RachReason
+import com.efira.app.modem.RachResult
+import com.efira.app.modem.RachTracker
 import com.efira.app.modem.VolteTracker
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.qc.RachAttemptEnd
+import com.efira.app.modem.qc.RachLog
 import com.efira.app.modem.qc.RachTrigger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -102,6 +106,10 @@ class SdmCallsTest {
         assertEquals(13, done.actualTxPower)
         assertEquals(2, done.raRnti)
         assertEquals(19, done.preamble)
+        // The grant (0x1AA18): MCS 0, +6 dB; no blocks while the uplink's width is not known.
+        assertEquals(0, done.grant!!.mcs)
+        assertEquals(6, done.grant!!.tpcDb)
+        assertNull(done.rbCount)
         // The response's own record repeats the attempt: skipped.
         assertNull(SdmDecode.log(QcLogRaw(3, 1_005, 1, SdmRaw.signalCode(0x02, 0x55), hex("01 01 00 13 00 00 00 03 00 00 00 ba 93 00 00")), sdm))
         // With the cell's settings read (0x35 as the helper keeps it, trailing zero dropped), the attempt uses them:
@@ -113,21 +121,84 @@ class SdmCallsTest {
                     mapOf(
                         SdmRaw.key(0x02, 0x35) to SdmItem(100, hex("30 00 18")), SdmRaw.key(0x02, 0x36) to SdmItem(100, hex("02 98")),
                         SdmRaw.key(0x02, 0x37) to SdmItem(100, hex("0a 0a 40")), SdmRaw.key(0x02, 0x38) to SdmItem(100, hex("05")),
+                        // PCI 477, 20 MHz both ways.
+                        SdmRaw.key(0x02, 0x06) to SdmItem(100, hex("05 00 00 00 00 00 00 00 02 00 00 00 04 00 00 00 dd 01 05 00 00 00 00 00 00 00 00 00 00 00")),
                         SdmRaw.key(0x02, 0x13) to SdmItem(100, hex("84 03 00 00 3e 00 00 00 03 00 00 78 05 f4 01 e8 03 00 00 88 2c a4 06")),
                     ),
                 ),
             ),
         )
         SdmDecode.reading(reading, sdm)
-        val settled = SdmDecode.log(QcLogRaw(5, 1_020, 1, SdmRaw.signalCode(0x02, 0x17), hex("64 00 00 00 dd 01 02 00 01 0d 18 aa 01 00 ba 93 03 00 01")), sdm) as RachAttemptEnd
+        // A record repeated without a preamble of its own is the second SIM's access: skipped.
+        assertNull(SdmDecode.log(QcLogRaw(4, 1_015, 1, SdmRaw.signalCode(0x02, 0x17), hex("64 00 00 00 dd 01 02 00 01 0d 18 aa 01 00 ba 93 03 00 01")), sdm))
+        SdmDecode.log(QcLogRaw(5, 1_018, 1, SdmRaw.signalCode(0x02, 0x55), hex("00 01 00 13 00 00 00 00 00 00 00 00 00 00 00")), sdm)
+        // So is one with the ended attempt's C-RNTI, while the SIM's next preamble is out.
+        assertNull(SdmDecode.log(QcLogRaw(5, 1_019, 1, SdmRaw.signalCode(0x02, 0x17), hex("64 00 00 00 dd 01 02 00 01 0d 18 aa 01 00 ba 93 03 00 01")), sdm))
+        val settled = SdmDecode.log(QcLogRaw(6, 1_020, 1, SdmRaw.signalCode(0x02, 0x17), hex("64 00 00 00 dd 01 02 00 01 0d 18 aa 01 00 bb 93 03 00 01")), sdm) as RachAttemptEnd
+        // The grant on 100 blocks: 3 from 13, 56 bits.
+        assertEquals(listOf(13, 3, 7), listOf(settled.rbStart, settled.rbCount, settled.grantBytes))
         assertEquals(48, settled.config!!.preambles)
         assertEquals(-104, settled.config!!.targetPower)
         assertEquals(10, settled.config!!.maxPreambles)
         assertEquals(64, settled.config!!.contentionTimerMs)
         assertEquals(10, settled.txPower)
         assertEquals(true, settled.contention)
-        // A handover: cause 2.
+        // A handover: cause 2. Its dedicated preamble has no contention, so no Msg3 either.
         assertEquals(4, (SdmDecode.log(QcLogRaw(4, 2_000, 1, SdmRaw.signalCode(0x02, 0x55), hex("00 02 00 3e 00 00 00 00 00 00 00 00 00 00 00")), sdm) as RachTrigger).reason)
+        val moved = SdmDecode.log(QcLogRaw(7, 2_010, 1, SdmRaw.signalCode(0x02, 0x17), hex("64 00 00 00 dd 01 02 00 01 0d 18 aa 01 00 bc 93 03 00 01")), sdm) as RachAttemptEnd
+        assertEquals(false, moved.contention)
+        // The settings read are the cell's before the handover.
+        assertNull(moved.config)
+        assertNull(moved.pathLoss)
+        assertNull(moved.grant)
+        assertEquals(false, moved.early)
+    }
+
+    /** Feeds the SIM's random access records: command, modem clock in ms, bytes. */
+    private fun RachTracker.feed(sim: Int, vararg records: Triple<Int, Long, String>) = records.forEach { (command, ms, bytes) ->
+        (SdmDecode.log(QcLogRaw(ms, 50_000 + ms, sim, SdmRaw.signalCode(0x02, command), hex(bytes), tick = ms * 32_768 / 1000), sdm) as? RachLog)?.let(::on)
+    }
+
+    @Test
+    fun aLostContentionUndoesTheAnswerAndTheNextPreambleIsTheSameAccess() {
+        val tracker = RachTracker()
+        val preamble = "00 01 00 1b 00 00 00 00 00 00 00 00 00 00 00"
+        // Answered, then nothing for the 64 ms of the contention timer: 0x15 tells at 70 ms. The next preamble is answered.
+        tracker.feed(
+            1, Triple(0x55, 100, preamble), Triple(0x15, 100, "00 00"), Triple(0x17, 118, "e8 03 01 00 8c 01 02 00 01 01 2c d0 00 00 3e cc 0e 00 01"),
+        )
+        assertEquals(RachResult.SUCCESS, tracker.of(0).single().result)
+        tracker.feed(1, Triple(0x15, 188, "01 01"))
+        assertEquals(RachResult.TIMER_EXPIRED, tracker.of(0).single().result)
+        assertNull(tracker.of(0).single().last!!.contentionPassed)
+        tracker.feed(1, Triple(0x55, 189, preamble), Triple(0x15, 189, "00 00"), Triple(0x17, 200, "e8 03 01 00 8c 01 02 00 02 01 2c d0 00 00 38 9e 0f 00 01"))
+        val access = tracker.of(0).single()
+        assertEquals(listOf(RachResult.TIMER_EXPIRED, RachResult.SUCCESS), access.attempts.map { it.result })
+        assertEquals(2, access.tries)
+        // A note long after the answer is not its own.
+        tracker.feed(1, Triple(0x15, 900, "01 01"))
+        assertEquals(RachResult.SUCCESS, tracker.of(0).single().result)
+    }
+
+    @Test
+    fun theSecondSimsAccessEndsWithItsOwnRecords() {
+        val tracker = RachTracker()
+        val first = "6e 14 00 00 9a 01 08 00 01 13 2c ba 00 00 38 05 07 00 01"
+        tracker.feed(1, Triple(0x55, 100, "00 01 00 18 00 00 00 00 00 00 00 00 00 00 00"), Triple(0x17, 115, first))
+        // The second SIM's preamble goes unanswered once, then gets its response; the modem repeats the first SIM's record.
+        tracker.feed(2, Triple(0x55, 9_000, "00 01 00 06 00 00 00 00 00 00 00 00 00 00 00"), Triple(0x15, 9_020, "01 00"))
+        assertEquals(RachResult.NO_RESPONSE, tracker.of(1).single().result)
+        tracker.feed(2, Triple(0x55, 9_020, "00 01 00 07 00 00 00 00 00 00 00 00 00 00 00"), Triple(0x55, 9_036, "01 01 00 07 00 00 00 0b 00 00 00 c9 aa 00 00"))
+        tracker.feed(1, Triple(0x17, 9_036, first))
+        val access = tracker.of(1).single()
+        assertEquals(RachResult.SUCCESS, access.result)
+        assertEquals(RachReason.CONNECTION_REQUEST, access.reason)
+        assertEquals(2, access.tries)
+        assertEquals(11, access.last!!.timingAdvance)
+        assertEquals(0xAAC9, access.last!!.temporaryRnti)
+        assertEquals(1, tracker.of(0).size)
+        // The copy before the first SIM's first access, ahead of the second SIM's own records.
+        assertNull(SdmDecode.log(QcLogRaw(1, 1_000, 1, SdmRaw.signalCode(0x02, 0x17), hex("00".repeat(10) + "ff".repeat(8) + "00")), SdmState()))
     }
 
     private fun sip(n: Long, up: Boolean, text: String): L3Message {

@@ -1,7 +1,7 @@
 package com.efira.app.modem
 
 /** The 5G-GUTI the network assigned, split into its parts. */
-class NrGuti(val mcc: String, val mnc: String, val amfRegion: Int, val amfSet: Int, val amfPointer: Int, val tmsi: Long) {
+data class NrGuti(val mcc: String, val mnc: String, val amfRegion: Int, val amfSet: Int, val amfPointer: Int, val tmsi: Long) {
     /** AMF region, set and pointer in hex: "C3 220 1A". */
     val amf: String get() = "%02X %03X %02X".format(amfRegion, amfSet, amfPointer)
 

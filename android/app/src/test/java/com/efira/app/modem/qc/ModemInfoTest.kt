@@ -93,6 +93,13 @@ class ModemInfoTest {
     }
 
     @Test
+    fun everySimServiceHasAName() {
+        // TS 31.102 V20.1.0 ends at 152; a number without a name would show as a dash.
+        assertEquals((1..152).toList(), SimFiles.SERVICE_NAMES.keys.toList())
+        assertTrue(SimFiles.SERVICE_NAMES.values.none { it.isBlank() })
+    }
+
+    @Test
     fun theEmergencyCodesAreDecoded() {
         val records = listOf(
             // 112 named "Notruf" in the GSM alphabet, for police, ambulance and fire brigade.

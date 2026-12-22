@@ -30,6 +30,8 @@ class NrCarriersTest {
         )
         val carriers = DiagStats.parse(JSONObject("""{"ok":true,"ms":1000,"carriers":[],"nr":[${nr.joinToString(",")}]}""")).nr
         assertEquals(listOf("PCell", "SCell 1", "SCell 2", "SCell 3"), nrTitles(carriers))
+        // An NR leg beside LTE.
+        assertEquals(listOf("PSCell", "SCell 1", "SCell 2", "SCell 3"), nrTitles(carriers, leg = true))
         val marked = carriers.map { if (it.arfcn == 2_074_267L) it.copy(pscell = true) else it }
         assertEquals(listOf("PCell", "SCell 1", "PSCell", "SCell 2"), nrTitles(marked))
     }

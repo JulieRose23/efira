@@ -272,12 +272,11 @@ int main(void) {
 
     /* 3. A cell listed alone without an uplink names the cell, not its carrier: no width, DL channel or layers of it,
      * in idle and in connected state. With an uplink, or beside other cells, a cell is configuration.
-     * The reader takes the uplink from the word after the DL channel without asking the layout: every layout must
-     * have it there. */
+     * The reader takes the uplink from the word after the DL channel: every layout must have room for it there. */
     int ul_after_dl = 1;
     for (size_t r = 0; r < sizeof B825_ROWS / sizeof B825_ROWS[0]; r++)
-        if (B825_ROWS[r][B825_DL_ARFCN] != FLD(24, 32) || B825_ROWS[r][B825_SIZE] < 11) ul_after_dl = 0;
-    printf("%s B825 layouts: DL channel at bit 24, the uplink word inside the entry\n", ul_after_dl ? "ok  " : "FAIL");
+        if (f_width(B825_ROWS[r][B825_DL_ARFCN]) != 32 || !f_within(f_moved(B825_ROWS[r][B825_DL_ARFCN], 32), B825_ROWS[r][B825_SIZE])) ul_after_dl = 0;
+    printf("%s B825 layouts: the uplink word after the DL channel, inside the entry\n", ul_after_dl ? "ok  " : "FAIL");
     failed |= !ul_after_dl;
     memset(&sims[0], 0, sizeof sims[0]);
     feed_b825(B825_V07_CONN_0806);

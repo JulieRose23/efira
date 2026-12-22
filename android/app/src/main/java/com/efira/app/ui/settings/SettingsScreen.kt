@@ -142,8 +142,13 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
 
                 // Qualcomm with root: DIAG over DCI (coexists with other diagnostic apps) or memory-device mode; a
                 // change restarts the helper. Raw diagnostics in logs are off by default: logs grow many times larger.
-                if (qualcomm || shannon || mediatek || unisoc) {
+                val family = qualcomm || shannon || mediatek || unisoc
+                if (family || samsungWindowOffered) {
                     SettingsGroup(stringResource(R.string.nav_section_modem)) {
+                        // Without root the rest of the group has little to act on.
+                        if (samsungWindowOffered) {
+                            com.efira.app.ui.modem.SamsungServiceModeRow(services.modem)
+                        }
                         AnimatedVisibility(
                             qualcomm,
                             enter = expandVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeIn(tween(FAMILY_MS - 60)),
@@ -167,7 +172,7 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                             unisoc -> R.string.set_raw_diag_hint_unisoc
                             else -> R.string.set_raw_diag_hint_shannon
                         }
-                        AnimatedContent(switchHint, transitionSpec = { fadeIn(tween(FAMILY_MS)) togetherWith fadeOut(tween(FAMILY_MS - 60)) }, label = "rawDiag") { hintRes ->
+                        if (family) AnimatedContent(switchHint, transitionSpec = { fadeIn(tween(FAMILY_MS)) togetherWith fadeOut(tween(FAMILY_MS - 60)) }, label = "rawDiag") { hintRes ->
                             if (hintRes == 0) {
                                 var askAll by rememberSaveable { mutableStateOf(false) }
                                 val hint = if (mediatek) R.string.set_raw_diag_hint_mtk else R.string.set_raw_diag_hint
@@ -199,9 +204,6 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                         }
                         if (shannon && menuPortOffered) {
                             SwitchRow(stringResource(R.string.set_menu_over_port), stringResource(R.string.set_menu_over_port_hint), menuOverPort) { settings.shannonMenuOverPort.set(it) }
-                        }
-                        if (samsungWindowOffered) {
-                            com.efira.app.ui.modem.SamsungServiceModeRow(services.modem)
                         }
                     }
                 }

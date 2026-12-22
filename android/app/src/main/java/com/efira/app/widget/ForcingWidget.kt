@@ -120,7 +120,7 @@ class ForcingWidget : AppWidgetProvider() {
                 if (preset == null) {
                     if (start.any) modem.force(slot, ForcingCommand.ClearAll(start)).let { tell(it.error ?: it.note) }
                 } else {
-                    val result = preset.after(ForcingPresets.of(context).all.value, start).applyFrom(start, { modem.force(slot, it) }) { command ->
+                    val result = preset.after(ForcingPresets.of(context).all.value, start).applyFrom(start, { modem.force(slot, it, hold = true) }, { modem.settleForcing(slot) }) { command ->
                         step = command.describe()
                         push(context)
                     }

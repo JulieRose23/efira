@@ -10,13 +10,13 @@ import android.location.OnNmeaMessageListener
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.location.LocationListenerCompat
 import com.efira.app.R
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import java.util.concurrent.Executors
-import kotlin.math.abs
 
 /** One constellation on one band: satellites seen and used, mean C/N0 of the strongest few. */
 data class GnssBand(val system: String, val band: String, val seen: Int, val used: Int, val cn0: Double?)
@@ -56,7 +56,7 @@ data class GnssState(
     val bands: List<GnssBand>,
     val gains: List<GnssGain>,
     val fix: Location?,
-    /** Phone clock (network time) minus the fix's GNSS time ([Location.getTime]), seconds. */
+    /** The fix's GNSS time ([Location.getTime]) minus the phone's clock at that moment, seconds. */
     val clockGapS: Long?,
     val sats: List<GnssSat> = emptyList(),
     /** Time to first fix since the receiver started, if it started while observed. */
@@ -66,6 +66,8 @@ data class GnssState(
     val leapSeconds: Int? = null,
     /** When the last fix arrived (phone clock). */
     val fixAt: Long? = null,
+    /** The fix's GNSS time against network time; null when that is not known. */
+    val clock: SkyClock.Gap? = null,
 )
 
 /**
@@ -84,14 +86,16 @@ class GnssWatch(private val context: Context) {
         var gains: List<GnssGain> = emptyList()
         var fix: Location? = null
         var fixAt: Long? = null
+        var clockGapS: Long? = null
+        var clock: SkyClock.Gap? = null
         var ttff: Int? = null
         var leap: Int? = null
         var nmea = NmeaReader()
         fun emit() {
             trySend(
                 GnssState(
-                    bands(status), gains, fix, fix?.let { (System.currentTimeMillis() - it.time) / 1000 },
-                    sats = sats(status), ttffMs = ttff, nmea = nmea.state(), leapSeconds = leap, fixAt = fixAt,
+                    bands(status), gains, fix, clockGapS,
+                    sats = sats(status), ttffMs = ttff, nmea = nmea.state(), leapSeconds = leap, fixAt = fixAt, clock = clock,
                 ),
             )
         }
@@ -122,6 +126,9 @@ class GnssWatch(private val context: Context) {
         val listener = LocationListenerCompat { location ->
             fix = location
             fixAt = System.currentTimeMillis()
+            // At the fix's own moment: without new ones it would seem to run away.
+            clockGapS = (location.time - (System.currentTimeMillis() - (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000)) / 1000
+            clock = SkyClock.gap(context, location)
             emit()
         }
         try {
@@ -274,9 +281,6 @@ class GnssWatch(private val context: Context) {
             val a = Math.sin(dLat / 2).let { it * it } + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.sin(dLon / 2).let { it * it }
             return 2 * r * Math.asin(Math.sqrt(a))
         }
-
-        /** True when the gap means the clock is off; a fix's time normally drifts by a second or so. */
-        fun clockOff(gapS: Long?): Boolean = gapS != null && abs(gapS) > 30
     }
 }
 

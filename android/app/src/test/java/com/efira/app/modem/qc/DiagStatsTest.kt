@@ -389,6 +389,28 @@ class DiagStatsTest {
         assertNull(DiagStats.parse(JSONObject("""{"ok":true,"ms":1000,"carriers":[],"nr":[]}""")).nrPrachPower)
     }
 
+    /** The phone's DCIs by aggregation level and format, and connected-mode DRX (efira-131), as an X85's logs gave them. */
+    @Test
+    fun theDciCountsAndDrx() {
+        val stats = DiagStats.parse(JSONObject("""{"ok":true,"ms":1000,"carriers":[],"nr":[
+            {"cc":0,"pcell":true,"pci":610,"arfcn":628800,"tb":88,"sinr_rx":[24.5,22.1,null,20],"csinr_rx":[26,25,24,23.5],"al":[90,5,2,1,0],"dci":[0,10,1,87]},
+            {"cc":1,"pcell":false,"pci":242,"arfcn":372750,"tb":0,"al":[0,0,0,0,0],"dci":[0,0,0,0]}],
+            "drx":{"active":false,"awake":67.1,"t":{"on":10,"idle":200,"long":80,"rtx_dl":8,"rtx_ul":16}}}"""))
+        val drx = DebugDrx(active = false, awake = 67.1, onDurationMs = 10.0, inactivityMs = 200, longCycleMs = 80, retransmissionDown = 8, retransmissionUp = 16)
+        for (read in listOf(stats, DiagStats.parse(JSONObject(stats.toJson().toString())))) {
+            assertEquals(listOf(90, 5, 2, 1, 0), read.nr[0].dciLevels)
+            assertEquals(listOf(0, 10, 1, 87), read.nr[0].dciFormats)
+            // A second without a DCI: the rows stay, with dashes.
+            assertEquals(listOf(0, 0, 0, 0, 0), read.nr[1].dciLevels)
+            assertEquals(drx, read.drx)
+            // Not MediaTek's details: their rows stay away.
+            assertNull(read.debug)
+        }
+        val older = DiagStats.parse(JSONObject("""{"ok":true,"ms":1000,"carriers":[],"nr":[{"cc":0,"pci":610,"arfcn":628800,"tb":1}]}"""))
+        assertNull(older.nr.single().dciLevels)
+        assertNull(older.drx)
+    }
+
     /**
      * NR-DC (efira-70): SCG carriers are marked and the helper's logs are per subscription; both survive a log round
      * trip, anonymized too (they name no cell).

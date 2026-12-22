@@ -156,13 +156,25 @@ class ServiceModeWindowTest {
     }
 
     private class FakeBackend : ServiceModeWindow.Backend {
+        @Volatile
         var allowed = true
+
+        @Volatile
         var active = false
         var rows = 25
         var kind: String? = "SNAPDRAGON_NR"
+
+        /** Where the task is once it is off the display. */
+        @Volatile
+        var where: String? = null
+
+        @Volatile
         var nextOpen: ServiceModeWindow.OpenResult = ServiceModeWindow.OpenResult.Opened("SNAPDRAGON_NR", 1)
-        val opens = ArrayList<Int>()
-        var closes = 0
+
+        /** Everything asked of it, in order: "open 1", "dial", "hint", "front", "close". */
+        val calls: MutableList<String> = Collections.synchronizedList(ArrayList())
+        val opens: List<Int> get() = synchronized(calls) { calls.filter { it.startsWith("open ") }.map { it.split(' ')[1].toInt() } }
+        val closes: Int get() = synchronized(calls) { calls.count { it == "close" } }
 
         /** Answers take this long on the IO pool, as the helper's do; 0: at once. */
         var openMs = 0L
@@ -171,17 +183,32 @@ class ServiceModeWindowTest {
         @Volatile
         var inCheck = false
 
-        override suspend fun ensureAllowed(): Boolean = allowed
+        /** The phone's own screen shows the menu. */
+        @Volatile
+        var onScreen = false
 
-        override suspend fun open(sim: Int): ServiceModeWindow.OpenResult {
-            opens += sim
+        /** What the dialer does with the code; false: there is no dialer. */
+        var dialer: () -> Boolean = { false }
+        val asks: MutableList<Boolean> = Collections.synchronizedList(ArrayList())
+
+        override suspend fun ensureAllowed(ask: Boolean): Boolean {
+            asks += ask
+            return allowed
+        }
+
+        override suspend fun open(sim: Int, anew: Boolean): ServiceModeWindow.OpenResult {
+            calls += "open $sim${if (anew) " anew" else ""}"
             if (openMs > 0) withContext(Dispatchers.IO) { Thread.sleep(openMs) }
             if (nextOpen is ServiceModeWindow.OpenResult.Opened) active = true
             return nextOpen
         }
 
+        @Volatile
+        var checks = 0
+
         override suspend fun check(): ServiceModeWindow.Check {
-            if (checkMs == 0L) return ServiceModeWindow.Check(active, rows, kind)
+            checks++
+            if (checkMs == 0L) return ServiceModeWindow.Check(active, rows, kind, where.takeUnless { active })
             // As the helper: the answer comes after a while, and after close() it says "not active".
             return withContext(Dispatchers.IO) {
                 inCheck = true
@@ -191,11 +218,28 @@ class ServiceModeWindowTest {
             }
         }
 
+        override suspend fun onScreen(): Boolean = onScreen
+
+        override suspend fun dial(): Boolean {
+            calls += "dial"
+            return dialer()
+        }
+
+        override fun hint() {
+            calls += "hint"
+        }
+
+        override suspend fun front() {
+            calls += "front"
+        }
+
         override fun close() {
-            closes++
+            calls += "close"
             active = false
         }
     }
+
+    private class Choices(@Volatile override var on: Boolean = false, @Volatile override var sim: Int = 1) : ServiceModeWindow.Stored
 
     private fun window(
         scope: CoroutineScope,
@@ -203,7 +247,9 @@ class ServiceModeWindowTest {
         reading: () -> ServiceModeReading,
         clock: () -> Long = System::currentTimeMillis,
         unlocked: () -> Boolean = { true },
-        sim: IntArray = intArrayOf(1),
+        stored: ServiceModeWindow.Stored = Choices(),
+        dataSim: () -> Int? = { null },
+        waits: ServiceModeWindow.Waits = WAITS,
         onScreenOff: ((() -> Unit) -> Unit) = { },
     ) = ServiceModeWindow(
         supported = { true },
@@ -214,120 +260,391 @@ class ServiceModeWindowTest {
             undo
         },
         backend = backend,
-        readSim = { sim[0] },
-        saveSim = { sim[0] = it },
+        stored = stored,
         reader = reading,
-        pollMs = 25L,
+        dataSim = dataSim,
+        waits = waits,
         clock = clock,
         scope = scope,
     )
 
-    @Test
-    fun readingOnlyWithFreshFiguresAndRecoversAfterScreenOff() = runBlocking {
+    /** Fresh figures of SIM [sim] that reached a reading, from a page logging rows now. */
+    private fun figures(sim: Int) = ServiceModeReading(true, sim - 1, ServiceModeKind.SNAPDRAGON_NR, merged = true, rowAt = System.currentTimeMillis())
+
+    private fun run(test: suspend CoroutineScope.(CoroutineScope) -> Unit) = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            var isUnlocked = true
-            var screenOff: (() -> Unit)? = null
-            var reading = ServiceModeReading(true, 1, ServiceModeKind.SNAPDRAGON_NR, merged = true)
-            val sim = intArrayOf(2)
-            val backend = FakeBackend()
-            val window = window(scope, backend, { reading }, unlocked = { isUnlocked }, sim = sim, onScreenOff = { screenOff = it })
-
-            window.start()
-            waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
-            assertEquals(listOf(2), backend.opens)
-            assertEquals("ServiceMode window: reading (SIM 2)", window.status)
-
-            // Screen off: the activity pauses -> WAITING_UNLOCK; unlock re-opens.
-            isUnlocked = false
-            screenOff?.invoke()
-            backend.active = false
-            waitUntil { window.state.value.phase == ServiceModeWindow.Phase.WAITING_UNLOCK }
-            isUnlocked = true
-            waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING && backend.opens.size == 2 }
-
-            // Closed while unlocked: never shown as reading.
-            reading = ServiceModeReading.NONE
-            backend.active = false
-            waitUntil { window.state.value.phase == ServiceModeWindow.Phase.SETUP_REQUIRED }
-            assertEquals(ServiceModeWindow.Reason.CLOSED, window.state.value.reason)
-            assertTrue(backend.closes >= 1)
-
-            window.stop()
-            assertEquals(ServiceModeWindow.Phase.OFF, window.state.value.phase)
+            test(scope)
         } finally {
             scope.cancel()
         }
     }
 
     @Test
-    fun noReadingsWithItsReasonAfterTenSeconds() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
-            var now = 1_000_000L
-            var reading = ServiceModeReading(false, null, ServiceModeKind.MENU)
-            val backend = FakeBackend().apply { rows = 0; kind = "MENU" }
-            val window = window(scope, backend, { reading }, clock = { now })
-            window.start()
-            // Open but nothing read yet: still starting, not "reading".
-            waitUntil { backend.opens.size == 1 }
-            delay(100L)
-            assertEquals(ServiceModeWindow.Phase.STARTING, window.state.value.phase)
-            now += ServiceModeWindow.NO_READINGS_MS
-            waitUntil { window.state.value.phase == ServiceModeWindow.Phase.NO_READINGS }
-            assertEquals(ServiceModeWindow.Reason.MENU, window.state.value.reason)
+    fun readingOnlyWithFreshFiguresAndRecoversAfterScreenOff() = run { scope ->
+        var isUnlocked = true
+        var screenOff: (() -> Unit)? = null
+        var reading = figures(2)
+        val stored = Choices(sim = 2)
+        val backend = FakeBackend()
+        val window = window(scope, backend, { reading }, unlocked = { isUnlocked }, stored = stored, onScreenOff = { screenOff = it })
+        assertNull(window.status)
 
-            // Rows arrive but are not read.
-            backend.rows = 25
-            backend.kind = "UNKNOWN"
-            reading = ServiceModeReading(false, null, ServiceModeKind.UNKNOWN)
-            waitUntil { window.state.value.reason == ServiceModeWindow.Reason.UNREAD }
+        assertNull(window.openOn)
+        window.turnOn()
+        assertTrue(stored.on)
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
+        assertEquals(listOf(2), backend.opens)
+        assertEquals(1, window.openOn)
+        assertEquals("ServiceMode window: reading (SIM 2)", window.status)
 
-            // Silent.
-            backend.rows = 0
-            backend.kind = null
-            reading = ServiceModeReading.NONE
-            waitUntil { window.state.value.reason == ServiceModeWindow.Reason.SILENT }
+        // Rows coming in say the window is there: the helper is not asked.
+        delay(100L)
+        assertEquals(0, backend.checks)
 
-            // Figures of the other SIM.
-            reading = ServiceModeReading(true, 1, ServiceModeKind.SNAPDRAGON_NR, merged = true)
-            waitUntil { window.state.value.reason == ServiceModeWindow.Reason.OTHER_SIM }
+        // Screen off: the activity pauses -> WAITING_UNLOCK; unlock re-opens.
+        isUnlocked = false
+        screenOff?.invoke()
+        backend.active = false
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.WAITING_UNLOCK }
+        assertEquals(1, backend.checks)
+        assertNull(window.openOn)
+        isUnlocked = true
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING && backend.opens.size == 2 }
 
-            // This SIM's page, but no SIM is on its cell: nothing reaches the readings.
-            reading = ServiceModeReading(true, 0, ServiceModeKind.SNAPDRAGON_NR, merged = false)
-            waitUntil { window.state.value.reason == ServiceModeWindow.Reason.NO_MATCH }
+        // Closed while unlocked: opened again, and not shown as reading without figures.
+        reading = ServiceModeReading.NONE
+        backend.active = false
+        waitUntil { backend.opens.size == 3 }
+        assertEquals(ServiceModeWindow.Phase.STARTING, window.state.value.phase)
+        reading = figures(2)
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
 
-            // Figures of this SIM.
-            reading = ServiceModeReading(true, 0, ServiceModeKind.SNAPDRAGON_NR, merged = true)
-            waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
-        } finally {
-            scope.cancel()
-        }
+        window.turnOff()
+        assertEquals(ServiceModeWindow.State(sim = 2), window.state.value)
+        assertFalse(stored.on)
+        assertEquals(1, backend.closes)
     }
 
     @Test
-    fun simChosenWhileStartingReopensOnThatSim() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
-            var reading = ServiceModeReading(false, null, ServiceModeKind.MENU)
-            val sim = intArrayOf(1)
-            val backend = FakeBackend()
-            val window = window(scope, backend, { reading }, sim = sim)
-            window.start()
-            // Open, nothing read yet: still starting.
-            waitUntil { backend.opens.size == 1 }
-            delay(100L)
-            assertEquals(ServiceModeWindow.Phase.STARTING, window.state.value.phase)
-
-            window.selectSim(2)
-            assertEquals(2, sim[0])
-            waitUntil { backend.opens == listOf(1, 2) }
-            reading = ServiceModeReading(true, 1, ServiceModeKind.SNAPDRAGON_NR, merged = true)
-            waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
-            assertEquals(2, window.state.value.sim)
-        } finally {
-            scope.cancel()
+    fun closedAgainAndAgainItPausesBeforeTheNextTry() = run { scope ->
+        val backend = FakeBackend()
+        val window = window(scope, backend, { if (backend.active) figures(1) else ServiceModeReading.NONE }, waits = ServiceModeWindow.Waits(check = 25L, quick = 5L, closed = 700L))
+        window.turnOn()
+        repeat(4) { time ->
+            waitUntil { backend.opens.size == time + 1 && window.state.value.phase == ServiceModeWindow.Phase.READING }
+            backend.active = false
         }
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.SETUP_REQUIRED }
+        assertEquals(ServiceModeWindow.Reason.CLOSED, window.state.value.reason)
+        assertEquals(1, backend.closes)
+        assertEquals(4, backend.opens.size)
+        waitUntil { backend.opens.size == 5 && window.state.value.phase == ServiceModeWindow.Phase.READING }
+    }
+
+    @Test
+    fun noReadingsWithItsReasonAfterTenSeconds() = run { scope ->
+        var now = 1_000_000L
+        var reading = ServiceModeReading(false, null, ServiceModeKind.MENU)
+        val backend = FakeBackend().apply { rows = 0; kind = "MENU" }
+        val window = window(scope, backend, { reading }, clock = { now })
+        window.turnOn()
+        // Open but nothing read yet: still starting, not "reading".
+        waitUntil { backend.opens.size == 1 }
+        delay(100L)
+        assertEquals(ServiceModeWindow.Phase.STARTING, window.state.value.phase)
+        now += ServiceModeWindow.NO_READINGS_MS
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.NO_READINGS }
+        assertEquals(ServiceModeWindow.Reason.MENU, window.state.value.reason)
+
+        // Rows arrive but are not read.
+        backend.rows = 25
+        backend.kind = "UNKNOWN"
+        reading = ServiceModeReading(false, null, ServiceModeKind.UNKNOWN)
+        waitUntil { window.state.value.reason == ServiceModeWindow.Reason.UNREAD }
+
+        // Silent.
+        backend.rows = 0
+        backend.kind = null
+        reading = ServiceModeReading.NONE
+        waitUntil { window.state.value.reason == ServiceModeWindow.Reason.SILENT }
+
+        // Figures of the other SIM: the menu is opened anew once; still the other SIM's, that is said.
+        reading = figures(2)
+        waitUntil { backend.opens.size == 2 }
+        assertEquals("open 1 anew", backend.calls.last())
+        now += ServiceModeWindow.NO_READINGS_MS
+        waitUntil { window.state.value.reason == ServiceModeWindow.Reason.OTHER_SIM }
+        assertEquals(2, backend.opens.size)
+
+        // This SIM's page, but no SIM is on its cell: nothing reaches the readings.
+        reading = ServiceModeReading(true, 0, ServiceModeKind.SNAPDRAGON_NR, merged = false)
+        waitUntil { window.state.value.reason == ServiceModeWindow.Reason.NO_MATCH }
+
+        // Figures of this SIM.
+        reading = figures(1)
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
+
+        // Gone again: kept as reading for a while, then none.
+        reading = ServiceModeReading.NONE
+        delay(100L)
+        assertEquals(ServiceModeWindow.Phase.READING, window.state.value.phase)
+        now += ServiceModeWindow.NO_READINGS_MS
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.NO_READINGS }
+    }
+
+    @Test
+    fun simChosenWhileStartingReopensOnThatSim() = run { scope ->
+        var reading = ServiceModeReading(false, null, ServiceModeKind.MENU)
+        val stored = Choices(sim = 1)
+        val backend = FakeBackend()
+        val window = window(scope, backend, { reading }, stored = stored)
+        window.turnOn()
+        // Open, nothing read yet: still starting.
+        waitUntil { backend.opens.size == 1 }
+        delay(100L)
+        assertEquals(ServiceModeWindow.Phase.STARTING, window.state.value.phase)
+
+        window.selectSim(2)
+        assertEquals(2, stored.sim)
+        waitUntil { backend.opens == listOf(1, 2) }
+        reading = figures(2)
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
+        assertEquals(2, window.state.value.sim)
+    }
+
+    @Test
+    fun autoReadsTheSimOnThePages() = run { scope ->
+        var data: Int? = 2
+        val stored = Choices(sim = ServiceModeWindow.AUTO)
+        val backend = FakeBackend()
+        val window = window(scope, backend, { figures(backend.opens.lastOrNull() ?: 1) }, stored = stored, dataSim = { data })
+        // Nothing on the pages yet: the data SIM.
+        window.turnOn()
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
+        assertEquals(listOf(2), backend.opens)
+        assertTrue(window.state.value.auto)
+        assertTrue(window.state.value.covers(0) && window.state.value.covers(1))
+
+        // The same SIM comes up on the pages: nothing to do; a SIM passed on the way is not gone to.
+        window.follow(1)
+        window.follow(0)
+        window.follow(1)
+        delay(WAITS.follow * 3)
+        assertEquals(listOf(2), backend.opens)
+
+        window.follow(0)
+        waitUntil { backend.opens == listOf(2, 1) && window.state.value.phase == ServiceModeWindow.Phase.READING }
+        assertEquals("ServiceMode window: reading (SIM 1, auto)", window.status)
+
+        // The user's own choice stays, whatever the pages show.
+        window.selectSim(1)
+        assertFalse(window.state.value.auto)
+        assertFalse(window.state.value.covers(1))
+        window.follow(1)
+        delay(WAITS.follow * 3)
+        assertEquals(listOf(2, 1), backend.opens)
+
+        // Back to Auto: to the SIM on the pages at once.
+        data = null
+        window.selectSim(ServiceModeWindow.AUTO)
+        waitUntil { backend.opens == listOf(2, 1, 2) }
+        assertEquals(ServiceModeWindow.AUTO, stored.sim)
+        assertFalse(backend.calls.toString(), "close" in backend.calls)
+    }
+
+    @Test
+    fun startsByItselfOnceSwitchedOnAndLeavesTheMenuOnTheScreen() = run { scope ->
+        val stored = Choices(on = false)
+        val backend = FakeBackend().apply { onScreen = true }
+        var reading = ServiceModeReading.NONE
+        var now = 1_000_000L
+        val window = window(scope, backend, { reading }, clock = { now }, stored = stored)
+        window.wake()
+        delay(100L)
+        assertEquals(ServiceModeWindow.Phase.OFF, window.state.value.phase)
+        assertTrue(backend.asks.isEmpty())
+
+        // The menu is on the phone's own screen: read from there, no window.
+        stored.on = true
+        reading = figures(1).copy(rowAt = now)
+        window.wake()
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
+        assertTrue(window.state.value.onScreen)
+        assertEquals("ServiceMode window: reading (SIM 1, from the screen)", window.status)
+        assertEquals(emptyList<Int>(), backend.opens)
+        // By itself it never asks for Shizuku.
+        assertEquals(listOf(false), backend.asks.toList())
+        window.wake()
+        assertEquals(1, backend.asks.size)
+
+        // The person goes on to the other SIM's page there.
+        now += ServiceModeWindow.NO_READINGS_MS
+        reading = figures(2).copy(rowAt = now)
+        waitUntil { window.state.value.reason == ServiceModeWindow.Reason.OTHER_SIM }
+        assertTrue(window.state.value.onScreen)
+
+        // Another SIM picked in the app meanwhile: the menu still stays where it is.
+        window.selectSim(2)
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING && window.state.value.sim == 2 }
+        window.selectSim(1)
+        delay(100L)
+        assertEquals(emptyList<Int>(), backend.opens)
+
+        // Left: taken into the window.
+        backend.onScreen = false
+        now += 3_000L
+        reading = ServiceModeReading.NONE
+        waitUntil { backend.opens == listOf(1) }
+        reading = figures(1)
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING && !window.state.value.onScreen }
+
+        // The person opens the menu again: Android moves the task to the phone's screen, its SIM menu first. Left there,
+        // then taken back.
+        backend.onScreen = true
+        backend.where = "display 0, resumed"
+        reading = ServiceModeReading(false, null, ServiceModeKind.MENU, rowAt = now)
+        backend.active = false
+        waitUntil { window.state.value.onScreen }
+        reading = figures(1).copy(rowAt = now)
+        delay(100L)
+        assertEquals(1, backend.opens.size)
+        backend.onScreen = false
+        now += 3_000L
+        waitUntil { backend.opens.size == 2 && !window.state.value.onScreen }
+    }
+
+    @Test
+    fun aShortPauseInTheReadingKeepsTheWindow() = run { scope ->
+        val stored = Choices(on = true)
+        val backend = FakeBackend()
+        val window = window(scope, backend, { figures(1) }, stored = stored, waits = ServiceModeWindow.Waits(check = 25L, quick = 5L, rest = 300L))
+        // Known from the start, before the modem is read.
+        assertTrue(window.state.value.on && window.state.value.covers(0) && !window.state.value.covers(1))
+        window.wake()
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
+        window.rest()
+        delay(100L)
+        window.wake()
+        delay(400L)
+        assertEquals(ServiceModeWindow.Phase.READING, window.state.value.phase)
+        assertEquals(1, backend.opens.size)
+
+        // Over: closed, with the switch left on, so the SIM's pages stay.
+        window.rest()
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.OFF }
+        assertTrue(stored.on)
+        assertTrue(window.state.value.covers(0))
+        assertEquals("ServiceMode window: on, not started", window.status)
+        assertEquals(1, backend.closes)
+        window.wake()
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
+    }
+
+    @Test
+    fun theDialerOpensTheMenuWhenTheUserAsked() = run { scope ->
+        val gone = ServiceModeWindow.parseOpen("error|no_recent|ServiceMode task is not in Recents|Permission Denial")
+        val stored = Choices(on = true)
+        val backend = FakeBackend().apply { nextOpen = gone }
+        var reading = ServiceModeReading.NONE
+        val window = window(scope, backend, { reading }, stored = stored)
+
+        // By itself: no dialer, only a note of what is left to do.
+        window.wake()
+        waitUntil { window.state.value.reason == ServiceModeWindow.Reason.NOT_IN_RECENTS }
+        assertEquals(ServiceModeWindow.Phase.SETUP_REQUIRED, window.state.value.phase)
+        delay(100L)
+        assertEquals(listOf("open 1", "close"), backend.calls.toList())
+
+        // Asked: the dialer with the code; the menu comes up, the app comes back, the window opens.
+        backend.dialer = {
+            backend.nextOpen = ServiceModeWindow.OpenResult.Opened("EXYNOS_LTE", null)
+            scope.launch {
+                delay(100L)
+                reading = ServiceModeReading(false, null, ServiceModeKind.MENU, rowAt = System.currentTimeMillis())
+            }
+            true
+        }
+        val phases = Collections.synchronizedList(ArrayList<ServiceModeWindow.Phase>())
+        val watching = scope.launch(Dispatchers.Unconfined) { window.state.collect { phases += it.phase } }
+        window.turnOn()
+        waitUntil { backend.opens.size == 3 }
+        reading = figures(1)
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING }
+        watching.cancel()
+        assertEquals(listOf("open 1", "close", "open 1", "dial", "front", "open 1"), backend.calls.toList())
+        assertTrue(phases.toString(), ServiceModeWindow.Phase.DIALING in phases)
+        assertFalse(phases.toString(), ServiceModeWindow.Phase.ERROR in phases)
+    }
+
+    @Test
+    fun withoutTheMenuItWaitsForTheUserToOpenIt() = run { scope ->
+        var now = 1_000_000L
+        val backend = FakeBackend().apply { nextOpen = ServiceModeWindow.parseOpen("error|no_recent|ServiceMode task is not in Recents|") }
+        var reading = ServiceModeReading.NONE
+        // No dialer either.
+        val window = window(scope, backend, { reading }, clock = { now })
+        window.turnOn()
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.SETUP_REQUIRED }
+        assertEquals("ServiceMode window: setup required (not_in_recents: ServiceMode task is not in Recents)", window.status)
+        assertEquals(listOf("open 1", "dial", "close"), backend.calls.toList())
+
+        // Dialed by hand: read from the screen while it is there, and taken once it is left.
+        backend.nextOpen = ServiceModeWindow.OpenResult.Opened("EXYNOS_LTE", null)
+        backend.onScreen = true
+        now += 1_000L
+        reading = figures(1).copy(rowAt = now)
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING && window.state.value.onScreen }
+        assertEquals(1, backend.opens.size)
+        backend.onScreen = false
+        now += 3_000L
+        waitUntil { backend.opens.size == 2 }
+    }
+
+    @Test
+    fun aFailedOpenIsTriedAgainAFewTimes() = run { scope ->
+        val backend = FakeBackend().apply { nextOpen = ServiceModeWindow.parseOpen("error|failed|DeadObjectException|") }
+        val window = window(scope, backend, { ServiceModeReading.NONE }, waits = ServiceModeWindow.Waits(check = 25L, quick = 5L, retries = listOf(20L, 40L)))
+        window.turnOn()
+        waitUntil { backend.opens.size == 3 }
+        delay(200L)
+        assertEquals(3, backend.opens.size)
+        assertEquals(ServiceModeWindow.Phase.ERROR, window.state.value.phase)
+        assertEquals("ServiceMode window: other: DeadObjectException", window.status)
+
+        // The user's own try starts over.
+        backend.nextOpen = ServiceModeWindow.OpenResult.Opened("EXYNOS_LTE", null)
+        window.turnOn()
+        waitUntil { backend.opens.size == 4 && backend.active }
+    }
+
+    @Test
+    fun aMenuThatStaysSilentIsMadeAgainAtOnce() = run { scope ->
+        val backend = FakeBackend().apply { nextOpen = ServiceModeWindow.parseOpen("error|timeout|ServiceMode logged nothing from the virtual display|") }
+        val window = window(scope, backend, { ServiceModeReading.NONE }, waits = ServiceModeWindow.Waits(check = 25L, quick = 5L, retries = listOf(200L)))
+        window.turnOn()
+        waitUntil { backend.opens.size == 2 }
+        assertEquals("open 1 anew", backend.calls.last { it.startsWith("open") })
+        waitUntil { window.state.value.reason == ServiceModeWindow.Reason.SILENT }
+        delay(100L)
+        assertEquals(2, backend.opens.size)
+    }
+
+    @Test
+    fun withoutShizukuNothingIsOpened() = run { scope ->
+        val stored = Choices()
+        val backend = FakeBackend().apply { allowed = false }
+        val window = window(scope, backend, { figures(1) }, stored = stored)
+        window.turnOn()
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.ERROR }
+        assertEquals(ServiceModeWindow.Reason.NO_SHIZUKU, window.state.value.reason)
+        assertEquals(listOf(true), backend.asks.toList())
+        assertTrue(backend.opens.isEmpty())
+
+        // Allowed later, the next reading through Shizuku starts it.
+        backend.allowed = true
+        waitUntil { window.wake(); window.state.value.phase == ServiceModeWindow.Phase.READING }
+        assertEquals(1, backend.opens.size)
     }
 
     @Test
@@ -403,60 +720,45 @@ class ServiceModeWindowTest {
     }
 
     @Test
-    fun stopDuringACheckEndsOffWithOneClose() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
-            val backend = FakeBackend().apply { checkMs = 300L }
-            val window = window(scope, backend, { ServiceModeReading(true, 0, ServiceModeKind.SNAPDRAGON_NR, merged = true) })
-            window.start()
-            waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING && backend.inCheck }
-            window.stop()
-            delay(600L)
-            assertEquals(ServiceModeWindow.Phase.OFF, window.state.value.phase)
-            assertEquals(1, backend.closes)
-        } finally {
-            scope.cancel()
-        }
+    fun stopDuringACheckEndsOffWithOneClose() = run { scope ->
+        val backend = FakeBackend().apply { checkMs = 300L }
+        val window = window(scope, backend, { figures(1).copy(rowAt = 0L) })
+        window.turnOn()
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING && backend.inCheck }
+        window.stop()
+        delay(600L)
+        assertEquals(ServiceModeWindow.Phase.OFF, window.state.value.phase)
+        assertEquals(1, backend.closes)
     }
 
     @Test
-    fun simChangeDuringACheckNeverPassesThroughSetup() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
-            var reading = ServiceModeReading(true, 0, ServiceModeKind.SNAPDRAGON_NR, merged = true)
-            val backend = FakeBackend().apply { checkMs = 300L }
-            val window = window(scope, backend, { reading }, sim = intArrayOf(1))
-            val phases = Collections.synchronizedList(ArrayList<ServiceModeWindow.Phase>())
-            scope.launch { window.state.collect { phases += it.phase } }
-            window.start()
-            waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING && backend.inCheck }
-            backend.openMs = 300L
-            window.selectSim(2)
-            reading = ServiceModeReading(true, 1, ServiceModeKind.SNAPDRAGON_NR, merged = true)
-            waitUntil { backend.opens == listOf(1, 2) && window.state.value.phase == ServiceModeWindow.Phase.READING }
-            assertEquals(2, window.state.value.sim)
-            assertFalse(phases.toString(), ServiceModeWindow.Phase.SETUP_REQUIRED in phases)
-            assertEquals(0, backend.closes)
-        } finally {
-            scope.cancel()
-        }
+    fun simChangeDuringACheckNeverPassesThroughSetup() = run { scope ->
+        var reading = figures(1).copy(rowAt = 0L)
+        val backend = FakeBackend().apply { checkMs = 300L }
+        val window = window(scope, backend, { reading })
+        val phases = Collections.synchronizedList(ArrayList<ServiceModeWindow.Phase>())
+        scope.launch { window.state.collect { phases += it.phase } }
+        window.turnOn()
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.READING && backend.inCheck }
+        backend.openMs = 300L
+        window.selectSim(2)
+        reading = figures(2).copy(rowAt = 0L)
+        waitUntil { backend.opens == listOf(1, 2) && window.state.value.phase == ServiceModeWindow.Phase.READING }
+        assertEquals(2, window.state.value.sim)
+        assertFalse(phases.toString(), ServiceModeWindow.Phase.SETUP_REQUIRED in phases)
+        assertEquals(0, backend.closes)
     }
 
     @Test
-    fun helperErrorsBecomeReasons() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
-            val backend = FakeBackend().apply {
-                nextOpen = ServiceModeWindow.parseOpen("error|no_sim_row|SIM 1 row not found|displays 0,7, ours 7: no text")
-            }
-            val window = window(scope, backend, { ServiceModeReading.NONE })
-            window.start()
-            waitUntil { window.state.value.phase == ServiceModeWindow.Phase.SETUP_REQUIRED }
-            assertEquals(ServiceModeWindow.Reason.NO_SIM_ROW, window.state.value.reason)
-            assertTrue(ServiceModeTrace.text()!!.contains("no_sim_row: SIM 1 row not found [displays 0,7, ours 7: no text]"))
-        } finally {
-            scope.cancel()
+    fun helperErrorsBecomeReasons() = run { scope ->
+        val backend = FakeBackend().apply {
+            nextOpen = ServiceModeWindow.parseOpen("error|no_sim_row|SIM 1 row not found|displays 0,7, ours 7: no text")
         }
+        val window = window(scope, backend, { ServiceModeReading.NONE })
+        window.turnOn()
+        waitUntil { window.state.value.phase == ServiceModeWindow.Phase.SETUP_REQUIRED }
+        assertEquals(ServiceModeWindow.Reason.NO_SIM_ROW, window.state.value.reason)
+        assertTrue(ServiceModeTrace.text()!!.contains("no_sim_row: SIM 1 row not found [displays 0,7, ours 7: no text]"))
 
         assertEquals(ServiceModeWindow.Reason.NOT_IN_RECENTS, (ServiceModeWindow.parseOpen("error|no_recent|ServiceMode task is not in Recents|") as ServiceModeWindow.OpenResult.SetupRequired).reason)
         assertEquals(ServiceModeWindow.Reason.DUMP_FAILED, (ServiceModeWindow.parseOpen("error|dump_failed|ERROR: could not get idle state.|BASIC INFORMATION") as ServiceModeWindow.OpenResult.SetupRequired).reason)
@@ -465,6 +767,43 @@ class ServiceModeWindowTest {
         assertEquals(ServiceModeWindow.Check(true, 12, "MENU"), ServiceModeWindow.parseCheck("active|1|12|MENU"))
         assertEquals(ServiceModeWindow.Check(false, 0, null), ServiceModeWindow.parseCheck("active|0|0|-"))
         assertEquals(ServiceModeWindow.Check(false), ServiceModeWindow.parseCheck(null))
+        for (reply in listOf("opened|7|814|EXYNOS_LTE|-", "error|no_recent|x|", "active|1|2|-|", "place|not running", "pressed|1", "closed")) assertTrue(reply, ServiceModeWindow.isReplyLine(reply))
+        assertFalse(ServiceModeWindow.isReplyLine("step|1797762390123|menu"))
+    }
+
+    @Test
+    fun aStartWithoutTheCodeIsToldFromARefusedOne() {
+        assertNull(ServiceModeHelper.refusal("Starting: Intent { cmp=com.sec.android.RilServiceModeApp/.ServiceModeApp (has extras) }\n"))
+        val denied = """
+            Starting: Intent { cmp=com.sec.android.RilServiceModeApp/.ServiceModeApp (has extras) }
+
+            Exception occurred while executing 'start':
+            java.lang.SecurityException: Permission Denial: starting Intent { flg=0x10000000 cmp=com.sec.android.RilServiceModeApp/.ServiceModeApp (has extras) } from null (pid=9120, uid=2000) requires a permission
+        """.trimIndent()
+        assertTrue(ServiceModeHelper.refusal(denied)!!.startsWith("java.lang.SecurityException: Permission Denial: starting Intent"))
+        val missing = """
+            Starting: Intent { cmp=com.sec.android.RilServiceModeApp/.ServiceModeApp }
+            Error type 3
+            Error: Activity class {com.sec.android.RilServiceModeApp/com.sec.android.RilServiceModeApp.ServiceModeApp} does not exist.
+        """.trimIndent()
+        assertEquals("Error: Activity class {com.sec.android.RilServiceModeApp/com.sec.android.RilServiceModeApp.ServiceModeApp} does not exist.", ServiceModeHelper.refusal(missing))
+        assertEquals("no answer from am", ServiceModeHelper.refusal(""))
+
+        assertEquals("com.samsung.android.dialer", ServiceModeHelper.parsePackage("topResumedActivity=ActivityRecord{29418067 u0 com.samsung.android.dialer/.DialtactsActivity t52}"))
+        assertEquals("com.efira.app", ServiceModeHelper.parsePackage("mResumedActivity: ActivityRecord{111 u10 com.efira.app/.MainActivity t41}"))
+        assertNull(ServiceModeHelper.parsePackage("mResumedActivity: null"))
+
+        // The code dialed on the phone starts the menu; Recents, and we from there, start it with a flag of theirs.
+        val start = "1797940786.044  2237  3526 I ActivityTaskManager: START u0 {flg=0x10000000 cmp=com.sec.android.RilServiceModeApp/.ServiceModeApp (has extras)} from uid 1001"
+        assertTrue(ServiceModeHelper.isDialed(start))
+        assertTrue(ServiceModeHelper.isDialed(start.replace("flg=0x10000000 ", "").replace("from uid 1001", "with LAUNCH_MULTIPLE from uid 1001 (rr=null) (BAL_ALLOW_VISIBLE_WINDOW) result code=0")))
+        assertFalse(ServiceModeHelper.isDialed(start.replace("0x10000000", "0x10100000")))
+        assertFalse(ServiceModeHelper.isDialed(start.replace("com.sec.android.RilServiceModeApp/.ServiceModeApp", "com.samsung.android.dialer/.DialtactsActivity")))
+        assertFalse(ServiceModeHelper.isDialed("1797940786.044  2237  3526 I ActivityTaskManager: Displayed com.sec.android.RilServiceModeApp/.ServiceModeApp: +210ms"))
+    }
+
+    private companion object {
+        val WAITS = ServiceModeWindow.Waits(check = 25L, quick = 5L, follow = 60L)
     }
 
     private suspend fun waitUntil(timeoutMs: Long = 2_000L, check: () -> Boolean) {

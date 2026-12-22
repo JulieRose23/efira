@@ -56,7 +56,7 @@
 #include "efira_socket.h"
 
 /* The app checks the version and replaces a helper of another build with its own. */
-#define HELPER_VERSION "efira-125"
+#define HELPER_VERSION "efira-135"
 /* The socket name; "-name <abstract name>" overrides it, so two helper builds can run on one phone. */
 static const char *socket_name = "efira_diag";
 #define WATCHDOG_MS 15000             /* the app asks about once a second; after this much silence the helper exits */
@@ -88,7 +88,7 @@ static struct {
 } diag;
 
 /* A modem whose logs are read, through its own DCI client. A phone has one or the other, and briefly at the start may
- * have both open (diag_start). */
+ * have both open (diag_start); beside an X50 both stay (diag_second.h). */
 struct source {
     int processor;          /* where libdiag says it is */
     int client;             /* the client's handle, while [open] */
@@ -108,7 +108,10 @@ static uint16_t CODES[] = {
     0x1077, 0x1078, 0x1079, 0x107C, 0x107E, 0x108B, 0x1093, 0x1183, 0x119B, 0x119D,
     /* IMS: RoHC compressed and decompressed packets, every RTP and RTCP packet of a call (diag_ims.h), SIP messages,
      * CGPS positioning TX/RX (LPP / SUPL ULP), RTP loss and voice service headers (speech bytes stripped in raw_keep). */
-    0x1361, 0x1362, 0x1386, 0x1387, 0x1568, 0x1569, 0x156A, 0x156E, 0x1914, 0x1915,
+    0x1361, 0x1362, 0x1386, 0x1387,
+    /* GNSS RF hardware status: names the transceiver (the app reads it from "raw") */
+    0x147E,
+    0x1568, 0x1569, 0x156A, 0x156E, 0x1914, 0x1915,
     /* WCDMA: cell reselection, power control, PRACH, BLER, RRC state and cell id, RRC signalling, RLC AM, RACH,
      * AGC, PN search, active set, HSDPA, HSUPA */
     0x4005, 0x4023, 0x410D, 0x4116, 0x4125, 0x4127, 0x412F, 0x4138, 0x414A, 0x4160, 0x4176, 0x4179, 0x41AC,
@@ -138,7 +141,7 @@ static uint16_t CODES[] = {
     0xB24E, 0xB250,
     /* NR: NAS, RRC, combinations, PDCP and RLC counters, MAC, random access, the physical layer */
     0xB800, 0xB801, 0xB80A, 0xB80B, 0xB821, 0xB823, 0xB825, 0xB826, 0xB842, 0xB84D,
-    0xB860, 0xB868, 0xB883, 0xB884, 0xB887, 0xB889, 0xB88A,
+    0xB860, 0xB868, 0xB883, 0xB884, 0xB885, 0xB887, 0xB889, 0xB88A, 0xB890, 0xB891,
     0xB8A7, 0xB8D2, 0xB8D8, 0xB8DD,
     /* NR measurements */
     0xB96A, 0xB975, 0xB97F,
@@ -293,8 +296,7 @@ static void *sip_cap_loop(void *arg) {
         }
         if (pf[0].revents & (POLLIN | POLLHUP | POLLERR)) break;
         pthread_mutex_lock(&sip_lock);
-        if (xfrm_i >= 0 && (pf[xfrm_i].revents & (POLLIN | POLLERR))) sip_cap_on_xfrm(&sip_cap);
-        if (pkt_i >= 0 && (pf[pkt_i].revents & POLLIN)) sip_cap_on_pkt(&sip_cap);
+        sip_cap_ready(&sip_cap, pkt_i >= 0 ? pf[pkt_i].revents : 0, xfrm_i >= 0 ? pf[xfrm_i].revents : 0);
         pthread_mutex_unlock(&sip_lock);
     }
     return NULL;
@@ -449,8 +451,10 @@ static const struct { uint16_t code; void (*read)(const uint8_t *payload, int n)
     { 0xB14E, b14e }, { 0xB115, b115 }, { 0xB164, b164 }, { 0xB180, b180 }, { 0xB181, b181 },
     { 0xB184, b184 }, { 0xB193, b193 }, { 0xB168, b168 }, { 0xB179, b179 },
     { 0xB192, b192 }, { 0xB195, b195 }, { 0xB19E, b19e }, { 0xB18F, b18f }, { 0xB197, b197 },   /* not subscribed: in raw logs only */
+    { 0xB067, b067 },   /* the same; read where [modem_up] is on */
     { 0xB883, b883 }, { 0xB884, b884 }, { 0xB8C9, b8c9 }, { 0xB8D2, b8d2 }, { 0xB887, b887 }, { 0xB825, b825 }, { 0xB823, b823 },
-    { 0xB97F, b97f }, { 0xB975, b975 }, { 0xB8D8, b8d8 }, { 0xB8DD, b8dd }, { 0xB96A, b96a }, { 0xB8A7, b8a7 }, { 0xB88A, b88a },
+    { 0xB97F, b97f }, { 0xB975, b975 }, { 0xB8D8, b8d8 }, { 0xB8DD, b8dd }, { 0xB96A, b96a }, { 0xB8A7, b8a7 }, { 0xB891, b891 }, { 0xB88A, b88a },
+    { 0xB885, b885 }, { 0xB890, b890 },
 };
 
 /* A log as libdiag hands it over: [u16 length][u16 code][u64 time], then the payload; the length counts all of it. */
@@ -499,8 +503,8 @@ static void read_log(uint16_t code, int sub, const uint8_t *ptr, const uint8_t *
         layer_log(code, payload, size);
     else if (code == RTP_LOG) rtp_log(le_bytes(ptr + 4, 8), payload, size);
     else if (code == RTCP_LOG) rtcp_log(payload, size);
-    else if (code == ROHC_UP_LOG || code == ROHC_DOWN_LOG) rohc_log(code == ROHC_UP_LOG, payload, size);
-    else if (code == 0x1914 || code == 0x1915) vocoder_log(code == 0x1914, payload, size);
+    else if (code == ROHC_UP_LOG || code == ROHC_DOWN_LOG) rohc_log(le_bytes(ptr + 4, 8), code == ROHC_UP_LOG, payload, size);
+    else if (code == VOC_UP_LOG || code == VOC_DOWN_LOG) vocoder_log(code == VOC_UP_LOG, payload, size);
     else if (code == 0x7143 || code == 0x7144) umts_vocoder_log(code == 0x7144, payload, size);
     else if (code == 0x1569) rtp_loss_log(payload, size);
     else if (code == 0x1FFB) unwrap_1ffb(sub, payload, size);
@@ -521,6 +525,8 @@ static void read_log(uint16_t code, int sub, const uint8_t *ptr, const uint8_t *
         cdma_log(code, payload, size);
 }
 
+#include "diag_second.h"   /* an X50 beside the chip's modem */
+
 /* Passes a log of SIM [sub] to the readers; [tagged]: the SIM came from the modem (the header in front), not the
  * default. Called with the lock held. */
 static void decode_locked(int sub, int tagged, const uint8_t *ptr, int len) {
@@ -528,6 +534,7 @@ static void decode_locked(int sub, int tagged, const uint8_t *ptr, int len) {
     uint16_t code = le16(ptr + 2);
     const uint8_t *payload = ptr + LOG_HEADER;
     int size = len - LOG_HEADER;
+    second_beside(code, ptr);
     const int twin = dsds_twin(code);
     /* A twin names its SIM in its first byte, which counts where the modem gave nothing better. */
     if (twin && size < 2) return;
@@ -586,6 +593,12 @@ static void log_from(int source, const uint8_t *packet, int len) {
     pthread_mutex_lock(&lock);
     dci_logs[source][tagged]++;
     head_keep(dci_heads[source], HEADS, &dci_heads_n[source], packet, len);
+    if (source == EXTERNAL && second_modem.on) {   /* beside the chip's modem, for NR alone */
+        if (tagged) second_from_dci((int)le32(packet + 4), packet + SIM_HEADER, len - SIM_HEADER);
+        else second_from_dci(0, packet, len);
+        pthread_mutex_unlock(&lock);
+        return;
+    }
     md_watch(source);
     /* One modem feeds the readers: never one also read in memory-device mode, and of two the first heard. */
     if (!md_live(source) && (decode_src < 0 || decode_src == source)) {
@@ -686,7 +699,7 @@ static void unwrap_1ffb(int sub, const uint8_t *p, int n) {
 }
 
 static void event_from(int src, const uint8_t *ptr, int len) {
-    if (len < 10 || draining) return;
+    if (len < 10 || draining || (src == EXTERNAL && second_modem.on)) return;
     int sub = 1, at = -1, pa = 0, pn = 0;
     int tagged = len >= 22 && ((int32_t)le32(ptr + 8) == -1 || (int32_t)le32(ptr + 8) == -2);
     /* A diag-router's: the event report command after the 0x98 header, its length the rest. */
@@ -997,8 +1010,8 @@ static void source_close(struct source *s) {
     s->open = 0;
 }
 
-/* Whether the modem is external, to be read beside or instead of the SoC's: [soc] and [external] are the library's
- * answers per processor (modem_on), [remote] whether the driver reports a remote device. */
+/* Whether the modem is external, to be read instead of the SoC's: [soc] and [external] are the library's answers per
+ * processor (modem_on), [remote] whether the driver reports a remote device. */
 static int external_modem(int soc, int external, int remote) {
     if (soc == 1) return 0;                             /* the modem is the SoC's own */
     if (external == 1) return 1;                        /* the library names it */
@@ -1010,6 +1023,8 @@ static int external_modem(int soc, int external, int remote) {
  * The modem may be external. On a Snapdragon 865/870 it is an X55 on PCIe: its DCI reaches the phone as a remote
  * processor, and the SoC side has no modem, so a client there gets nothing. The library can locate the modem only once
  * a client is registered, so the SoC's source is opened first, and then:
+ *   an X50 is beside the SoC's modem (listed by the kernel, or the library names a modem on both): the SoC's source
+ *   stays, and where the library has the X50 it is opened too (diag_second.h);
  *   the modem is on the SoC side: that source stays alone;
  *   it is not, and is on processor 1: the external source is opened and the SoC's closed;
  *   the library cannot say, and the driver reports a remote device: both stay open, and whichever brings a log
@@ -1028,6 +1043,11 @@ static int diag_start(void) {
     }
     int soc = modem_on(DIAG_PROC_MSM), external = modem_on(DIAG_PROC_MDM);
     if (diag.remote) diag.remote(&remote);
+    if (second_modem.on || (soc == 1 && external == 1)) {
+        second_modem.on = 1;
+        if (external == 1) source_open(&sources[EXTERNAL], external_log, external_event, &external_tags, "on the 5G modem");
+        return 1;
+    }
     if (!external_modem(soc, external, remote != 0)) return 1;
     if (!source_open(&sources[EXTERNAL], external_log, external_event, &external_tags, "on the external modem")) return 1;
     /* An external modem's events are requested again with its logs every time, whatever it answered first. */
@@ -1112,6 +1132,8 @@ static int say_commands_only(int fd) {
 static int say_stats(int fd, const char *line) {
     static char text[49152];
     if (qrtr.on || sip_only) return say_commands_only(fd);
+    const char *data = after(line, "\"data\":");        /* the SIM with mobile data: a second modem's logs are its */
+    if (data && (atoi(data) == 1 || atoi(data) == 2)) second_modem.sub = atoi(data);
     const char *which = after(line, "\"sim\":");
     int n = write_stats(text, sizeof text, which ? atoi(which) : 1);
     return n < 0 ? -1 : write_all(fd, text, (size_t)n);
@@ -1305,6 +1327,7 @@ int main(int argc, char **argv) {
      * whatever the modem; "-md off": DCI only. */
     const char *md_arg = helper_option(argc, argv, "-md");
     long app_uid = uid ? strtol(uid, NULL, 10) : -1;
+    sip_cap_init(&sip_cap, sip_on_msg);
     if (name) socket_name = name;
     if (app_uid < 0) {
         fprintf(stderr, "usage: %s -uid <app uid> [-name <socket name>] [-md external|auto|<processor>|off]\n", argv[0]);
@@ -1333,6 +1356,7 @@ int main(int argc, char **argv) {
     /* No DCI client: the helper's own memory-device session; where none can be had but the modem's DIAG service is on
      * QRTR, commands alone, no logs. On phones with userspace IMS (secims), keep running for SIP capture even when no
      * DIAG or QRTR path is open yet. */
+    second_modem.on = second_listed();
     const int want_sip = sip_cap_wanted();
     if (!modem_open() && !session_alone(md_arg) && !commands_only()) {
         if (!want_sip || !sip_cap_start()) return 1;
@@ -1346,7 +1370,7 @@ int main(int argc, char **argv) {
     /* Which modem is read in MD mode (see md_start); while another process holds that session, DCI only, with MD
      * retried later. The SoC's own modem names the SIM over DCI too (a Snapdragon 750G gives the same logs for both
      * SIMs either way), so it uses DCI by default and other diagnostic apps keep working. */
-    const int remote_modem = sources[EXTERNAL].open;
+    const int remote_modem = sources[EXTERNAL].open && !second_modem.on;
     if (!md_arg || !strcmp(md_arg, "external")) md_want = remote_modem ? DIAG_PROC_MDM : -1;
     else if (!strcmp(md_arg, "auto")) md_want = remote_modem ? DIAG_PROC_MDM : DIAG_PROC_MSM;
     else if (!strcmp(md_arg, "off")) md_want = -1;
@@ -1356,6 +1380,8 @@ int main(int argc, char **argv) {
     if (qrtr.on || sip_only) md_want = -1;      /* no log is read this way either */
     if (md_only && md_want < 0) md_want = DIAG_PROC_MSM;   /* the session is the only way: the SoC's modem */
     if (md_want >= 0) md_start(md_want);
+    /* The X50's session runs beside whichever of these reads the chip's modem. */
+    if (second_modem.on && !qrtr.on && !sip_only && strcmp(md_mode, "off")) second_start();
     /* Start packet SIP capture after the initial MD fork so the child never inherits its thread or sockets. */
     if (want_sip && !sip_only) sip_cap_start();
 
@@ -1379,6 +1405,7 @@ int main(int argc, char **argv) {
             pthread_mutex_unlock(&lock);
             if (due && !running) md_start(md_want);
         }
+        second_turn();
         pthread_mutex_lock(&lock);
         int quiet = quiet_due(now_ms());
         pthread_mutex_unlock(&lock);
@@ -1395,7 +1422,9 @@ int main(int argc, char **argv) {
     }
 
     sip_cap_stop();
+    second_tell(SIGTERM);
     md_finish();   /* modem back to USB mode; first, so the stream going off sends its child no masks */
+    second_finish();
     stream_set(0);
     if (qrtr.on) qrtr_lost();
     else if (!md_only && !sip_only) diag_stop();

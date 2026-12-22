@@ -93,12 +93,77 @@ class ShannonNv(private val context: Context) {
     fun interceptorRunning(): Boolean =
         atChannelSharers.isNotEmpty() && RootShell.run("pidof ${atChannelSharers.joinToString(" ")}")?.out?.isNotBlank() == true
 
+    /** Items read at once by [ahead], for the reads after it; a write reads them back. */
+    private var known: Map<String, NvValue?> = emptyMap()
+
+    /**
+     * Reads [list] in one go, so that [read] of any of them answers at once until [forget], which the caller sees to
+     * where the modem changes them by itself.
+     */
+    @Synchronized
+    fun ahead(list: List<String>) {
+        known = known - list.toSet()
+        known = known + read(list)
+    }
+
+    /**
+     * [ahead] on a thread of its own, for a caller with something else to do meanwhile. Reads and writes asked for after
+     * this wait for it; when it fails they ask the modem themselves.
+     */
+    fun aheadMeanwhile(list: List<String>) {
+        val holds = java.util.concurrent.CountDownLatch(1)
+        kotlin.concurrent.thread(name = "nv-ahead", isDaemon = true) {
+            synchronized(this) {
+                holds.countDown()
+                try {
+                    ahead(list)
+                } catch (_: Exception) {
+                    // Whoever needs an item gets the failure.
+                }
+            }
+        }
+        holds.await()
+    }
+
+    /** Whether [name] is among the items read by [ahead]. */
+    @Synchronized
+    fun knows(name: String): Boolean {
+        dropChanged()
+        return name in known
+    }
+
+    @Synchronized
+    fun forget() {
+        known = emptyMap()
+    }
+
+    /** Items forgotten since [known] was used last. */
+    private val changed: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** [forget] for [names] only. Does not wait for a read under way ([aheadMeanwhile]): what it brings of them is dropped. */
+    fun forget(names: Collection<String>) {
+        changed += names
+    }
+
+    private fun dropChanged() {
+        if (changed.isEmpty()) return
+        val names = changed.toSet()
+        known = known - names
+        changed -= names
+    }
+
     /** Reads [list] (null: no such NV on this firmware, or no answer). */
     @Synchronized
     fun read(list: List<String>): Map<String, NvValue?> {
         val usable = list.filter(::usable).distinct()
         if (usable.isEmpty()) return emptyMap()
-        val commands = usable.map { "AT+GOOGGETNV=\"$it\"" }
+        dropChanged()
+        val held = usable.filter { it in known }.associateWith { known[it] }
+        return if (held.size == usable.size) held else held + ask(usable - held.keys)
+    }
+
+    private fun ask(usable: List<String>): Map<String, NvValue?> {
+        val commands = usable.map(::readCommand)
         fun outOfStep(answers: List<Answer?>) = usable.indices.any { answers.getOrNull(it)?.ofAnother(usable[it]) == true }
         var answers = at(commands)
         // An answer left over by another reader of the channel moves every later one by a command: ask again.
@@ -129,6 +194,8 @@ class ShannonNv(private val context: Context) {
     @Synchronized
     fun write(writes: List<NvWrite>, requireAll: Boolean = false): NvWriteResult {
         val before = read(writes.map { it.name })
+        val ahead = writes.map { it.name }.filter { it in known }
+        known = known - ahead.toSet()
         val failed = ArrayList<String>()
         val absent = ArrayList<String>()
         val doing = ArrayList<NvWrite>()
@@ -152,16 +219,21 @@ class ShannonNv(private val context: Context) {
             }
         }
         saveJournal(changes)
-        val answers = at(doing.map { "AT+GOOGSETNV=\"${it.name}\",${it.index},\"${hex(it.value)}\"" }, stopOnFailure = requireAll)
+        // Read back in the same shell, as each costs its start.
+        val names = doing.map { it.name }.distinct()
+        val answers = at(doing.map { "AT+GOOGSETNV=\"${it.name}\",${it.index},\"${hex(it.value)}\"" } + names.map(::readCommand), stopOnFailure = requireAll)
         doing.forEachIndexed { i, write -> if (answers.getOrNull(i)?.ok != true) failed += "${write.name}[${write.index}]" }
         // Sync the journal with what the modem holds now; an element back at its original value leaves it.
-        val after = read(doing.map { it.name })
+        val back = names.indices.map { answers.getOrNull(doing.size + it) }
+        val whole = names.indices.all { back[it]?.value(names[it]) != null }
+        val after = if (whole) names.indices.associate { names[it] to back[it]?.value(names[it]) } else read(names)
         var confirmed = 0
         for (write in doing) {
             val label = "${write.name}[${write.index}]"
             val held = after[write.name]?.elements?.getOrNull(write.index)
             if (held != null && held.contentEquals(write.value)) confirmed++ else if (label !in failed) failed += label
         }
+        known = known + after.filterKeys { it in ahead }
         for (write in doing) {
             val key = key(write.name, write.index)
             val now = after[write.name]?.elements?.getOrNull(write.index) ?: continue
@@ -309,7 +381,7 @@ class ShannonNv(private val context: Context) {
          */
         private val AT_SCRIPT = """
             exec 3<>/dev/umts_router || exit 4
-            drain() { n=0; while [ ${'$'}n -lt 2000 ] && IFS= read -r -t 0.1 line <&3; do n=${'$'}((n+1)); done; }
+            drain() { n=0; while [ ${'$'}n -lt 2000 ] && IFS= read -r -t 0.03 line <&3; do n=${'$'}((n+1)); done; }
             drain
             i=0
             while IFS= read -r c; do
@@ -367,6 +439,8 @@ class ShannonNv(private val context: Context) {
         }
 
         private val COPS_ENTRY = Regex("""\((\d),"([^"]*)","([^"]*)","(\d{5,6})",(\d+)\)""")
+
+        private fun readCommand(name: String) = "AT+GOOGGETNV=\"$name\""
 
         /** The answers in the script's output, by command (null: none came). */
         fun answers(output: String, count: Int): List<Answer?> {

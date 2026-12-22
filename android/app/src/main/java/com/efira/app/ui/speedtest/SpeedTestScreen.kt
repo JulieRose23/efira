@@ -13,7 +13,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
@@ -36,7 +36,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -65,11 +64,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import com.efira.app.modem.SearchWords
 import com.efira.app.ui.settings.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableFloatStateOf
@@ -148,6 +150,8 @@ import com.efira.app.ui.components.GlassModalSheet
 import com.efira.app.ui.components.AppButton
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.AppTextField
+import com.efira.app.ui.components.ProgressLine
+import com.efira.app.ui.components.SparseFrames
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.filters.RangeSlider
 import com.efira.app.ui.modem.bandLabel
@@ -164,6 +168,7 @@ import com.efira.app.ui.theme.appColors
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import java.io.IOException
@@ -876,15 +881,42 @@ private fun showsUpload(state: SpeedTestState): Boolean = when (state.phase) {
     else -> false
 }
 
+/** The speed the figure and the needle go to, in [unit]; null: none is measured, and they go back to 0. */
+private fun measuredSpeed(state: SpeedTestState, unit: SpeedUnit): Float? {
+    // A stop by hand lets the needle go back from the tap, as at a test's own end.
+    val measuring = (state.phase == Phase.DOWNLOAD || state.phase == Phase.UPLOAD) && state.liveBps >= 0 && !state.stopping
+    return if (measuring) (state.liveBps / unit.bitsPerUnit).toFloat() else null
+}
+
+/**
+ * [runningSpeed] as the bar's text: its digits roll at [ROLL_MS] a frame, not at the display's rate, since the bar stays
+ * on screen for a whole series of tests.
+ */
+@Composable
+private fun rollingText(state: SpeedTestState, unit: SpeedUnit): String {
+    val measured = measuredSpeed(state, unit)
+    val value = remember { Animatable(measured ?: 0f) }
+    LaunchedEffect(measured) {
+        withContext(SparseFrames(coroutineContext[MonotonicFrameClock]!!, ROLL_MS)) {
+            value.animateTo(measured ?: 0f, if (measured != null) spring(dampingRatio = 1f, stiffness = 110f) else tween(1100, easing = FastOutSlowInEasing))
+        }
+    }
+    val text by remember { derivedStateOf { runningText(value.value) } }
+    return text
+}
+
+/** A new figure this often is as fast as digits can be read, ms. */
+private const val ROLL_MS = 50L
+
 /**
  * Animated live speed in [unit]: readings arrive five times a second and the figure moves between them every frame.
  * When a direction ends (or has no speed yet), it sweeps back to 0 in about a second.
  */
 @Composable
 private fun runningSpeed(state: SpeedTestState, unit: SpeedUnit): Float {
-    // A stop by hand lets the needle go back from the tap, as at a test's own end.
-    val measuring = (state.phase == Phase.DOWNLOAD || state.phase == Phase.UPLOAD) && state.liveBps >= 0 && !state.stopping
-    val target = if (measuring) (state.liveBps / unit.bitsPerUnit).toFloat() else 0f
+    val measured = measuredSpeed(state, unit)
+    val measuring = measured != null
+    val target = measured ?: 0f
     val value by animateFloatAsState(
         target,
         if (measuring) spring(dampingRatio = 1f, stiffness = 110f) else tween(1100, easing = FastOutSlowInEasing),
@@ -1984,7 +2016,7 @@ private fun LibreSpeedChoices(tests: SpeedTests, selectedId: String, onBack: () 
     val query = search.trim()
     val shown = servers?.let { all ->
         val found = if (query.isEmpty()) all else all.filter { server ->
-            listOfNotNull(server.name, server.location, server.base.host).any { it.contains(query, ignoreCase = true) }
+            SearchWords.inAny(query, server.name, server.location, server.base.host)
         }
         pings.order(found)
     }
@@ -2452,11 +2484,11 @@ internal fun SpeedTestBar(
                     )
                     if (!running) AppIcon(R.drawable.ic_arrow_down, tint = colors.mutedForeground, size = 12.dp, modifier = Modifier.padding(start = 4.dp))
                 }
-                val running = runningSpeed(state, unit)
+                val rolling = rollingText(state, unit)
                 val (figure, unit) = when (state.phase) {
                     Phase.CONNECTING -> "…" to ""
                     Phase.PING -> (state.pingLive?.let(::msText) ?: "…") to stringResource(R.string.speed_ms)
-                    Phase.DOWNLOAD, Phase.UPLOAD -> runningText(running) to unitText(unit)
+                    Phase.DOWNLOAD, Phase.UPLOAD -> rolling to unitText(unit)
                     Phase.DONE -> (state.downBps?.let { speedText(it, unit) } ?: "—") to unitText(unit)
                     Phase.IDLE, Phase.FAILED -> "—" to unitText(unit)
                 }
@@ -2534,12 +2566,11 @@ internal fun SpeedTestBar(
         }
         SideEffect { if (running) stood.floatValue = target }
         // A new test restarts the line instead of animating back from the last one's end.
-        val spec: AnimationSpec<Float> = when (state.phase) {
-            Phase.CONNECTING, Phase.PING -> snap()
-            Phase.DONE -> tween(RUN_OUT_MS, easing = FastOutSlowInEasing)
-            else -> tween(250)
+        val glideMs = when (state.phase) {
+            Phase.CONNECTING, Phase.PING -> 0
+            Phase.DONE -> RUN_OUT_MS
+            else -> 250
         }
-        val progress by animateFloatAsState(target, spec, label = "speed-progress")
         val lineTint = when (state.phase) {
             Phase.UPLOAD -> UP
             // Stopped before the upload (progress below 0.52) keeps the download's tint.
@@ -2552,9 +2583,10 @@ internal fun SpeedTestBar(
             enter = fadeIn(tween(200)) + expandVertically(tween(200), expandFrom = Alignment.Top),
             exit = fadeOut(tween(300, delayMillis = fadeDelay)) + shrinkVertically(tween(300, delayMillis = fadeDelay), shrinkTowards = Alignment.Top),
         ) {
-            Box(Modifier.padding(start = if (right) 8.dp else 10.dp, end = if (right) 10.dp else 8.dp, top = 10.dp).fillMaxWidth().height(3.dp).background(colors.foreground.copy(alpha = 0.08f), CircleShape)) {
-                Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(lineTint, CircleShape))
-            }
+            ProgressLine(
+                target, lineTint, colors.foreground.copy(alpha = 0.08f), Modifier.padding(start = if (right) 8.dp else 10.dp, end = if (right) 10.dp else 8.dp, top = 10.dp),
+                glideMs, if (state.phase == Phase.DONE) FastOutSlowInEasing else LinearEasing,
+            )
         }
     }
     ServersSheet(serversOpen, { serversOpen = false }, servers, selectedId, services)

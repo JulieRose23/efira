@@ -986,6 +986,73 @@ class CaCombosTest {
     }
 
     /**
+     * A version 17 packet's records under another version. 15, 16 and 25 are laid out alike. 18–20 start a record with
+     * 19 bytes (the band count at bit 6, the uplink's switching at 13) and take 11 bytes per band: the 47 bits from the
+     * NR bit to the widths unchanged, with a 16-bit band group before them (18) or after them (19, 20).
+     */
+    private fun underVersion(bytes: ByteArray, version: Int): ByteArray {
+        val head = bytes.copyOfRange(0, 11).also { it[0] = version.toByte() }
+        if (version !in 18..20) return head + bytes.copyOfRange(11, bytes.size)
+        fun read(at: Int, width: Int) = (0 until width).sumOf { ((bytes[(at + it) shr 3].toInt() shr ((at + it) and 7)) and 1) shl it }
+        val bits = Bits()
+        fun copy(at: Int, width: Int) = (0 until width).forEach { bits.put(read(at + it, 1), 1) }
+        var at = 11 * 8
+        repeat((bytes[8].toInt() and 0xFF) or ((bytes[9].toInt() and 0xFF) shl 8)) {
+            val start = bits.size
+            val many = read(at + 27, 4)
+            bits.put(0x3F, 6)
+            bits.put(many, 4)
+            bits.put(7, 3)
+            copy(at + 34, 2)
+            while (bits.size < start + 152) bits.put(1, 1)
+            at += 232
+            repeat(many) {
+                copy(at, 9)
+                if (version == 18) bits.put(0x5555, 16)
+                copy(at + 9, 47)
+                bits.put(if (version == 18) 0xFFFF else 0x5555, 16)
+                if (version != 18) bits.put(0xFFFF, 16)
+                at += 72
+            }
+        }
+        return head + bits.bytes()
+    }
+
+    @Test
+    fun versions15To20And25KeepTheSameFields() {
+        val unread = setOf(listOf(100, 50), listOf(100, 80))
+        for (name in listOf("samples/0xB826-v17-SA", "samples/0xB826-v17-SA-6rx8rx")) {
+            val v17 = CaCombos.nr(payload(name))!!
+            for (version in listOf(18, 20)) {
+                val part = CaCombos.nr(underVersion(payload(name), version))!!
+                assertEquals(listOf(version, v17.total, v17.start, v17.count), listOf(part.version, part.total, part.start, part.count))
+                assertEquals("version $version of $name", v17.combos, part.combos)
+            }
+            // Their width tables end before codes 64 and 65.
+            val without = v17.combos.map { combo ->
+                combo.copy(bands = combo.bands.map { it.copy(dlMhz = it.dlMhz.takeIf { mhz -> mhz !in unread }.orEmpty(), ulMhz = it.ulMhz.takeIf { mhz -> mhz !in unread }.orEmpty()) })
+            }
+            for (version in listOf(15, 16, 25)) assertEquals("version $version of $name", without, CaCombos.nr(underVersion(payload(name), version))!!.combos)
+        }
+        val v17 = CaCombos.nr(payload("samples/0xB826-v17-SA"))!!
+        assertTrue(v17.combos.any { combo -> combo.bands.any { it.dlMhz in unread } })
+        assertEquals(v17.combos, CaCombos.nr(underVersion(payload("samples/0xB826-v17-SA"), 19))!!.combos)
+    }
+
+    /** Version 19 numbers the codes for more than four receive antennas on its own way: 84 one carrier of six. */
+    @Test
+    fun version19HasItsOwnCodesForManyAntennas() {
+        assertEquals(listOf(listOf(8), listOf(8, 4), listOf(8, 4, 4), listOf(6), listOf(6, 4), listOf(8, 8)), (81..86).map { CaCombos.antennas(it, 19) })
+        assertEquals(listOf(listOf(8), listOf(8, 4), listOf(8, 4, 4), listOf(8, 8), listOf(6), listOf(8, 4)), (81..86).map { CaCombos.antennas(it) })
+        assertEquals(listOf(4), CaCombos.layers(84, 19))
+        assertEquals(listOf(4, 4), CaCombos.layers(84))
+        // The six-antenna rows of a version 17 list (code 85) under version 19: two carriers, six antennas and four.
+        val part = CaCombos.nr(underVersion(payload("samples/0xB826-v17-SA-6rx8rx"), 19))!!
+        assertEquals(listOf(6, 4), part.combos[28].bands.single().dlRx)
+        assertEquals(listOf(4, 4), part.combos[28].bands.single().dlLayers)
+    }
+
+    /**
      * Version 21, laid out as 17: two packets from a Snapdragon 7s Gen 3 (SM7635), the EN-DC list from
      * its first record and the NR CA list's last packet.
      */

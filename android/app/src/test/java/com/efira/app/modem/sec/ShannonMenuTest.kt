@@ -1,10 +1,13 @@
 package com.efira.app.modem.sec
 
 import com.efira.app.modem.BandFamily
+import com.efira.app.modem.Rat
 import com.efira.app.modem.CellLock
 import com.efira.app.modem.PlmnLock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /** The engineering menu's screens as a Shannon modem draws them (lines as read off an Exynos 5400). */
@@ -79,6 +82,25 @@ class ShannonMenuTest {
         assertEquals(2, ShannonForcing.recordKind("nv 0/3/65535/6300|"))
         assertEquals(0, ShannonForcing.recordKind("-|156510"))
         assertEquals(0, ShannonForcing.recordKind("-|"))
+    }
+
+    /** A lock of a technology that is off needs no modem restart to be let go of, but for one with a PCI. */
+    @Test
+    fun aLockIsInTheWayOnlyOfItsTechnology() {
+        val none = "0/255/-1/-1|"
+        val lte = "1/3/65535/350|"
+        val both = Rat.entries.toSet()
+        assertTrue(ShannonForcing.lockInWay(lte, none, setOf(Rat.LTE)))
+        assertFalse(ShannonForcing.lockInWay(lte, none, setOf(Rat.NR)))
+        assertFalse(ShannonForcing.lockInWay(lte, lte, both))
+        // The modem keeps one PCI for both SIMs: the other SIM's LTE is held to it as well.
+        assertTrue(ShannonForcing.lockInWay("1/3/207/350|", none, setOf(Rat.NR)))
+        assertTrue(ShannonForcing.lockInWay("0/255/-1/-1|156510", none, setOf(Rat.NR)))
+        assertFalse(ShannonForcing.lockInWay("0/255/-1/-1|156510", none, setOf(Rat.LTE, Rat.GSM)))
+        assertTrue(ShannonForcing.lockInWay("nv 1/3/65535/350||channels 350,3200", "nv 0/3/65535/350|", setOf(Rat.LTE)))
+        assertFalse(ShannonForcing.lockInWay("nv 1/3/65535/350||channels 350,3200", "nv 0/3/65535/350|", setOf(Rat.NR)))
+        assertTrue(ShannonForcing.lockInWay("0/255/-1/-1||3G 10588", none, setOf(Rat.WCDMA)))
+        assertFalse(ShannonForcing.lockInWay("0/255/-1/-1||3G 10588", none, setOf(Rat.LTE, Rat.NR)))
     }
 
     /** The lock records as the vendor RIL gave them on the Pixel 9: a cell, a whole channel, and no lock. */

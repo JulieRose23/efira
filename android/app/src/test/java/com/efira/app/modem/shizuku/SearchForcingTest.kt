@@ -6,6 +6,7 @@ import com.efira.app.modem.RadioCell
 import com.efira.app.modem.Rat
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -666,6 +667,80 @@ class SearchForcingTest {
         val stand = stand(qualcomm = true)
         assertEquals(listOf(Remark(R.string.shizuku_cells_hint_qualcomm)), stand.forcing.lockChannel(sim, Rat.LTE, 1300, 3, pciAsked = false, known))
         assertEquals(listOf(Remark(R.string.shizuku_cells_hint_qualcomm)), stand.forcing.lockChannel(sim, Rat.LTE, 1300, 3, pciAsked = true, known))
+    }
+
+    private fun gsm(arfcn: Int, role: CellRole = CellRole.PRIMARY) = RadioCell(Rat.GSM, role, band = null, arfcn = arfcn)
+
+    @Test
+    fun gsmChannelsAreLockedBesideTheOtherLocksAndReleasedAlone() = runBlocking {
+        val stand = stand { listOf(gsm(6), gsm(48, CellRole.NEIGHBOUR)) }
+        stand.forcing.lockChannel(sim, Rat.LTE, 1300, 3, pciAsked = false, known)
+        assertEquals(emptyList<Remark>(), stand.forcing.lockOlder(sim, Rat.GSM, listOf(6, 77), pcs1900 = false, known))
+        val lte = Search(Rat.LTE, listOf(3), listOf(1300))
+        assertEquals(listOf(Search(Rat.GSM, listOf(9, 10, 11), listOf(6, 77)), lte), stand.radio.requests.last())
+        assertEquals(listOf(6, 77), stand.forcing.kept(sim).channels(Rat.GSM))
+        // Another lock takes the place of the first; ARFCN 512–810 is 1800 or 1900.
+        stand.forcing.lockOlder(sim, Rat.GSM, listOf(6, 700), pcs1900 = false, known)
+        assertEquals(Search(Rat.GSM, listOf(9, 10, 11, 12), listOf(6, 700)), stand.radio.requests.last().first())
+        stand.forcing.lockOlder(sim, Rat.GSM, listOf(6, 600), pcs1900 = true, known)
+        assertEquals(Search(Rat.GSM, listOf(9, 10, 11, 13), listOf(6, 600)), stand.radio.requests.last().first())
+        assertEquals(emptyList<Remark>(), stand.forcing.freeChannels(sim, known, setOf(Rat.GSM)))
+        assertEquals(listOf(lte), stand.radio.requests.last())
+        assertEquals(listOf(1300), stand.forcing.kept(sim).channels(Rat.LTE))
+    }
+
+    @Test
+    fun olderChannelsTheRadioDropsAreTakenBackAndNotTriedAgain() = runBlocking {
+        val stand = stand { listOf(gsm(48)) }
+        stand.radio.keeps = false
+        assertTrue(stand.forcing.locksOlder(Rat.WCDMA))
+        assertEquals(Remark(R.string.shizuku_older_ignored, "3G"), refusal { stand.forcing.lockOlder(sim, Rat.WCDMA, listOf(10588), pcs1900 = false, known) })
+        assertEquals(emptyList<Search>(), stand.radio.requests.last())
+        assertEquals(KeptSearches.NONE, stand.forcing.kept(sim))
+        assertFalse(stand.forcing.locksOlder(Rat.WCDMA))
+        assertTrue(stand.forcing.locksOlder(Rat.GSM))
+        // Refused before anything is sent; an update of the phone tries again.
+        val sent = stand.radio.requests.size
+        assertEquals(Remark(R.string.shizuku_older_ignored, "3G"), refusal { stand.forcing.lockOlder(sim, Rat.WCDMA, listOf(10588), pcs1900 = false, known) })
+        assertEquals(sent, stand.radio.requests.size)
+        assertTrue(stand(firmware = "build/2", memory = stand.memory).forcing.locksOlder(Rat.WCDMA))
+    }
+
+    @Test
+    fun a3gBandLockTheRadioDropsIsTakenBack() = runBlocking {
+        // As a Pixel's radio: yes to UMTS, and an old LTE channel in force instead.
+        val stand = stand()
+        stand.radio.keeps = false
+        stand.radio.onSearch = { request -> Taken.YES.also { stand.radio.held = if (request.any { it.rat == Rat.WCDMA }) listOf(Search(Rat.LTE, listOf(3), listOf(1801))) else request } }
+        assertEquals(Remark(R.string.shizuku_older_ignored, "3G"), refusal { stand.forcing.lockBands(sim, Rat.WCDMA, listOf(1), known) })
+        assertEquals(emptyList<Search>(), stand.radio.held)
+        assertEquals(KeptSearches.NONE, stand.forcing.kept(sim))
+        // GSM bands, which it reports, stay.
+        assertEquals(emptyList<Remark>(), stand.forcing.lockBands(sim, Rat.GSM, listOf(900), known))
+        assertEquals(listOf(900), stand.forcing.kept(sim).bands(Rat.GSM))
+    }
+
+    @Test
+    fun aGsmLockThePhoneDoesNotFollowIsTakenBack() = runBlocking {
+        for (heard in listOf(true, false)) {
+            val stand = stand { listOf(gsm(48)) + if (heard) listOf(gsm(6, CellRole.NEIGHBOUR)) else emptyList() }
+            stand.radio.held = null
+            assertEquals(Remark(R.string.shizuku_channel_ignored, "ARFCN 48"), refusal { stand.forcing.lockOlder(sim, Rat.GSM, listOf(6), pcs1900 = false, known) })
+            assertEquals(emptyList<Search>(), stand.radio.requests.last())
+            assertEquals(KeptSearches.NONE, stand.forcing.kept(sim))
+            assertEquals(!heard, stand.forcing.locksOlder(Rat.GSM))
+        }
+        // On no cell: the channel may not be on air here, and the lock is what was asked for.
+        val silent = stand { emptyList() }
+        assertEquals(emptyList<Remark>(), silent.forcing.lockOlder(sim, Rat.GSM, listOf(6), pcs1900 = false, known))
+    }
+
+    @Test
+    fun olderChannelsAreNotSentToAQualcommRadio() = runBlocking {
+        val stand = stand(qualcomm = true) { listOf(gsm(48)) }
+        assertFalse(stand.forcing.locksOlder(Rat.GSM))
+        refusal { stand.forcing.lockOlder(sim, Rat.GSM, listOf(6), pcs1900 = false, known) }
+        assertTrue(stand.radio.requests.isEmpty())
     }
 
     @Test

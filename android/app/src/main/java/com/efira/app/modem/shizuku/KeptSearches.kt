@@ -159,5 +159,8 @@ internal class PreferencesMemory(private val preferences: SharedPreferences) : M
 
         /** Its MediaTek radio took a band lock and didn't follow it; the value is the firmware it was seen on. */
         const val IGNORES_LOCKS = "ignoresLocks"
+
+        /** Per RAT ("….gsm"): it said yes to channels of 2G or 3G and didn't hold them; the value is the firmware. */
+        const val IGNORES_OLDER = "ignoresOlder"
     }
 }

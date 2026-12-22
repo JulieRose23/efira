@@ -1,5 +1,6 @@
 package com.efira.app.modem.qc
 
+import com.efira.app.modem.SearchWords
 import java.io.OutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -64,12 +65,12 @@ object EfsExport {
     }
 
     /**
-     * Entries whose name contains [query], sorted by name (directories first), size (largest first) or date (newest
+     * Entries whose name contains every word of [query], sorted by name (directories first), size (largest first) or date (newest
      * first, undated last).
      */
     fun shown(entries: List<EfsEntry>, query: String, order: EfsOrder): List<EfsEntry> {
         val wanted = query.trim()
-        val found = if (wanted.isEmpty()) entries else entries.filter { it.name.contains(wanted, ignoreCase = true) }
+        val found = if (wanted.isEmpty()) entries else entries.filter { SearchWords.inAny(wanted, it.name) }
         return when (order) {
             EfsOrder.NAME -> found.sortedWith(compareBy({ !it.directory }, { it.name.lowercase() }))
             EfsOrder.SIZE -> found.sortedWith(compareBy<EfsEntry>({ it.directory }, { -it.size }).thenBy { it.name.lowercase() })

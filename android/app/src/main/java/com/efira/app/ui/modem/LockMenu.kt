@@ -39,27 +39,35 @@ import com.efira.app.R
 import com.efira.app.core.Highlight
 import com.efira.app.core.Highlights
 import com.efira.app.modem.CellLock
+import com.efira.app.modem.GsmCellId
+import com.efira.app.modem.Rat
 import com.efira.app.ui.components.GlassBox
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
+import com.efira.app.ui.settings.coversWhole
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 
 /**
- * A long-pressed cell: SIM slot, the cell (LTE, or [nr]), its row's screen bounds, and the PCIs heard on its channel,
- * now or [then] (when the page was held). [locks]: the cell can be locked here; [band] and [channel]: its highlight keys.
+ * A long-pressed cell: SIM slot, the cell of [rat], its row's screen bounds, and the PCIs heard on its channel, now or
+ * [then] (when the page was held). [locks]: the cell can be locked here; [band] and [channel]: its highlight keys;
+ * [gsm]: a GSM cell's whole identity, where known.
  */
 internal class LockMenu(
-    val slot: Int, val cell: CellLock, val bounds: Rect, val heard: List<Int>, val nr: Boolean = false, val then: Boolean = false,
-    val locks: Boolean = true, val band: String? = null, val channel: String? = null,
-)
+    val slot: Int, val cell: CellLock, val bounds: Rect, val heard: List<Int>, val rat: Rat = Rat.LTE, val then: Boolean = false,
+    val locks: Boolean = true, val band: String? = null, val channel: String? = null, val gsm: GsmCellId? = null,
+) {
+    val nr: Boolean get() = rat == Rat.NR
+    val older: Boolean get() = rat == Rat.GSM || rat == Rat.WCDMA
+}
 
 /**
- * Locks to a cell's whole channel or to the cell alone (channel + PCI), or releases a lock. [wholeChannel]: the modem
+ * Locks to a cell alone (channel + PCI) or to its whole channel, or releases a lock. [wholeChannel]: the modem
  * locks a channel as such (Shannon; Qualcomm, SIM 2 via a restart); otherwise a channel lock covers every listed cell
  * on it (heard now, or when the page was held). [barRoom]: the height of bars above the floating bar (replay, speed
  * test), kept clear. [standalone]: an NR cell lock is SA (Shannon, MediaTek). [restarts]: an LTE channel lock is set
- * and cleared by a modem restart (Qualcomm SIM 2).
+ * and cleared by a modem restart (Qualcomm SIM 2); so is a GSM or 3G lock whichever it is. [blocked]: whether the GSM
+ * cell, or the LTE cell's channel, is told to be avoided, null where it can't be.
  */
 @Composable
 internal fun LockMenuOverlay(
@@ -74,6 +82,8 @@ internal fun LockMenuOverlay(
     /** Null when a lock can't include a PCI (Android's radio HAL, without root): only the channel is offered. */
     onCell: (() -> Unit)?,
     onRelease: () -> Unit,
+    blocked: Boolean? = null,
+    onBlock: () -> Unit = {},
     /** The highlights in use, to show which of the cell's band and channel are marked. */
     highlights: Highlights,
     /** Adds the highlight of a band or channel key, or removes it if set. */
@@ -91,30 +101,44 @@ internal fun LockMenuOverlay(
                 shown,
                 enter = fadeIn(tween(100)) + scaleIn(tween(100), initialScale = 0.95f, transformOrigin = TransformOrigin(1f, 0f)),
             ) {
-                GlassBox(colors.glassSheet, RoundedCornerShape(10.dp), Modifier.widthIn(min = 240.dp, max = 320.dp), shadow = 8.dp) {
+                GlassBox(colors.glassSheet, RoundedCornerShape(10.dp), coversWhole().widthIn(min = 240.dp, max = 320.dp), shadow = 8.dp) {
                     Column(Modifier.padding(4.dp).width(IntrinsicSize.Max)) {
-                        val channel = if (menu.nr) (if (standalone) "NR SA · ARFCN" else "NR-ARFCN") else "EARFCN"
-                        val head = if (menu.locks) "$channel ${cell.earfcn} · PCI ${cell.pci}" else listOfNotNull(menu.band, menu.channel?.let(::highlightName)).joinToString(" · ")
+                        val channel = if (menu.nr) (if (standalone) "NR SA · ARFCN" else "NR-ARFCN") else channelLabel(menu.rat)
+                        val code = if (cell.pci < 0) null else if (menu.rat == Rat.GSM) CellLock.bsicText(cell.pci) else cell.pci.toString()
+                        val head = if (menu.locks) listOfNotNull("$channel ${cell.earfcn}", code?.let { "${idLabel(menu.rat)} $it" }).joinToString(" · ") else listOfNotNull(menu.band, menu.channel?.let(::highlightName)).joinToString(" · ")
                         Text(head, style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 4.dp))
                         if (menu.locks) {
                             val channelHeld = locked.isNotEmpty() && locked.all { it.earfcn == cell.earfcn } && (CellLock(cell.earfcn, -1) in locked || locked.size > 1)
                             val restart = stringResource(R.string.modem_lock_restarts)
                             val heldWhole = locked.any { it.pci < 0 }
-                            fun said(detail: String, restarting: Boolean) = if (restarts && !menu.nr && restarting) "$detail · $restart" else detail
+                            fun said(detail: String, restarting: Boolean) = if (restarts && !menu.nr && (restarting || menu.older)) "$detail · $restart" else detail
+                            if (onCell != null && code != null) Item(
+                                stringResource(R.string.modem_lock_cell, cell.earfcn, code),
+                                said(stringResource(R.string.modem_lock_cell_only, idLabel(menu.rat), code), heldWhole),
+                                checked = locked == listOf(cell), onClick = onCell,
+                            )
                             Item(
-                                stringResource(if (menu.nr) R.string.modem_lock_channel_nr else R.string.modem_lock_channel, cell.earfcn),
+                                if (menu.older) stringResource(R.string.modem_lock_channel_older, channel, cell.earfcn)
+                                else stringResource(if (menu.nr) R.string.modem_lock_channel_nr else R.string.modem_lock_channel, cell.earfcn),
                                 if (wholeChannel) said(stringResource(R.string.modem_lock_channel_any), CellLock(cell.earfcn, -1) !in locked)
                                 else stringResource(if (menu.then) R.string.modem_lock_channel_heard_then else R.string.modem_lock_channel_heard, menu.heard.joinToString(", ")),
                                 checked = channelHeld, onClick = onChannel,
                             )
-                            if (onCell != null) Item(
-                                stringResource(R.string.modem_lock_cell, cell.earfcn, cell.pci),
-                                said(stringResource(R.string.modem_lock_cell_only, cell.pci), heldWhole),
-                                checked = locked == listOf(cell), onClick = onCell,
-                            )
                             if (locked.isNotEmpty()) {
                                 Box(Modifier.padding(vertical = 4.dp).fillMaxWidth().height(1.dp).background(colors.border))
-                                Item(stringResource(R.string.modem_lock_release), said(locked.joinToString(", "), heldWhole), checked = false, icon = R.drawable.ic_unlock, onClick = onRelease)
+                                Item(stringResource(R.string.modem_lock_release), said(locked.joinToString(", ") { it.text(menu.rat) }, heldWhole), checked = false, icon = R.drawable.ic_unlock, onClick = onRelease)
+                            }
+                            if (blocked != null) {
+                                Box(Modifier.padding(vertical = 4.dp).fillMaxWidth().height(1.dp).background(colors.border))
+                                // A GSM cell, or an LTE one's channel.
+                                val gsm = menu.rat == Rat.GSM
+                                Item(
+                                    if (gsm) stringResource(if (blocked) R.string.modem_block_end else R.string.modem_block)
+                                    else stringResource(if (blocked) R.string.modem_block_channel_end else R.string.modem_block_channel, cell.earfcn),
+                                    if (gsm) stringResource(if (blocked) R.string.modem_block_end_detail else R.string.modem_block_detail)
+                                    else stringResource(if (blocked) R.string.modem_block_end_detail else R.string.modem_block_channel_detail) + " · " + stringResource(R.string.modem_lock_restarts),
+                                    checked = blocked, icon = R.drawable.ic_block, onClick = onBlock,
+                                )
                             }
                         }
                         // The cell's band and channel in their own colours (Customize → Highlights).

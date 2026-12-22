@@ -181,7 +181,7 @@ static void raw_keep(uint16_t code, int sim_number, const uint8_t *pl, int pn) {
         if (e->kept > end) e->kept = end;
     }
     /* Vocoder packet logs carry speech audio after their fixed headers: keep only the headers. */
-    if ((code == 0x1914 || code == 0x1915) && e->kept > 55) e->kept = 55;
+    if ((code == VOC_UP_LOG || code == VOC_DOWN_LOG) && e->kept > VOC_HEAD) e->kept = VOC_HEAD;
     if ((code == 0x7143 || code == 0x7144) && e->kept > 3) e->kept = 3;
     if ((code == 0x7B43 || code == 0x7B44) && e->kept > 4) e->kept = 4;
     memcpy(e->data, pl, (size_t)e->kept);
@@ -224,6 +224,7 @@ static int write_raw(int fd, const char *in) {
  * log, and it names the subscriber), for the app's debug archive: which versions a phone's modem writes and what they
  * look like, without a capture tool. */
 #define RAWS_KEEP 3
+static int second_json(char *out, size_t cap);   /* diag_second.h */
 static int write_raws(int fd) {
     size_t cap = (size_t)NCODES * ((size_t)RAWS_KEEP * (2 * RAW_MAX + 96) + 64) + 128 + (3 * HEADS + MD_HEADS) * (2 * HEAD_BYTES + 40) + MD_KINDS * 48 + LISTED_MOST * 40 + 1024;
     char *out = malloc(cap);
@@ -259,7 +260,9 @@ static int write_raws(int fd) {
         n += (size_t)snprintf(out + n, cap - n, "%s[%u,%u,%u]%s", i ? "," : "[", raws_listed[i][0], raws_listed[i][1], raws_listed[i][2],
                               i == raws_listed_n - 1 ? "]" : "");
     if (raws_listed_n == 0) n += (size_t)snprintf(out + n, cap - n, "[]");
-    n += (size_t)snprintf(out + n, cap - n, ",\"heads\":{");
+    n += (size_t)snprintf(out + n, cap - n, ",");
+    n += (size_t)second_json(out + n, cap - n);
+    n += (size_t)snprintf(out + n, cap - n, "\"heads\":{");
     for (int src = 0; src < 4; src++) {
         const struct head *ring = src < 2 ? dci_heads[src] : src == 2 ? md_heads : ev_heads;
         const uint32_t size = src == 2 ? MD_HEADS : HEADS;

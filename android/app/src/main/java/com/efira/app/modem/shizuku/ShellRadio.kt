@@ -104,7 +104,8 @@ internal class ShellRadio(private val gate: Gate) : PhoneRadio {
         }
         return (result.getOrThrow() as? List<*>).orEmpty().filterIsInstance<RadioAccessSpecifier>().mapNotNull { specifier ->
             val rat = RATS.entries.firstOrNull { it.value == specifier.radioAccessNetwork }?.key ?: return@mapNotNull null
-            Search(rat, specifier.bands?.toList().orEmpty(), specifier.channels?.toList().orEmpty())
+            // A Shannon radio reports a fixed list, its unused places as 0xFFFF.
+            Search(rat, specifier.bands?.toList().orEmpty(), specifier.channels?.filter { it != NO_CHANNEL }.orEmpty())
         }
     }
 
@@ -201,6 +202,9 @@ internal class ShellRadio(private val gate: Gate) : PhoneRadio {
         const val MANUAL_SELECTION = 2
 
         val RATS = mapOf(Rat.GSM to AccessNetworkType.GERAN, Rat.WCDMA to AccessNetworkType.UTRAN, Rat.LTE to AccessNetworkType.EUTRAN, Rat.NR to AccessNetworkType.NGRAN)
+
+        /** No channel of any technology. */
+        const val NO_CHANNEL = 0xFFFF
 
         const val READ_WAIT_MS = 3_000L
 

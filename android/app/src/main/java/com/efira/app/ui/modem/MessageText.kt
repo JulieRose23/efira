@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.efira.app.R
+import com.efira.app.modem.FieldSearch
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.theme.AppType
@@ -90,19 +91,10 @@ internal class DocLine(val text: String, val heading: Boolean = false, val flat:
 /** A match of the query: the line and the character range within it. */
 internal class TextMatch(val line: Int, val start: Int, val end: Int)
 
-/** Case-insensitive matches of [query] in the lines (not headings), up to [MATCHES_MAX]. */
+/** What [FieldSearch] finds of [query] in the lines (not headings), up to [MATCHES_MAX]. */
 internal fun findMatches(lines: List<DocLine>, query: String): List<TextMatch> {
-    if (query.isEmpty()) return emptyList()
     val found = ArrayList<TextMatch>()
-    lines.forEachIndexed { index, line ->
-        if (line.heading) return@forEachIndexed
-        var from = line.text.indexOf(query, ignoreCase = true)
-        while (from >= 0) {
-            found += TextMatch(index, from, from + query.length)
-            if (found.size >= MATCHES_MAX) return found
-            from = line.text.indexOf(query, from + query.length, ignoreCase = true)
-        }
-    }
+    FieldSearch(query).find(lines.size, { index -> lines[index].takeIf { !it.heading }?.text }, MATCHES_MAX) { line, start, end -> found += TextMatch(line, start, end) }
     return found
 }
 

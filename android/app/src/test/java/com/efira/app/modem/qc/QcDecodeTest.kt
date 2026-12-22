@@ -166,6 +166,13 @@ class QcDecodeTest {
         lteAlone(sim(round(rrc = "IDLE"), lteOnly))
         lteAlone(sim(round(nr = """{"cc":0,"pcell":null,"pci":598,"arfcn":372750,"rsrp":-107.7}"""), lteOnly))
         lteAlone(sim(round(nr = ""), lteOnly))
+        // A 5G modem of its own beside the chip's (X50) serves on a cell only as a leg: in use, it needs no B825.
+        fun beside(more: String) = round(nr = """{"cc":0,"pcell":null,"pci":41,"arfcn":636000,"rsrp":-87.2$more}""").dropLast(1) +
+            ""","nr_modem":{"name":"SDX50M","sim":1,"md":"on: processor 1 over /dev/diag","dci":false,"logs":[900,0,3],"shift":-831,"lost":0,"chip_nr":false}}"""
+        assertEquals(listOf(41), sim(beside(""","cqi":13,"ri":3"""), lteOnly).cells.filter { it.rat == Rat.NR }.map { it.pci })
+        assertEquals(NetworkMode.NR_NSA, sim(beside(""","cqi":13,"ri":3"""), lteOnly).mode)
+        lteAlone(sim(beside(""), lteOnly))
+        lteAlone(sim(beside(""","cqi":13,"ri":3"""), idle))
         // A leg gone with an LTE handover that B825 still names as CONNECTED (SM8550): first the helper's held levels
         // without a block or a channel report, then the configured cell alone. Neither stays among the diagnostics'
         // carriers, which the pages read NSA from. A channel report alone is a live leg.

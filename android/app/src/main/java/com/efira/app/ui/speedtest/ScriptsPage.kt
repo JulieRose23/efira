@@ -10,7 +10,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -25,7 +24,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -100,6 +98,7 @@ import com.efira.app.ui.components.GlassModalSheet
 import com.efira.app.ui.components.AppButton
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.AppTextField
+import com.efira.app.ui.components.ProgressLine
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.modem.ChoicePill
 import com.efira.app.ui.settings.CardRows
@@ -595,12 +594,7 @@ private fun ActiveRow(active: ActiveStep, unit: SpeedUnit) {
                 if (figureUnit.isNotEmpty()) Text(figureUnit, style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(bottom = 2.dp))
             }
         }
-        active.progress?.let { target ->
-            val progress by animateFloatAsState(target.coerceIn(0f, 1f), tween(250), label = "script-step")
-            Box(Modifier.padding(top = 8.dp).fillMaxWidth().height(3.dp).background(colors.foreground.copy(alpha = 0.08f), CircleShape)) {
-                Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(if (active.waiting) colors.mutedForeground else colors.primary, CircleShape))
-            }
-        }
+        active.progress?.let { ProgressLine(it, if (active.waiting) colors.mutedForeground else colors.primary, colors.foreground.copy(alpha = 0.08f), Modifier.padding(top = 8.dp)) }
     }
 }
 
@@ -1413,12 +1407,10 @@ internal fun ScriptBar(
                 modifier = if (right) Modifier.padding(start = 10.dp, end = 54.dp, top = 4.dp) else Modifier.padding(start = 54.dp, end = 8.dp, top = 4.dp),
             )
         }
-        if (running) {
-            val progress by animateFloatAsState((active?.progress ?: 0f).coerceIn(0f, 1f), tween(250), label = "script-bar")
-            Box(Modifier.padding(start = if (right) 8.dp else 10.dp, end = if (right) 10.dp else 8.dp, top = 10.dp).fillMaxWidth().height(3.dp).background(colors.foreground.copy(alpha = 0.08f), CircleShape)) {
-                Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(if (active?.waiting == true) colors.mutedForeground else colors.primary, CircleShape))
-            }
-        }
+        if (running) ProgressLine(
+            active?.progress ?: 0f, if (active?.waiting == true) colors.mutedForeground else colors.primary, colors.foreground.copy(alpha = 0.08f),
+            Modifier.padding(start = if (right) 8.dp else 10.dp, end = if (right) 10.dp else 8.dp, top = 10.dp),
+        )
     }
     ScriptPicker(picking, { picking = false }, list, script?.id) { id ->
         scripts.select(id)

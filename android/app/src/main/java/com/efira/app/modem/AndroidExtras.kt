@@ -243,6 +243,9 @@ internal class AndroidExtras(private val context: Context) {
      * Cellular data connections by subscription, as visible to any app: purpose (default, IMS…), interface, addresses,
      * DNS, P-CSCF, MTU. The IMS one has "mmtel" when calls go over it.
      */
+    /** Data connections by subscription, for a source that does not read Android itself. Never throws. */
+    fun connections(): Map<Int, List<DataLink>> = runCatching { links() }.getOrDefault(emptyMap())
+
     private fun links(): Map<Int, List<DataLink>> {
         val manager = connectivity ?: return emptyMap()
         val out = HashMap<Int, MutableList<DataLink>>()

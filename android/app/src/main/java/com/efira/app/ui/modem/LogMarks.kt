@@ -14,6 +14,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import com.efira.app.ui.components.GlassBox
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
 import kotlin.math.PI
 import kotlin.math.sin
@@ -70,7 +71,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.flowWithLifecycle
 import com.efira.app.EfiraApp
 import com.efira.app.R
 import com.efira.app.map.MapEngine
@@ -410,7 +413,7 @@ internal fun rememberFlagMotion(flags: List<Long>): FlagMotion {
 }
 
 /**
- * The map's mark button, over the zoom buttons, while [shown]: marks the log being recorded, live at the press, held at
+ * The map's mark button, over the legend, while [shown]: marks the log being recorded, live at the press, held at
  * the moment on screen; a log opened from a file is only read. Too close to another mark ([ModemSession.MARK_NEAR_MS])
  * it shakes instead. The new mark's number shows beside it for [MARK_TOLD_MS] and invokes [onMarks].
  */
@@ -465,15 +468,31 @@ internal fun MapMarkButton(shown: Boolean, services: EfiraApp.Services, onMarks:
         enter = fadeIn(tween(MARK_FADE_MS)) + expandVertically(tween(MARK_FADE_MS), expandFrom = Alignment.Bottom),
         exit = fadeOut(tween(MARK_FADE_MS)) + shrinkVertically(tween(MARK_FADE_MS), shrinkTowards = Alignment.Bottom),
     ) {
-        Column(horizontalAlignment = Alignment.End) {
+        Column {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                GlassBox(colors.glassControl, shape, shadow = 2.dp) {
+                    Box(Modifier.size(MAP_BUTTON).pressable(::press, shape = shape, pressedScale = 0.92f), contentAlignment = Alignment.Center) {
+                        AppIcon(
+                            R.drawable.ic_flag,
+                            Modifier.graphicsLayer {
+                                scaleX = pop.value
+                                scaleY = pop.value
+                                // Three swings, dying out.
+                                val swing = shake.value
+                                translationX = if (swing < 1f) sin(swing * 3 * PI).toFloat() * (1 - swing) * SHAKE.toPx() else 0f
+                            },
+                            tint = lerp(colors.foreground, colors.primary, lit.value), size = 16.dp,
+                            description = stringResource(R.string.modem_mark_now),
+                        )
+                    }
+                }
                 // Plain AnimatedVisibility: RowScope's own animates width every frame.
                 androidx.compose.animation.AnimatedVisibility(
                     told != null,
-                    enter = fadeIn(tween(160)) + slideInHorizontally(tween(220)) { it / 3 },
+                    enter = fadeIn(tween(160)) + slideInHorizontally(tween(220)) { -it / 3 },
                     exit = fadeOut(tween(220)),
                 ) {
-                    GlassBox(colors.glassControl, shape, Modifier.padding(end = 6.dp), shadow = 2.dp) {
+                    GlassBox(colors.glassControl, shape, Modifier.padding(start = 6.dp), shadow = 2.dp) {
                         Box(
                             Modifier
                                 .height(MAP_BUTTON)
@@ -497,22 +516,6 @@ internal fun MapMarkButton(shown: Boolean, services: EfiraApp.Services, onMarks:
                                 Text(stringResource(R.string.modem_mark_number, number), style = AppType.xsSemibold, color = colors.foreground, maxLines = 1)
                             }
                         }
-                    }
-                }
-                GlassBox(colors.glassControl, shape, shadow = 2.dp) {
-                    Box(Modifier.size(MAP_BUTTON).pressable(::press, shape = shape, pressedScale = 0.92f), contentAlignment = Alignment.Center) {
-                        AppIcon(
-                            R.drawable.ic_flag,
-                            Modifier.graphicsLayer {
-                                scaleX = pop.value
-                                scaleY = pop.value
-                                // Three swings, dying out.
-                                val swing = shake.value
-                                translationX = if (swing < 1f) sin(swing * 3 * PI).toFloat() * (1 - swing) * SHAKE.toPx() else 0f
-                            },
-                            tint = lerp(colors.foreground, colors.primary, lit.value), size = 16.dp,
-                            description = stringResource(R.string.modem_mark_now),
-                        )
                     }
                 }
             }
@@ -543,6 +546,7 @@ internal fun MapMarkFlags(engine: MapEngine, session: ModemSession?, revision: S
     val motion = remember { FlagMotion(scope, emptyList(), spring(dampingRatio = 0.6f, stiffness = 300f)) }
     // Kept while a flag fades out.
     val places = remember { HashMap<Long, LatLon>() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(session) {
         val shown = session
         if (shown == null) {
@@ -550,7 +554,7 @@ internal fun MapMarkFlags(engine: MapEngine, session: ModemSession?, revision: S
             return@LaunchedEffect
         }
         // A recording's marks change as it goes, and the fix that places a mark may come just after it.
-        revision.collect {
+        revision.flowWithLifecycle(lifecycle).conflate().collect {
             val placed = shown.marks().filter { mark ->
                 val place = ModemTrack.placeAt(shown.placesUpTo(mark + ModemTrack.SAMPLE_REACH_MS), mark)
                 if (place != null) places[mark] = place

@@ -203,6 +203,38 @@ class ForcingPresetTest {
     }
 
     @Test
+    fun aFailedTemplatePutsAGsmOr3gLockBack() {
+        val free = automatic.copy(gsmCells = emptyList(), wcdmaCells = emptyList())
+        for (lock in listOf(ForcingCommand.LockCellOf(Rat.GSM, 976, null, more = listOf(1020)), ForcingCommand.LockCellOf(Rat.WCDMA, 3007, 100))) {
+            val modem = Modem(free, rejects = setOf(ForcingCommand.LockPlmn::class.java))
+            modem.force(lock)
+            val held = modem.state
+            modem.sent.clear()
+            val result = modem.hold(oneAndOneCell)
+            assertEquals("rejected", result.error)
+            assertTrue(result.undone)
+            assertEquals(ForcingCommand.ReleaseCellOf(lock.rat), modem.sent.first())
+            assertEquals(lock, modem.sent.last())
+            assertEquals(held, modem.state)
+            assertEquals(held, result.state)
+            // Its own release still returns every technology.
+            modem.force(ForcingCommand.ReleaseCellOf(lock.rat))
+            assertEquals(free, modem.state)
+        }
+    }
+
+    @Test
+    fun aGsmLockThatDoesNotComeBackIsNotReportedAsUndone() {
+        val modem = Modem(automatic.copy(gsmCells = emptyList(), wcdmaCells = emptyList()), rejects = setOf(ForcingCommand.LockPlmn::class.java))
+        modem.force(ForcingCommand.LockCellOf(Rat.GSM, 976, null))
+        val result = runBlocking {
+            oneAndOneCell.applyFrom(modem.state, { if (it is ForcingCommand.LockCellOf) ForcingResult(modem.state, "refused") else modem.force(it) })
+        }
+        assertEquals("rejected", result.error)
+        assertFalse(result.undone)
+    }
+
+    @Test
     fun aNetworkThatRefusesTheSimStaysLocked() {
         // Android's selection reports no registration in 262 23 but keeps the network selected. That is the
         // template's purpose (limited service): nothing is undone or reported.
@@ -293,6 +325,8 @@ class ForcingPresetTest {
         assertTrue(o2Sa.heldBy(modem.state))
         // A lock on a band the template leaves out goes too; one on its band, or with LTE on all bands, stays.
         assertEquals(ForcingCommand.ReleaseCells, lte.copy(bands = mapOf(BandFamily.LTE to setOf(3))).next(held))
+        // A GSM or 3G lock stays only while its technology does.
+        assertEquals(ForcingCommand.ReleaseCellOf(Rat.GSM), saN78.next(held.copy(lteCells = emptyList(), gsmCells = listOf(CellLock(48, -1)))))
         assertNull(oneAndOne.copy(plmn = null).next(held))
         assertEquals(ForcingCommand.Bands(BandFamily.LTE, setOf(1, 3, 7, 20)), lte.next(held))
         // An NR lock under a template without NR, or without the lock's band.
@@ -376,6 +410,73 @@ class ForcingPresetTest {
     }
 
     /** Fake modem recording commands; each command changes [state] as the real modem would. */
+    /**
+     * A Shannon modem that takes a cell lock at its next start: the lock leaves LTE alone with every band, and the modem
+     * takes no network while it waits. The network goes first, the lock before the bands, and one restart ends it all.
+     */
+    @Test
+    fun aLockTakenAtARestartGoesBeforeTheBandsAndTheRestartLast() {
+        val b7 = ForcingPreset("b7", "", setOf(Rat.LTE), null, mapOf(BandFamily.LTE to setOf(7)), PlmnLock(true, 262, 23), listOf(CellLock(3200, -1)))
+        val b1 = b7.copy(id = "b1", bands = mapOf(BandFamily.LTE to setOf(1)), cells = listOf(CellLock(350, -1)))
+        val modem = Modem(automatic.copy(lockOnRestart = true, nrSeparate = true, pciOptional = true))
+        val sent = mutableListOf<String>()
+        fun apply(preset: ForcingPreset) = runBlocking {
+            preset.applyFrom(modem.state, { command ->
+                sent += command.describe()
+                assertTrue(command !is ForcingCommand.LockPlmn || !modem.state.lockPending)
+                modem.force(command)
+                if (command is ForcingCommand.LockCells) modem.state = modem.state.copy(
+                    technologies = setOf(Rat.LTE), lockPending = true,
+                    bands = modem.state.bands + mapOf(BandFamily.LTE to modem.state.hardware.getValue(BandFamily.LTE), BandFamily.WCDMA to emptySet(), BandFamily.GSM to emptySet()),
+                )
+                ForcingResult(modem.state, null)
+            }, { sent += "restart"; modem.state = modem.state.copy(lockPending = false); true })
+        }
+        val first = apply(b7)
+        assertNull(first.error)
+        assertEquals(false, first.state?.lockPending)
+        assertEquals(listOf("PLMN lock 262 23", "Frequency lock 3200", "LTE bands 7", "restart"), sent)
+        assertTrue(b7.heldBy(modem.state))
+        sent.clear()
+        assertNull(apply(b1).error)
+        assertEquals(listOf("Frequency lock 350", "LTE bands 1", "restart"), sent)
+        // Closed midway, the page still leaves no lock waiting.
+        sent.clear()
+        val stopped = runCatching {
+            runBlocking { b7.applyFrom(modem.state, { throw kotlinx.coroutines.CancellationException("closed") }, { sent += "restart"; true }) }
+        }
+        assertTrue(stopped.isFailure)
+        assertEquals(listOf("restart"), sent)
+    }
+
+    /** Where the app sets them together: one change instead of up to four, each of which has the modem look for a network. */
+    @Test
+    fun technologiesBandsModeAndNetworkGoTogether() {
+        val shannon = automatic.copy(lockOnRestart = true, nrSeparate = true, pciOptional = true, choiceAtOnce = true)
+        val sa = ForcingPreset("sa", "", setOf(Rat.NR), NrMode.SA, emptyMap(), PlmnLock(true, 262, 3))
+        val o2 = ForcingCommand.LockPlmn(262, 3, 2)
+        val modem = Modem(shannon)
+        assertNull(modem.hold(sa).error)
+        assertEquals(listOf<ForcingCommand>(ForcingCommand.Choice(setOf(Rat.NR), emptyMap(), NrMode.SA, o2)), modem.sent)
+        assertEquals("Network type NR · NR SA · PLMN lock 262 03", modem.sent.single().describe())
+        assertTrue(sa.heldBy(modem.state))
+        // Bands with them; LTE's come back on, so do its lists.
+        modem.sent.clear()
+        val lte = ForcingPreset("lte", "", setOf(Rat.LTE), null, mapOf(BandFamily.LTE to setOf(3)), PlmnLock(true, 262, 3))
+        assertNull(modem.hold(lte).error)
+        assertEquals(listOf<ForcingCommand>(ForcingCommand.Choice(setOf(Rat.LTE), mapOf(BandFamily.LTE to setOf(3)), null)), modem.sent)
+        assertTrue(lte.heldBy(modem.state))
+        // One thing alone keeps its own command, and a cell lock still goes before the bands.
+        assertEquals(ForcingCommand.Bands(BandFamily.LTE, setOf(7)), lte.copy(bands = mapOf(BandFamily.LTE to setOf(7))).next(modem.state))
+        assertEquals(ForcingCommand.LockPlmn(262, 23, 2), lte.copy(plmn = PlmnLock(true, 262, 23)).next(modem.state))
+        assertEquals(ForcingCommand.LockCells(1300, emptyList()), lte.copy(cells = listOf(CellLock(1300, -1)), bands = mapOf(BandFamily.LTE to setOf(7))).next(modem.state))
+        // The usage setting before them, as it may drop service.
+        val usage = sa.copy(usage = UsageSetting.DATA)
+        assertEquals(ForcingCommand.Usage(UsageSetting.DATA), usage.next(shannon.copy(usage = UsageSetting.VOICE)))
+        // Other modems: one at a time.
+        assertEquals(ForcingCommand.Mode(NrMode.SA), sa.next(shannon.copy(choiceAtOnce = false)))
+    }
+
     private class Modem(
         var state: Forcing,
         val refuses: Set<Class<*>> = emptySet(),
@@ -384,6 +485,9 @@ class ForcingPresetTest {
         val takesButSays: Set<Class<*>> = emptySet(),
     ) {
         val sent = mutableListOf<ForcingCommand>()
+
+        /** The state a GSM or 3G lock was made over. */
+        private var over: Forcing? = null
 
         fun force(command: ForcingCommand): ForcingResult {
             sent += command
@@ -430,6 +534,24 @@ class ForcingPresetTest {
                     )
                 }
                 ForcingCommand.ReleaseNrCell -> state.copy(nrCells = emptyList())
+                // The lock holds the SIM to its technology; the release returns the choice it was made over.
+                is ForcingCommand.LockCellOf -> {
+                    over = state.copy(gsmCells = emptyList(), wcdmaCells = emptyList())
+                    val cells = command.channels.map { CellLock(it, command.code ?: -1) }
+                    state.copy(
+                        technologies = setOf(command.rat), gsmCells = if (command.rat == Rat.GSM) cells else emptyList(),
+                        wcdmaCells = if (command.rat == Rat.WCDMA) cells else emptyList(),
+                    )
+                }
+                is ForcingCommand.ReleaseCellOf -> state.copy(technologies = over?.technologies ?: state.available, gsmCells = emptyList(), wcdmaCells = emptyList())
+                is ForcingCommand.Choice -> {
+                    command.bands.forEach { (family, bands) -> taken(ForcingCommand.Bands(family, bands)) }
+                    val lists = state.bands
+                    taken(ForcingCommand.Technologies(command.technologies))
+                    command.mode?.let { taken(ForcingCommand.Mode(it)) }
+                    command.network?.let { taken(it) }
+                    state.copy(bands = state.bands + command.bands.filterKeys { state.bands[it] != emptySet<Int>() }.mapValues { lists.getValue(it.key) })
+                }
                 else -> state
             }
             return ForcingResult(state, null)

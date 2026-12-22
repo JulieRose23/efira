@@ -307,10 +307,13 @@ class MediatekForcing(private val tensor: TensorBands? = null, private val at: (
                     throw IOException("MediaTek: the modem took the ${command.rat.label} lock and does not hold it")
                 }
             }
-            ForcingCommand.ReleaseCells, ForcingCommand.ReleaseNrCell -> {
+            // One lock for every technology.
+            ForcingCommand.ReleaseCells, ForcingCommand.ReleaseNrCell, is ForcingCommand.ReleaseCellOf -> {
                 at(MediatekAt.UNLOCK)
                 lastLock = null
             }
+            is ForcingCommand.BlockGsm, is ForcingCommand.BlockLte -> throw IOException("MediaTek: this modem has no list of cells or channels to avoid")
+            is ForcingCommand.Choice -> throw IOException("MediaTek: technologies, bands and mode are set one by one")
             is ForcingCommand.Aggregation -> {
                 val before = aggregation()
                 at(MediatekAt.aggregation(command.on))

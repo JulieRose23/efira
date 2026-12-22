@@ -74,7 +74,8 @@ private val UNIT = Regex("(\\d+(?:\\.\\d+)?) (MHz|Mbps|Kbps)")
 
 // HideId
 /**
- * [factText] as pages write it: cells' identities hidden ([hideIdsIn]), the other party of a call or SMS hidden whole.
+ * [factText] as pages write it: cells' identities hidden ([hideIdsIn]), the other party of a call or SMS and the phone's
+ * position hidden whole.
  * [stations]: those of the fact's cells, written after them ([withStations]).
  */
 internal fun factTextHidingIds(context: Context, fact: MessageFact, stations: List<FileMatch?> = emptyList()): String {
@@ -86,8 +87,8 @@ internal fun factTextHidingIds(context: Context, fact: MessageFact, stations: Li
 /** [stationLabel] for [hideIdsIn], which knows a node by its name; a site's name is hidden here. */
 internal fun stationLabelHidingSite(match: FileMatch): String = stationLabel(match).let { if (nodeLabel(match) == null) hideId(it) else it }
 
-/** Facts whose argument is a phone number or an SMS sender's name. */
-private val PARTY = setOf(FactKind.CALL_OUT, FactKind.CALL_IN, FactKind.SMS_TO, FactKind.SMS_FROM)
+/** Facts whose argument is a phone number, a caller's or sender's name, or the phone's position. */
+private val PARTY = setOf(FactKind.CALL_OUT, FactKind.CALL_IN, FactKind.SMS_TO, FactKind.SMS_FROM, FactKind.CALLER_NAME, FactKind.POSITION_SENT_AT)
 
 /** Plain information is blue, not grey: grey is easy to skip when scanning the list. */
 @Composable
@@ -341,6 +342,10 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.CELL_BARRED -> R.string.fact_cell_barred
     FactKind.SA_BARRED -> R.string.fact_sa_barred
     FactKind.OPERATOR_ONLY -> R.string.fact_operator_only
+    FactKind.OPERATOR_ONLY_FOR -> R.string.fact_operator_only_for
+    FactKind.ALSO_BANDS -> R.string.fact_also_bands
+    FactKind.PRIVATE_NETWORK -> R.string.fact_private_network
+    FactKind.SATELLITE -> R.string.fact_satellite
     FactKind.ICON_5G -> R.string.fact_icon_5g
     FactKind.ICON_5G_FOR -> R.string.fact_icon_5g_for
     FactKind.BARRING_DATA -> R.string.fact_barring_data
@@ -348,6 +353,7 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.BARRING_VOICE -> R.string.fact_barring_voice
     FactKind.BARRING_VIDEO -> R.string.fact_barring_video
     FactKind.BARRING_EMERGENCY -> R.string.fact_barring_emergency
+    FactKind.BARRING_SMS -> R.string.fact_barring_sms
     FactKind.BARRING_ACCESS -> R.string.fact_barring_access
     FactKind.LTE_CARRIERS -> R.string.fact_lte_carriers
     FactKind.NR_CARRIERS -> R.string.fact_nr_carriers
@@ -370,6 +376,7 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.DROP_HANDOVER -> R.string.fact_drop_handover
     FactKind.DROP_RECONFIGURATION -> R.string.fact_drop_reconfiguration
     FactKind.DROP -> R.string.fact_drop
+    FactKind.LOST_CELL -> R.string.fact_lost_cell
     FactKind.CIPHERING -> R.string.fact_ciphering
     FactKind.NO_CIPHERING -> R.string.fact_no_ciphering
     FactKind.NO_INTEGRITY -> R.string.fact_no_integrity
@@ -391,6 +398,7 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.NR_FAILED_SYNC -> R.string.fact_nr_failed_sync
     FactKind.NR_FAILED_CONFIG -> R.string.fact_nr_failed_config
     FactKind.NR_LOST -> R.string.fact_nr_lost
+    FactKind.LOST_LEVEL -> R.string.fact_lost_level
     FactKind.LINK_LOST -> R.string.fact_link_lost
     FactKind.VOLTE -> R.string.fact_volte
     FactKind.NO_VOLTE -> R.string.fact_no_volte
@@ -400,12 +408,14 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.VOICE_BEARER -> R.string.fact_voice_bearer
     FactKind.VIDEO_BEARER -> R.string.fact_video_bearer
     FactKind.BEARER_QCI -> R.string.fact_bearer_qci
+    FactKind.GUARANTEED -> R.string.fact_guaranteed
     FactKind.CSFB_OUT -> R.string.fact_csfb_out
     FactKind.CSFB_IN -> R.string.fact_csfb_in
     FactKind.CSFB_EMERGENCY -> R.string.fact_csfb_emergency
     FactKind.CS_CALL_IN -> R.string.fact_cs_call_in
     FactKind.TAU_PERIODIC -> R.string.fact_tau_periodic
     FactKind.TAU_NEW_AREA -> R.string.fact_tau_new_area
+    FactKind.CAPS_CHANGED -> R.string.fact_caps_changed
     FactKind.PERIODIC_UPDATE -> R.string.fact_periodic_update
     FactKind.PERIODIC_UPDATE_HOURS -> R.string.fact_periodic_update_hours
     FactKind.EMERGENCY_IMS -> R.string.fact_emergency_ims
@@ -427,6 +437,10 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.UL_TX_SWITCH_ON -> R.string.fact_ul_tx_switch_on
     FactKind.UL_TX_SWITCH_ON_AS -> R.string.fact_ul_tx_switch_on_as
     FactKind.LOCATION_ASKED -> R.string.fact_location_asked
+    FactKind.POSITION_SENT -> R.string.fact_position_sent
+    FactKind.POSITION_SENT_AT -> R.string.fact_position_sent_at
+    FactKind.POSITION_MEASURED -> R.string.fact_position_measured
+    FactKind.GSM_REDIRECT_FORBIDDEN -> R.string.fact_gsm_redirect_forbidden
     FactKind.TTI_BUNDLING -> R.string.fact_tti_bundling
     FactKind.REGISTRATION -> R.string.fact_registration
     FactKind.DEREGISTER -> R.string.fact_deregister
@@ -443,9 +457,14 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.BEARER_5QI -> R.string.fact_bearer_5qi
     FactKind.CAUSE_REGISTRATION -> R.string.fact_cause_registration
     FactKind.CAUSE_INTER_RAT -> R.string.fact_cause_inter_rat
+    FactKind.FROM_LTE -> R.string.fact_from_lte
+    FactKind.FROM_NR -> R.string.fact_from_nr
     FactKind.CAUSE_REESTABLISH -> R.string.fact_cause_reestablish
     FactKind.CAUSE_SS -> R.string.fact_cause_ss
     FactKind.RRC_STATE -> R.string.fact_rrc_state
+    FactKind.UPLINK_NOISE -> R.string.fact_uplink_noise
+    FactKind.HSPA_CELL -> R.string.fact_hspa_cell
+    FactKind.UMTS_LINK -> R.string.fact_umts_link
     FactKind.HSDPA -> R.string.fact_hsdpa
     FactKind.HSUPA -> R.string.fact_hsupa
     FactKind.DC_HSDPA -> R.string.fact_dc_hsdpa
@@ -463,6 +482,8 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.EPS_FALLBACK -> R.string.fact_eps_fallback
     FactKind.IMEI_ASKED -> R.string.fact_imei_asked
     FactKind.IMSI_SENT -> R.string.fact_imsi_sent
+    FactKind.IMSI_GIVEN -> R.string.fact_imsi_given
+    FactKind.IMEI_GIVEN -> R.string.fact_imei_given
     FactKind.SWITCH_OFF -> R.string.fact_switch_off
     FactKind.DEREGISTERED_BECAUSE -> R.string.fact_deregistered_because
     FactKind.REREGISTER -> R.string.fact_reregister
@@ -481,18 +502,40 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.MEAS_A3 -> R.string.fact_meas_a3
     FactKind.MEAS_A4 -> R.string.fact_meas_a4
     FactKind.MEAS_A5 -> R.string.fact_meas_a5
+    FactKind.MEAS_A5_ANY -> R.string.fact_meas_a5_any
     FactKind.MEAS_A6 -> R.string.fact_meas_a6
     FactKind.MEAS_B1 -> R.string.fact_meas_b1
     FactKind.MEAS_B1_NR -> R.string.fact_meas_b1_nr
     FactKind.MEAS_B2 -> R.string.fact_meas_b2
+    FactKind.MEAS_B2_ANY -> R.string.fact_meas_b2_any
     FactKind.MEAS_IDENTITY -> R.string.fact_meas_identity
     FactKind.MEAS_STRONGEST -> R.string.fact_meas_strongest
+    FactKind.MEAS_SERVING -> R.string.fact_meas_serving
+    FactKind.MEAS_1A -> R.string.fact_meas_1a
+    FactKind.MEAS_1B -> R.string.fact_meas_1b
+    FactKind.MEAS_1C -> R.string.fact_meas_1c
+    FactKind.MEAS_1D -> R.string.fact_meas_1d
+    FactKind.MEAS_1E -> R.string.fact_meas_1e
+    FactKind.MEAS_1F -> R.string.fact_meas_1f
+    FactKind.MEAS_3C -> R.string.fact_meas_3c
+    FactKind.SIGNAL_WEAK -> R.string.fact_signal_weak
+    FactKind.SIGNAL_BELOW -> R.string.fact_signal_below
+    FactKind.SIGNAL_GOOD -> R.string.fact_signal_good
+    FactKind.SIGNAL_ABOVE -> R.string.fact_signal_above
+    FactKind.TRAFFIC_ABOVE -> R.string.fact_traffic_above
+    FactKind.TRAFFIC_BELOW -> R.string.fact_traffic_below
+    FactKind.TRANSMIT_ABOVE -> R.string.fact_transmit_above
+    FactKind.TRANSMIT_BELOW -> R.string.fact_transmit_below
+    FactKind.TRANSMIT_FULL -> R.string.fact_transmit_full
     FactKind.MEAS -> R.string.fact_meas
     FactKind.REPORT_DROP -> R.string.fact_report_drop
     FactKind.REPORT_HANDOVER_FAILED -> R.string.fact_report_handover_failed
     FactKind.REPORT_RACH -> R.string.fact_report_rach
     FactKind.REPORT_RACH_CONTENTION -> R.string.fact_report_rach_contention
     FactKind.REPORT_CONNECT_FAILED -> R.string.fact_report_connect_failed
+    FactKind.REPORT_NEIGHBOUR -> R.string.fact_report_neighbour
+    FactKind.REPORT_LOGGED -> R.string.fact_report_logged
+    FactKind.REPORT_RACHES -> R.string.fact_report_raches
     FactKind.DRX_ON -> R.string.fact_drx_on
     FactKind.DRX_OFF -> R.string.fact_drx_off
     FactKind.UPLINK_NR -> R.string.fact_uplink_nr
@@ -525,6 +568,8 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.PAGING_IMSI -> R.string.fact_paging_imsi
     FactKind.SYSTEM_INFO_CHANGES -> R.string.fact_system_info_changes
     FactKind.PUBLIC_WARNING -> R.string.fact_public_warning
+    FactKind.PUBLIC_WARNING_TEXT -> R.string.fact_public_warning_text
+    FactKind.PUBLIC_WARNING_PART -> R.string.fact_public_warning_part
     FactKind.CS_REFUSED -> R.string.fact_cs_refused
     FactKind.SMS_ONLY -> R.string.fact_sms_only
     FactKind.IPV4_ONLY -> R.string.fact_ipv4_only
@@ -536,6 +581,12 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.NO_N26 -> R.string.fact_no_n26
     FactKind.SLICES_REJECTED -> R.string.fact_slices_rejected
     FactKind.SESSION_REQUEST -> R.string.fact_session_request
+    FactKind.SESSION_NOT_RESUMED -> R.string.fact_session_not_resumed
+    FactKind.SESSION_NOT_RESUMED_BECAUSE -> R.string.fact_session_not_resumed_because
+    FactKind.RETRY_SECONDS -> R.string.fact_retry_seconds
+    FactKind.RETRY -> R.string.fact_retry
+    FactKind.RETRY_HOURS -> R.string.fact_retry_hours
+    FactKind.RETRY_OFF -> R.string.fact_retry_off
     FactKind.IMS_FLOW -> R.string.fact_ims_flow
     FactKind.UE_POLICY -> R.string.fact_ue_policy
     FactKind.SMS_ACK -> R.string.fact_sms_ack
@@ -546,6 +597,7 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.IMS_SUBSCRIBE -> R.string.fact_ims_subscribe
     FactKind.LTE_LINK -> R.string.fact_lte_link
     FactKind.NR_LINK -> R.string.fact_nr_link
+    FactKind.SCELL_LINK -> R.string.fact_scell_link
     FactKind.NR_RANK -> R.string.fact_nr_rank
     FactKind.NR_DSS -> R.string.fact_nr_dss
     FactKind.NR_SRS_SWITCHING -> R.string.fact_nr_srs_switching
@@ -554,11 +606,18 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.TDD_PATTERN -> R.string.fact_tdd_pattern
     FactKind.REFERENCE_POWER -> R.string.fact_reference_power
     FactKind.REDCAP -> R.string.fact_redcap
+    FactKind.SSB_BEAMS -> R.string.fact_ssb_beams
+    FactKind.NSA_ONLY -> R.string.fact_nsa_only
+    FactKind.NSA_ONLY_FOR -> R.string.fact_nsa_only_for
     FactKind.CAMP_LEVEL -> R.string.fact_camp_level
+    FactKind.IDLE_SEARCH -> R.string.fact_idle_search
+    FactKind.IDLE_LEAVE -> R.string.fact_idle_leave
     FactKind.CELL_UPLINK_POWER -> R.string.fact_cell_uplink_power
     FactKind.LTE_M -> R.string.fact_lte_m
     FactKind.HIGH_SPEED -> R.string.fact_high_speed
     FactKind.CLOSED_CELL -> R.string.fact_closed_cell
+    FactKind.GSM_ABOVE_LTE -> R.string.fact_gsm_above_lte
+    FactKind.NO_NEIGHBOURS -> R.string.fact_no_neighbours
     FactKind.OWN_PRIORITY -> R.string.fact_own_priority
     FactKind.PRIORITIES_FOR -> R.string.fact_priorities_for
     FactKind.IMS_BEARER -> R.string.fact_ims_bearer
@@ -568,7 +627,10 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.PACKET_CHANNEL -> R.string.fact_packet_channel
     FactKind.UPLINK_CODING -> R.string.fact_uplink_coding
     FactKind.TIMING_ADVANCE -> R.string.fact_timing_advance
+    FactKind.TIMING_ADVANCE_NEAR -> R.string.fact_timing_advance_near
     FactKind.EDGE -> R.string.fact_edge
+    FactKind.GPRS_ONLY -> R.string.fact_gprs_only
+    FactKind.CELL_CHANNELS -> R.string.fact_cell_channels
     FactKind.HANDOVER_FAILED -> R.string.fact_handover_failed
     FactKind.ASSIGNMENT_FAILED -> R.string.fact_assignment_failed
     FactKind.DATA_SUSPENDED -> R.string.fact_data_suspended
@@ -605,6 +667,8 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.CALL_END -> R.string.fact_call_end
     FactKind.CALL_END_REASON -> R.string.fact_call_end_reason
     FactKind.CALL_CANCEL -> R.string.fact_call_cancel
+    FactKind.CALL_CANCEL_REASON -> R.string.fact_call_cancel_reason
+    FactKind.CALLER_NAME -> R.string.fact_caller_name
     FactKind.BUSY -> R.string.fact_busy
     FactKind.UNAVAILABLE -> R.string.fact_unavailable
     FactKind.CANCELLED -> R.string.fact_cancelled
@@ -615,6 +679,7 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.IMS_REGISTER -> R.string.fact_ims_register
     FactKind.IMS_DEREGISTER -> R.string.fact_ims_deregister
     FactKind.IMS_REGISTERED -> R.string.fact_ims_registered
+    FactKind.IMS_REGISTERED_ANY -> R.string.fact_ims_registered_any
     FactKind.IMS_SIGNED_OUT -> R.string.fact_ims_signed_out
     FactKind.IMS_FAILED -> R.string.fact_ims_failed
     FactKind.VIA_NR -> R.string.fact_via_nr

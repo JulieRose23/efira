@@ -328,9 +328,55 @@ class MessageDecoder(private val open: (String) -> InputStream) {
     private fun nrPiece(bytes: ByteArray): AsnNode? =
         listOf("RadioBearerConfig", "CellGroupConfig", "RRCReconfiguration").firstNotNullOfOrNull { nr.decodeExactly(it, bytes) }
 
+    /**
+     * Fields of a fix (a place, a speed, a time, sensor readings) that are LPP types (TS 37.355). RRC declares them as
+     * plain octets and names the type only in the field's description: 36.331 LocationInfo, 38.331 CommonLocationInfo.
+     */
+    private val LPP_TYPES: Map<String, String> = buildMap {
+        fun lppType(type: String, vararg fields: String) = fields.forEach { this[it] = type }
+        lppType(
+            "Ellipsoid-Point", "ellipsoid-Point-r10", "coarseLocationInfo-r17",
+            // ReferenceLocation, the same coding (satellite cells and areas).
+            "referenceLocation-r17", "referenceLocation-r18", "referenceLocation1-r17", "referenceLocation2-r17", "referenceLocation1-r18",
+            "referenceLocation2-r18", "movingReferenceLocation-r18", "fixedReferenceLocation-r18", "tn-ReferenceLocation-r18",
+            "circularAreaReferenceLocation-r19", "atg-gNB-Location-r18", "refLoc-r19", "refLocList-r19", "center-r19",
+        )
+        lppType("EllipsoidPointWithAltitude", "ellipsoidPointWithAltitude-r10")
+        lppType("Ellipsoid-PointWithUncertaintyCircle", "ellipsoidPointWithUncertaintyCircle-r11")
+        lppType("EllipsoidPointWithUncertaintyEllipse", "ellipsoidPointWithUncertaintyEllipse-r11")
+        lppType("EllipsoidPointWithAltitudeAndUncertaintyEllipsoid", "ellipsoidPointWithAltitudeAndUncertaintyEllipsoid-r11")
+        lppType("EllipsoidArc", "ellipsoidArc-r11")
+        lppType("Polygon", "polygon-r11", "polygonArea-r19")
+        lppType("HorizontalVelocity", "horizontalVelocity-r10")
+        lppType("HorizontalWithVerticalVelocity", "verticalVelocity-r15")
+        lppType("HorizontalWithVerticalVelocityAndUncertainty", "verticalVelocityAndUncertainty-r15")
+        lppType("LocationCoordinates", "locationCoordinate-r16", "wayPointLocation-r18")
+        lppType("Velocity", "velocityEstimate-r16")
+        lppType("LocationError", "locationError-r16")
+        lppType("LocationSource-r13", "locationSource-r16")
+        lppType("DisplacementTimeStamp-r15", "locationTimestamp-r16")
+        lppType("Sensor-MeasurementInformation-r13", "sensor-MeasurementInformation-r16", "uncomBarPreMeasResult-r17")
+        lppType("Sensor-MotionInformation-r15", "sensor-MotionInformation-r16")
+    }
+
+    /**
+     * An RRC octet string of an LPP type ([LPP_TYPES]), decoded; the time of day of a fix is an integer without a type
+     * of its own, INTEGER (0..3599999): 22 bits, then padding. Null for other fields and bytes that don't match.
+     */
+    private fun fix(name: String, field: String, hex: String): AsnNode? {
+        if (field == "gnss-TOD-msec-r10" || field == "gnss-TOD-msec-r16") {
+            val data = bytes(hex)?.takeIf { it.size == 3 } ?: return null
+            val bits = data.fold(0) { sum, byte -> (sum shl 8) or (byte.toInt() and 0xFF) }
+            return (bits ushr 2).takeIf { bits and 3 == 0 && it <= 3_599_999 }?.let { AsnNode(name, it.toString(), emptyList()) }
+        }
+        val type = LPP_TYPES[field] ?: return null
+        return bytes(hex)?.let { lpp.decodeExactly(type, it) }?.let { AsnNode(name, it.value, it.children) }
+    }
+
     /** The tree with octet strings that contain messages decoded in place. */
     private fun expand(node: AsnNode, nrSide: Boolean): AsnNode {
         if (node.children.isEmpty()) {
+            node.value?.let { fix(node.name, node.name, it) }?.let { return it }
             val inner = node.value?.let { inside(node.name, it, nrSide) } ?: return node
             return AsnNode(node.name, null, inner.children.map { expand(it, inner.nrSide) })
         }
@@ -347,8 +393,8 @@ class MessageDecoder(private val open: (String) -> InputStream) {
                 // An NR capability enquiry's per-RAT filter; the sibling field gives the RAT.
                 requestFilter(rat, child.value)?.let { AsnNode(child.name, null, it.children.map { part -> expand(part, it.nrSide) }) } ?: child
             } else if (child.children.isEmpty() && child.name.startsWith("[") && child.value != null) {
-                // A list element is typed by its list: a NAS message of dedicatedInfoNASList.
-                inside(node.name, child.value, nrSide)?.let { AsnNode(child.name, null, it.children.map { part -> expand(part, it.nrSide) }) } ?: child
+                // A list element is typed by its list: a NAS message of dedicatedInfoNASList, a place of refLocList-r19.
+                fix(child.name, node.name, child.value) ?: inside(node.name, child.value, nrSide)?.let { AsnNode(child.name, null, it.children.map { part -> expand(part, it.nrSide) }) } ?: child
             } else {
                 expand(child, nrSide)
             }

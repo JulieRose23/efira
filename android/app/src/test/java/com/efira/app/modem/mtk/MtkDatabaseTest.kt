@@ -74,4 +74,23 @@ class MtkDatabaseTest {
         assertEquals(listOf(0xEF1D, 0xE504), lids.map { it.number })
         assertFalse(lids.any { it.bits.isNotEmpty() })
     }
+
+    /** A read request's struct as a Dimensity 800U's database has it: seven members, the LID a u16 at 6. */
+    @Test
+    fun structMembers() {
+        val value = (
+            "000c000000020000000000000000000000100100000001000000000000000f942100fd849600000000001001000000010000" +
+                "00010000000f94210011ef4700000000001002000000020000000200000080683700c1e93600000000001001000000010000" +
+                "00040000000f942100d0bab400000000001002000000020000000600000063150000f2638600000000001002000000020000" +
+                "00080000008068370057fd7700000000001002000000020000000a0000008068370042106a00"
+            ).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val struct = MtkDatabase.struct(value)
+        assertEquals(12, struct.size)
+        assertEquals(listOf(0 to 1, 1 to 1, 2 to 2, 4 to 1, 6 to 2, 8 to 2, 10 to 2), struct.members.map { it.offset to it.size })
+        val names = listOf("ref_count", "lp_reserved", "msg_len", "access_id", "file_idx", "para", "rec_amount")
+        assertEquals(names.map(MtkDatabase::bucket), struct.members.map { it.name and 0x3FFF })
+        // Unions and structs with tags are laid out otherwise: refused, not misread.
+        assertTrue(runCatching { MtkDatabase.struct(value.copyOf().also { it[0] = 4 }) }.isFailure)
+        assertTrue(runCatching { MtkDatabase.struct(value.copyOf(100)) }.isFailure)
+    }
 }

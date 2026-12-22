@@ -334,4 +334,11 @@ class ModemTrackTest {
         assertTrue(maxOf(r, g, b) - minOf(r, g, b) < 160 - 32)
         assertEquals(grey, ModemTrack.ahead(grey, grey))
     }
+
+    @Test
+    fun coloursAsTheMapReadsThem() {
+        for (color in listOf(0, 0xFF000000.toInt(), 0xFF4E79A7.toInt(), 0x00FFFFFF, 0x12ABCDEF, -1)) {
+            assertEquals(String.format("#%06X", color and 0xFFFFFF), ModemTrack.hex(color))
+        }
+    }
 }

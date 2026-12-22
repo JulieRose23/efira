@@ -31,6 +31,47 @@ data class CellLock(val earfcn: Int, val pci: Int) {
     }
 }
 
+/**
+ * A GSM cell by its whole identity. The modem bars a cell only when all of it matches ([ForcingCommand.BlockGsm]), so a
+ * channel or a channel and BSIC alone name nothing.
+ */
+data class GsmCellId(
+    val arfcn: Int, val bsic: Int, val lac: Int, val cid: Int, val mcc: Int, val mnc: Int, val mncDigits: Int = if (mnc > 99) 3 else 2,
+) {
+    val plmn: String get() = "%03d %s".format(mcc, mnc.toString().padStart(mncDigits, '0'))
+
+    /** Channel and BSIC, as the cell pages write them. */
+    val short: String get() = CellLock(arfcn, bsic).text(Rat.GSM, "/")
+
+    /** The stored form, read back by [parse]: "1020/37 22011 56571 262 03". */
+    override fun toString(): String = "$short $lac $cid $plmn"
+
+    companion object {
+        const val MAX_ARFCN = 1023
+        const val MAX_LAC = 0xFFFF
+
+        /** 0xFFFF stands for "no cell ID" in the modem's request. */
+        const val MAX_CID = 0xFFFE
+
+        /** Null when any part is missing or out of range. */
+        fun of(arfcn: Int?, bsic: Int?, lac: Int?, cid: Long?, mcc: String?, mnc: String?): GsmCellId? {
+            if (arfcn !in 0..MAX_ARFCN || bsic !in 0..63 || lac !in 0..MAX_LAC || cid !in 0L..MAX_CID.toLong()) return null
+            if (mcc?.length != 3 || mnc?.length !in 2..3) return null
+            return GsmCellId(arfcn!!, bsic!!, lac!!, cid!!.toInt(), mcc.toIntOrNull() ?: return null, mnc!!.toIntOrNull() ?: return null, mnc.length)
+        }
+
+        fun parse(text: String): GsmCellId? {
+            val parts = text.trim().split(' ')
+            if (parts.size != 5) return null
+            val (arfcn, bsic) = parts[0].split('/').takeIf { it.size == 2 } ?: return null
+            return of(arfcn.toIntOrNull(), CellLock.bsicOf(bsic), parts[1].toIntOrNull(), parts[2].toLongOrNull(), parts[3], parts[4])
+        }
+
+        private operator fun IntRange.contains(value: Int?): Boolean = value != null && value >= first && value <= last
+        private operator fun LongRange.contains(value: Long?): Boolean = value != null && value >= first && value <= last
+    }
+}
+
 /** Network selection; [manual] false is automatic. [mncDigits] is 3 for a three-digit MNC (310 030 vs 310 30). */
 data class PlmnLock(val manual: Boolean, val mcc: Int, val mnc: Int, val mncDigits: Int = if (mnc > 99) 3 else 2) {
     override fun toString(): String = "%03d %s".format(mcc, mnc.toString().padStart(mncDigits, '0'))
@@ -46,6 +87,19 @@ data class PlmnLock(val manual: Boolean, val mcc: Int, val mnc: Int, val mncDigi
         }
     }
 }
+
+/**
+ * How a modem takes a GSM or 3G lock. [channels]: whole channels one lock may cover (one where absent). [codes]:
+ * technologies whose lock may name a cell; the others lock channels only. [restart]: technologies whose lock is taken up
+ * and let go only when the modem starts. [narrows]: the app also holds the SIM to the locked technology, as the modem
+ * would otherwise stay on a newer one, and gives the others back with the release.
+ */
+data class OlderLockRules(
+    val channels: Map<Rat, Int> = emptyMap(),
+    val codes: Set<Rat> = setOf(Rat.GSM, Rat.WCDMA),
+    val restart: Set<Rat> = emptySet(),
+    val narrows: Boolean = false,
+)
 
 /**
  * A SIM's modem restrictions: technologies, bands per family, NR mode and cell locks. [hardware] is all the modem
@@ -79,6 +133,8 @@ data class Forcing(
     val plmn: PlmnLock? = null,
     /** True when cell locks take effect and are released only after a reboot (Shannon). */
     val lockOnRestart: Boolean = false,
+    /** The app sets technologies, bands, the NR mode and the network in one go ([ForcingCommand.Choice]). */
+    val choiceAtOnce: Boolean = false,
     /** A cell lock was set or released since boot; it takes effect after the next reboot. */
     val lockPending: Boolean = false,
     /**
@@ -125,10 +181,18 @@ data class Forcing(
     val usage: UsageSetting? = null,
     /** The usage setting before the app changed it; null when the app has not. */
     val usageBefore: UsageSetting? = null,
-    /** GSM cell (code = BSIC) or channel lock, where the app can set one (MediaTek listing 2G for locks); else null. */
+    /** GSM cell (code = BSIC) or channel lock, where the app can set one; else null. */
     val gsmCells: List<CellLock>? = null,
     /** The same for 3G: the channel (UARFCN) and the scrambling code. */
     val wcdmaCells: List<CellLock>? = null,
+    /** How the modem takes a [gsmCells] or [wcdmaCells] lock. */
+    val older: OlderLockRules = OlderLockRules(),
+    /** 3G is kept on the cell it is on, with no handover (Qualcomm); null where the modem has no such switch. */
+    val wcdmaStay: Boolean? = null,
+    /** GSM cells the modem is told to avoid (Qualcomm); null where it can't be. */
+    val gsmBlocked: List<GsmCellId>? = null,
+    /** LTE channels the SIM must not camp on (Qualcomm with newer firmware); null where the modem has no such list. */
+    val lteBlocked: List<Int>? = null,
     /** LTE carrier aggregation state where the modem has a switch for it (MediaTek); null otherwise. */
     val aggregation: Boolean? = null,
     /** Android's band mode page is there and helps (a Qualcomm radio without root): its «Automatic» gives back 2G and 3G. */
@@ -142,6 +206,8 @@ data class Forcing(
      * firmware with another band menu); null otherwise. [hardware] is then empty and the NR mode stays settable.
      */
     val bandsNote: String? = null,
+    /** True when bands and technologies are taken only at the modem's start, so the app restarts it after a change. */
+    val bandsRestart: Boolean = false,
 ) {
     val modeForced: Boolean get() = nrModeForced ?: (nrMode != NrMode.BOTH)
 
@@ -187,7 +253,8 @@ data class Forcing(
     fun forced(family: BandFamily): Boolean = allowed(family) != open(family)
 
     val cellForced: Boolean
-        get() = !lteCells.isNullOrEmpty() || lteCellText != null || nrCell != null || !nrCells.isNullOrEmpty() || !gsmCells.isNullOrEmpty() || !wcdmaCells.isNullOrEmpty()
+        get() = !lteCells.isNullOrEmpty() || lteCellText != null || nrCell != null || !nrCells.isNullOrEmpty() || !gsmCells.isNullOrEmpty() || !wcdmaCells.isNullOrEmpty() ||
+            wcdmaStay == true || !gsmBlocked.isNullOrEmpty() || !lteBlocked.isNullOrEmpty()
 
     fun cells(rat: Rat): List<CellLock>? = when (rat) {
         Rat.GSM -> gsmCells
@@ -217,6 +284,9 @@ data class Forcing(
         nrCells?.takeIf { it.isNotEmpty() }?.let { cells -> add("NR cell " + cells.joinToString(", ") { if (it.pci < 0) "${it.earfcn}" else "${it.earfcn}/${it.pci}" }) }
         wcdmaCells?.takeIf { it.isNotEmpty() }?.let { cells -> add("WCDMA cell " + cells.joinToString(", ") { it.text(Rat.WCDMA, "/") }) }
         gsmCells?.takeIf { it.isNotEmpty() }?.let { cells -> add("GSM cell " + cells.joinToString(", ") { it.text(Rat.GSM, "/") }) }
+        if (wcdmaStay == true) add("WCDMA cell kept")
+        lteBlocked?.takeIf { it.isNotEmpty() }?.let { add("LTE without EARFCN " + it.joinToString(", ")) }
+        gsmBlocked?.takeIf { it.isNotEmpty() }?.let { cells -> add("GSM without " + cells.joinToString(", ") { it.short }) }
         plmn?.takeIf { it.manual }?.let { add("PLMN $it") }
         usage?.takeIf { usageForced }?.let { add(it.label) }
     }.joinToString(" · ")
@@ -226,6 +296,12 @@ sealed class ForcingCommand {
     data class Technologies(val technologies: Set<Rat>) : ForcingCommand()
     data class Bands(val family: BandFamily, val bands: Set<Int>) : ForcingCommand()
     data class Mode(val mode: NrMode) : ForcingCommand()
+
+    /**
+     * Technologies, the band lists that change with them, the NR mode and the network to hold to (null: each as it is) as
+     * one change, where [Forcing.choiceAtOnce].
+     */
+    data class Choice(val technologies: Set<Rat>, val bands: Map<BandFamily, Set<Int>>, val mode: NrMode?, val network: LockPlmn? = null) : ForcingCommand()
 
     /**
      * Locks to these cells of one channel; no PCIs locks the whole channel. [more]: further whole channels, where
@@ -240,10 +316,27 @@ sealed class ForcingCommand {
 
     /**
      * Locks to one GSM or 3G cell, or to its whole channel without [code] (BSIC or scrambling code). [pcs1900]: the
-     * channel is in the 1900 MHz band, since ARFCNs 512–810 exist in 1800 too. The modem holds one cell lock across
-     * technologies, so [ReleaseCells] releases this one too.
+     * channel is in the 1900 MHz band, since ARFCNs 512–810 exist in 1800 too. [more]: further whole channels, where
+     * [OlderLockRules.channels] allows them (then without [code]). [stay]: also keep 3G on the cell it is on
+     * ([Forcing.wcdmaStay]).
      */
-    data class LockCellOf(val rat: Rat, val channel: Int, val code: Int?, val pcs1900: Boolean = false) : ForcingCommand()
+    data class LockCellOf(
+        val rat: Rat, val channel: Int, val code: Int?, val pcs1900: Boolean = false, val more: List<Int> = emptyList(), val stay: Boolean = false,
+    ) : ForcingCommand() {
+        val channels: List<Int> get() = (listOf(channel) + more).distinct()
+    }
+
+    /**
+     * Releases the GSM or 3G lock ([rat]). A modem with one cell lock across technologies releases that; one that keeps
+     * a lock per technology leaves the others.
+     */
+    data class ReleaseCellOf(val rat: Rat) : ForcingCommand()
+
+    /** The GSM cells to avoid, all of them; empty clears the list. */
+    data class BlockGsm(val cells: List<GsmCellId>) : ForcingCommand()
+
+    /** The LTE channels not to camp on, all of them; empty clears the list. The modem restarts. */
+    data class BlockLte(val channels: List<Int>) : ForcingCommand()
 
     data class Aggregation(val on: Boolean) : ForcingCommand()
 
@@ -263,17 +356,30 @@ sealed class ForcingCommand {
         is Technologies -> "Network type " + technologies.sortedBy { it.ordinal }.joinToString(" + ") { it.label }
         is Bands -> family.title + " bands " + (if (bands.isEmpty()) "all" else bands.sorted().joinToString(", "))
         is Mode -> "NR " + mode.label
+        is Choice -> (listOf(Technologies(technologies)) + bands.map { (family, list) -> Bands(family, list) } + listOfNotNull(mode?.let(::Mode), network))
+            // A list opened to all its bands takes no more room than the rest.
+            .joinToString(" · ") { if (it is Bands && it.bands.size > LIST_IN_LINE) "${it.bands.size} ${it.family.title} bands" else it.describe() }
         is LockCells -> if (pcis.isEmpty()) "Frequency lock " + (listOf(earfcn) + more).joinToString(", ") else "Cell lock " + pcis.joinToString(", ") { "$earfcn/$it" }
         ReleaseCells -> "Cell lock released"
         is LockNrCell -> "NR cell lock " + (pci?.let { "$arfcn/$it" } ?: "$arfcn")
         ReleaseNrCell -> "NR cell lock released"
-        is LockCellOf -> (if (rat == Rat.GSM) "GSM" else "WCDMA") + " cell lock " + CellLock(channel, code ?: -1).text(rat, "/")
+        is LockCellOf -> olderName(rat) + " cell lock " + (listOf(CellLock(channel, code ?: -1).text(rat, "/")) + more).joinToString(", ") + if (stay) ", staying on its cell" else ""
+        is ReleaseCellOf -> olderName(rat) + " cell lock released"
+        is BlockGsm -> if (cells.isEmpty()) "GSM cells no longer blocked" else "GSM cells blocked " + cells.joinToString(", ") { it.short }
         is Aggregation -> "Carrier aggregation " + if (on) "on" else "off"
+        is BlockLte -> if (channels.isEmpty()) "LTE channels no longer blocked" else "LTE channels blocked " + channels.joinToString(", ")
         is LockPlmn -> "PLMN lock " + PlmnLock(true, mcc, mnc, mncDigits)
         ReleasePlmn -> "PLMN lock released"
         is Usage -> "Usage setting " + usage.label.lowercase()
         is ClearAll -> "Clear all forcings"
     }
+
+    private companion object {
+        /** The most bands of a list named in a line of several changes. */
+        const val LIST_IN_LINE = 8
+    }
+
+    private fun olderName(rat: Rat) = if (rat == Rat.GSM) "GSM" else "WCDMA"
 }
 
 /**

@@ -76,6 +76,10 @@ class ShellTextTest {
         )
         assertEquals(listOf("internet", "ims", "mms"), links.map { it.apn })
         assertEquals(listOf("9", "5", null), links.map { it.qci })
+        // Class 0 is none.
+        val zero = "{Pair{1 $apn}= state: CONNECTED, transport: WWAN, id: 2, netId: 106, network type: LTE_CA, APN Setting: $apn, link properties: {InterfaceName: rmnet2 LinkAddresses: [ ] MTU: 1500 }, " +
+            "default QoS: EpsQos { qosClassId=0 downlink=null uplink=null}, fail cause: NONE, network validation status: UNSUPPORTED}"
+        assertNull(RegistryDump.links(zero).single().qci)
         assertEquals(listOf(false, false, null), links.map { it.nrQos })
         assertEquals(listOf("default", "supl"), links[0].types)
         // The stacked link's own name and width aren't the connection's.
@@ -516,6 +520,10 @@ class ShellTextTest {
         val nr = DataCallQos.parse("[SetupDataCallResult{cause: NONE, cid: 3, defaultQos: Qos.nr(NrQos{fiveQi: 9, downlink: QosBandwidth{maxBitrateKbps: 0, guaranteedBitrateKbps: 0}}), qosSessions: []}]")
         assertEquals("9", nr.single().qci)
         assertEquals(true, nr.single().nrQos)
+        // A Galaxy's radio names no class for some connections and writes 0.
+        val none = DataCallQos.parse("[SetupDataCallResult{cause: NONE, cid: 4, defaultQos: Qos.eps(EpsQos{qci: 0, downlink: QosBandwidth{maxBitrateKbps: 0, guaranteedBitrateKbps: 0}}), qosSessions: []}]")
+        assertNull(none.single().qci)
+        assertNull(none.single().nrQos)
         assertEquals(
             listOf("1 Data_Call_Setup: cid 18, rmnet17", "1 Data_Call_Setup_Failure: service option not subscribed"),
             events(

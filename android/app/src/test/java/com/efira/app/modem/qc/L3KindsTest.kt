@@ -63,6 +63,106 @@ class L3KindsTest {
     }
 
     @Test
+    fun searchKnowsShortAndFullNames() {
+        fun finds(query: String, message: L3Message) = L3Kinds.matches(message, L3Kinds.words(query))
+        val lteMib = message(L3Layer.LTE_RRC, "Master Information Block", "BCCH-BCH")
+        val lteSib1 = message(L3Layer.LTE_RRC, "System Information Block Type 1", "BCCH-DL-SCH")
+        val nrMib = message(L3Layer.NR_RRC, "MIB", "BCCH-BCH")
+        val nrSib1 = message(L3Layer.NR_RRC, "SIB1", "BCCH-DL-SCH")
+        val umtsSib5 = message(L3Layer.UMTS_RRC, "SysInfoType 5", "BCCH-BCH")
+        for (mib in listOf(lteMib, nrMib, message(L3Layer.UMTS_RRC, "MIB", "BCCH-BCH"))) {
+            assertTrue(finds("MIB", mib))
+            assertTrue(finds("master information", mib))
+            assertFalse(finds("sib", mib))
+        }
+        for (sib1 in listOf(lteSib1, nrSib1)) {
+            assertTrue(finds("sib1", sib1))
+            assertTrue(finds("SIB", sib1))
+            assertTrue(finds("system information block type 1", sib1))
+            assertFalse(finds("sib2", sib1))
+            assertFalse(finds("mib", sib1))
+        }
+        assertTrue(finds("lte sib1", lteSib1))
+        assertFalse(finds("lte sib1", nrSib1))
+        assertTrue(finds("sib5", umtsSib5))
+        assertTrue(finds("system information block type 5", umtsSib5))
+        assertTrue(finds("sib1-nb", message(L3Layer.LTE_RRC, "System Information Block Type 1-NB", "BCCH-DL-SCH-NB")))
+        assertTrue(finds("si2quater", message(L3Layer.GSM_RR, "System Information Type 2quater", "BCCH")))
+        // A block's number is whole; without one every block is found.
+        val umtsSib11 = message(L3Layer.UMTS_RRC, "SysInfoType 11bis", "BCCH-BCH")
+        assertFalse(finds("sib1", umtsSib11))
+        assertTrue(finds("sib11", umtsSib11))
+        assertTrue(finds("sib", umtsSib11))
+        val lteSi = message(L3Layer.LTE_RRC, "System Information", "BCCH-DL-SCH", detail = "sib13-v920,sib3")
+        assertFalse(finds("sib1", lteSi))
+        assertTrue(finds("sib13 sib3", lteSi))
+        // Carried by another message, too.
+        assertTrue(finds("tau", message(L3Layer.LTE_RRC, "UL Information Transfer", "UL-DCCH").with("Tracking Area Update Request", null, emptyList(), emptyList())))
+        assertTrue(finds("dl nas", message(L3Layer.LTE_EMM, "Downlink NAS Transport")))
+        assertFalse(finds("tau", message(L3Layer.LTE_EMM, "Attach Request")))
+        assertEquals("", L3Kinds.otherNames("RRC Reconfiguration"))
+    }
+
+    @Test
+    fun searchKnowsNamesWrittenTogether() {
+        fun finds(query: String, message: L3Message) = L3Kinds.matches(message, L3Kinds.words(query))
+        val nr = message(L3Layer.NR_RRC, "RRC Reconfiguration", "DL-DCCH")
+        val lte = message(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", "DL-DCCH")
+        val smc = message(L3Layer.NR_RRC, "Security Mode Command", "DL-DCCH")
+        assertTrue(finds("RRCReconfiguration", nr))
+        assertTrue(finds("rrc-reconfiguration", nr))
+        assertFalse(finds("RRCReconfiguration", lte))
+        assertTrue(finds("rrcConnectionReconfiguration", lte))
+        assertTrue(finds("nr securityModeCommand", smc))
+        // From any word on, and while still typed.
+        assertTrue(finds("modecommand", smc))
+        assertTrue(finds("uecap", message(L3Layer.LTE_RRC, "UE Capability Information", "UL-DCCH")))
+        assertFalse(finds("econfigurationc", lte))
+        // The full name of a block, its number whole.
+        assertTrue(finds("SystemInformationBlockType1", message(L3Layer.NR_RRC, "SIB1", "BCCH-DL-SCH")))
+        assertTrue(finds("SystemInformationBlockType1", message(L3Layer.LTE_RRC, "System Information Block Type 1", "BCCH-DL-SCH")))
+        assertFalse(finds("SystemInformationBlockType1", message(L3Layer.UMTS_RRC, "SysInfoType 11", "BCCH-BCH")))
+        // Too short to join words.
+        assertFalse(finds("sms", message(L3Layer.GSM_SM, "SM Status")))
+        // Carried by another message.
+        assertTrue(finds("pdusessionestablishment", message(L3Layer.NR_MM, "UL NAS Transport").with("PDU Session Establishment Request", null, emptyList(), emptyList())))
+        assertTrue(finds("5gmm", message(L3Layer.NR_MM, "Service Request")))
+        assertTrue(finds("5gsm", message(L3Layer.NR_SM, "PDU Session Establishment Request")))
+        assertFalse(finds("5gmm", message(L3Layer.LTE_EMM, "Service Request")))
+        assertEquals(L3Kinds.find(tree, L3Kinds.words("mm5g")), L3Kinds.find(tree, L3Kinds.words("5gmm")))
+        assertEquals(listOf("RRC Reconfiguration", "RRC Reconfiguration (PDU)", "RRC Reconfiguration Complete", "RRC Reconfiguration Complete (PDU)"),
+            L3Kinds.find(tree, L3Kinds.words("rrcreconfiguration")).filter { it.group == L3Group.NR_RRC }.map { it.name }.sorted())
+    }
+
+    @Test
+    fun searchKnowsTheCell() {
+        fun of(layer: L3Layer, pci: Int?, arfcn: Int?) = L3Message(++number, 1_000, 1, layer, null, "DL-DCCH", "RRC Setup", null, pci, arfcn, ByteArray(0))
+        fun finds(query: String, message: L3Message, facts: String? = null) = L3Kinds.matches(message, L3Kinds.words(query), facts)
+        val lte = of(L3Layer.LTE_RRC, 245, 1300)
+        for (query in listOf("245", "PCI 245", "pci245", "pci:245", "pci: 245", "1300", "earfcn 1300", "arfcn 1300", "setup pci 245 lte", "pci", "earfcn")) assertTrue(query, finds(query, lte))
+        for (query in listOf("pci 24", "pci 1300", "earfcn 130", "psc 245")) assertFalse(query, finds(query, lte))
+        assertTrue(finds("psc 12", of(L3Layer.UMTS_RRC, 12, 10_687)))
+        assertTrue(finds("uarfcn 10687 pci 12", of(L3Layer.UMTS_RRC, 12, 10_687)))
+        // A cell the message names, not the level beside it.
+        assertTrue(finds("pci 81", lte, "Handover → B7 · PCI 81"))
+        assertFalse(finds("pci 90", lte, "Strongest cells: B3 · PCI 81 −90 dBm"))
+        assertFalse(finds("pci", of(L3Layer.LTE_EMM, null, null)))
+    }
+
+    @Test
+    fun kindsFoundByShortNames() {
+        fun found(query: String) = L3Kinds.find(tree, L3Kinds.words(query)).map { "${it.group.title}|${it.name}" }
+        assertEquals(listOf("RRC UMTS|MIB", "RRC EUTRA|Master Information Block", "RRC EUTRA|Master Information Block-NB", "RRC NR|MIB"), found("mib").take(4))
+        assertEquals(listOf("RRC EUTRA|SIB1-BR", "RRC EUTRA|System Information Block Type 1", "RRC EUTRA|System Information Block Type 1-NB"), found("lte sib1").sorted())
+        assertEquals(
+            listOf("RRC UMTS|SysInfoType 1", "RRC EUTRA|System Information Block Type 1", "RRC EUTRA|SIB1-BR", "RRC EUTRA|System Information Block Type 1-NB", "RRC NR|SIB1"),
+            found("sib1"),
+        )
+        assertEquals(listOf("NAS|Security Mode Command", "NAS|Security Mode Command", "RRC UMTS|Security Mode Command", "RRC EUTRA|Security Mode Command", "RRC EUTRA|Security Mode Command-NB", "RRC NR|Security Mode Command"), found("smc"))
+        assertEquals(L3.LTE_EMM.values.filter { it.startsWith("Tracking Area Update") }.map { "NAS|$it" }.toSet(), found("tau").toSet())
+    }
+
+    @Test
     fun kindsFoundByWordStarts() {
         val caps = L3Kinds.find(tree, L3Kinds.words("ue ca"))
         // Every RAT's, in the tree's order; "ue" does not match inside "Request".

@@ -20,8 +20,11 @@
  *   - Elsewhere the records must fill the log to its end (up to 3 bytes of padding); a log of another length is not
  *     read at all. No rate is better than one read from the wrong bytes.
  *
- * Left out on purpose: 0xB087 v48 and 0xB84D 0.2 (no byte counter), 0xB842 0.1 and 0.2 (a fixed array no rate is
- * taken from), 0xB0A4 v56–60 (its fields there are the uplink's, unused).
+ * 0xB842 0.2 and 0xB84D 0.3 (X50) end with places for 19 bearers, set up or not: the first ones, as many as counted, are
+ * read. A bearer counted there several times is several readings of one counter, 100 ms apart: the last stands.
+ *
+ * Left out on purpose: 0xB087 v48 and 0xB84D 0.2 (no byte counter), 0xB842 0.1 (a fixed array, seen in no log),
+ * 0xB0A4 v56–60 (its fields there are the uplink's, unused).
  *
  * 0xB0A4 v1 with subpacket 0xC4 v40 has records of two lengths (107 bytes, or 163 when record byte 6 is 1, carrying a
  * second counter at offset 43 for split bearers; both counters are summed).
@@ -35,6 +38,8 @@ enum { LAYER_LTE_RLC_DL, LAYER_LTE_RLC_UL, LAYER_LTE_PDCP_DL, LAYER_NR_RLC_DL, L
 
 #define LAYER_TAIL (-1)     /* start: the records end the log, wherever its header ends */
 #define LAYER_PLAIN (-1)    /* sub: the log has no subpackets */
+#define LAYER_PLACES (-2)   /* start: the last 19 records, however many are counted */
+#define PLACES 19
 
 struct layer_shape {
     uint16_t code;
@@ -43,7 +48,7 @@ struct layer_shape {
     uint8_t layer;
     uint16_t count_at;      /* the bearer count: its byte ... */
     uint8_t count_bits;     /* ... and how many of its low bits */
-    int16_t start;          /* the first record, or LAYER_TAIL */
+    int16_t start;          /* the first record, LAYER_TAIL or LAYER_PLACES */
     uint16_t size;          /* record size */
     uint8_t id_bits;        /* the bearer's index: this many bits of the record's first two bytes (little-endian) ... */
     uint16_t bytes_at;      /* the counter in the record, little-endian (the low half of a 64-bit one) */
@@ -77,13 +82,14 @@ static const struct layer_shape LAYER_SHAPES[] = {
     { 0xB0A4, 52, LAYER_PLAIN, LAYER_LTE_PDCP_DL, 4, 8, 18, 122, 8, 18, 0, 0 },           /* X52 */
     { 0xB0A4, 53, LAYER_PLAIN, LAYER_LTE_PDCP_DL, 4, 8, 18, 150, 8, 18, 0, 0 },
     /* NR5G PDCP DL Rbs Stats: "Data PDU Bytes Received" */
+    { 0xB842, 0x00002, LAYER_PLAIN, LAYER_NR_PDCP_DL, 4, 8, LAYER_PLACES, 84, 8, 20, 0, 0 },        /* X50 */
     { 0xB842, 0x00003, LAYER_PLAIN, LAYER_NR_PDCP_DL, 4, 8, 18, 84, 8, 20, 0, 0 },
     { 0xB842, 0x00004, LAYER_PLAIN, LAYER_NR_PDCP_DL, 4, 8, 18, 104, 8, 20, 0, 0 },
     { 0xB842, 0x00005, LAYER_PLAIN, LAYER_NR_PDCP_DL, 4, 8, 18, 116, 8, 20, 0, 0 },
     { 0xB842, 0x00006, LAYER_PLAIN, LAYER_NR_PDCP_DL, 4, 8, 18, 122, 8, 18, 0, 0 },       /* X52 */
     { 0xB842, 0x30000, LAYER_PLAIN, LAYER_NR_PDCP_DL, 4, 8, 18, 150, 8, 18, 0, 0 },
     /* NR5G RLC DL Stats: "RLC Data Bytes" */
-    { 0xB84D, 0x00003, LAYER_PLAIN, LAYER_NR_RLC_DL, 4, 8, LAYER_TAIL, 100, 8, 94, 0, 0 },
+    { 0xB84D, 0x00003, LAYER_PLAIN, LAYER_NR_RLC_DL, 4, 8, LAYER_PLACES, 100, 8, 94, 0, 0 },    /* X50 */
     { 0xB84D, 0x00004, LAYER_PLAIN, LAYER_NR_RLC_DL, 4, 8, LAYER_TAIL, 100, 8, 94, 0, 0 },    /* X52 */
     { 0xB84D, 0x30000, LAYER_PLAIN, LAYER_NR_RLC_DL, 4, 8, LAYER_TAIL, 100, 8, 94, 0, 0 },
     { 0xB84D, 0x30001, LAYER_PLAIN, LAYER_NR_RLC_DL, 4, 8, LAYER_TAIL, 100, 8, 94, 0, 0 },
@@ -189,7 +195,8 @@ static int layer_id(const struct layer_shape *s, const uint8_t *record) {
 static int layer_records(const struct layer_shape *s, const uint8_t *p, int n, layer_sink sink) {
     if (n <= s->count_at) return 0;
     int count = p[s->count_at] & ((1 << s->count_bits) - 1);
-    int start = s->start == LAYER_TAIL ? n - count * s->size : s->start;
+    int places = s->start == LAYER_PLACES ? PLACES : count;
+    int start = s->start < 0 ? n - places * s->size : s->start;
     if (start <= s->count_at) return 0;
     const uint8_t *records[256];
     int at = start;
@@ -203,6 +210,7 @@ static int layer_records(const struct layer_shape *s, const uint8_t *p, int n, l
         if (at + step > n) return 0;
         at += step;
     }
+    at += (places - count) * s->size;
     if (at > n || n - at > 3) return 0;
     int given = 0;
     for (int i = 0; i < count; i++) {
@@ -212,6 +220,7 @@ static int layer_records(const struct layer_shape *s, const uint8_t *p, int n, l
         uint32_t value = 0;
         for (int k = i; k < count; k++) {
             if (layer_id(s, records[k]) == id) {
+                if (s->start == LAYER_PLACES) value = 0;
                 value += layer_le32(records[k] + s->bytes_at);
                 if (b0a4_v40 && records[k][6] == 1) value += layer_le32(records[k] + 43);
             }

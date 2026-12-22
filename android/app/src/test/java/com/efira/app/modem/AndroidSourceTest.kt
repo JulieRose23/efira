@@ -86,6 +86,17 @@ class AndroidSourceTest {
     }
 
     @Test
+    fun aCarrierNotMeasuredYetHasNoFillerLevel() {
+        // A Galaxy, an SCell in its first seconds: RSRP −51 with no RSRQ.
+        val scell = lte(CellRole.SECONDARY).copy(rsrp = -51.0, rsrq = null)
+        assertNull(scell.withoutFillerLevel().rsrp)
+        // With its RSRQ, on the serving cell, at another level or on NR it is a measurement.
+        for (cell in listOf(scell.copy(rsrq = -9.0), scell.copy(role = CellRole.PRIMARY), scell.copy(rsrp = -52.0), nr(sinr = null, ta = null).copy(rsrp = -51.0, rsrq = null))) {
+            assertEquals(cell, cell.withoutFillerLevel())
+        }
+    }
+
+    @Test
     fun theServingCellTakesTheSignalStrengthsRssiWhereItHasNone() {
         // Pixel 9: the cell without RSSI, SignalStrength with −71 dBm.
         val filled = listOf(lte(CellRole.PRIMARY), lte(CellRole.NEIGHBOUR)).withServingSignal(null, null, -71.0)

@@ -350,7 +350,8 @@ object RegistryDump {
         fun group(name: String) = Regex("""$name: \[\s*(.*?)\s*\]""").find(properties)?.groupValues?.get(1)
             ?.split(',')?.map { it.trim().removePrefix("/") }?.filter { it.isNotEmpty() }.orEmpty()
         val addresses = group("LinkAddresses").map { it.substringBefore('/') }
-        val qci = Regex("""(?:qosClassId|fiveQi)=(\d+)""").find(qos)?.groupValues?.get(1)
+        // 0 is no class (TS 23.203 6.1.7.2, TS 24.501 9.11.4.12): a radio that names none.
+        val qci = Regex("""(?:qosClassId|fiveQi)=(\d+)""").find(qos)?.groupValues?.get(1)?.takeIf { it != "0" }
         return DataLink(
             id = id,
             state = state,
@@ -468,7 +469,8 @@ object DataCallQos {
             com.efira.app.modem.QosFlow(id.toInt(), qci, rate(down), rate(guaranteedDown), rate(up), rate(guaranteedUp), nrQos = kind == "NrQos")
         }.toList()
         val default = DEFAULT.find(call)?.groupValues
-        Call(cid, default?.get(2), flows, default?.let { it[1] == "NrQos" })
+        // As in the registry: 0 is no class.
+        Call(cid, default?.get(2)?.takeIf { it != "0" }, flows, default?.takeIf { it[2] != "0" }?.let { it[1] == "NrQos" })
     }
 }
 

@@ -161,7 +161,7 @@ object MtkRach {
         fun tick(of: String = "") = int("${of}frame")?.let { frame -> int("${of}subframe")?.let { RadioTick(frame, it) } }
         return when (raw.code) {
             // On Helio only reason 0 is known; a Dimensity's are Qualcomm MAC codes ("known").
-            CODE_TRIGGER -> RachTrigger(raw.number, raw.at, raw.sim, int("reason")?.takeIf { it == 0 || o.optBoolean("known") }, int("contention")?.let { it != 0 }, int("path_loss"), config(o.optJSONObject("config")))
+            CODE_TRIGGER -> RachTrigger(raw.number, raw.at, raw.sim, int("reason")?.takeIf { it == 0 || o.optBoolean("known") }, int("contention")?.let { it != 0 }, int("path_loss"), config(o.optJSONObject("config")), o.optBoolean("retry"))
             CODE_MSG2 -> RachMsg2(raw.number, raw.at, raw.sim, tick(), int("ta"), int("rnti"))
             CODE_MSG4 -> RachMsg4(raw.number, raw.at, raw.sim, tick(), if (o.has("passed")) o.optBoolean("passed") else null)
             CODE_END -> RachAttemptEnd(
@@ -170,7 +170,7 @@ object MtkRach {
                 targetPower = int("target"), backoffMs = int("backoff"), temporaryRnti = int("rnti"), timingAdvance = int("ta"),
                 grant = int("grant")?.let { RachLogs.grant(it) }, grantBytes = int("grant_bytes"), uplinkEarfcn = int("ul_earfcn"),
                 txPower = int("asked"), actualTxPower = int("tx"), raRnti = int("ra_rnti"), config = config(o.optJSONObject("config")), pathLoss = int("path_loss"),
-                earfcn = int("earfcn"), pci = int("pci"),
+                earfcn = int("earfcn"), pci = int("pci"), rbStart = int("rb"), rbCount = int("rbs"), early = o.optBoolean("early"),
             )
             CODE_MSG1 -> RachMsg1(
                 raw.number, raw.at, raw.sim, preamble = int("preamble"), root = int("root"), cyclicShift = int("shift"), txPower = int("target"),

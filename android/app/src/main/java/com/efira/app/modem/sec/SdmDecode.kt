@@ -24,6 +24,7 @@ import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.ModemLog
+import com.efira.app.modem.qc.Msg3Blocks
 import com.efira.app.modem.qc.NrConnectionRnti
 import com.efira.app.modem.qc.NrLayerRates
 import com.efira.app.modem.qc.NrPrachSent
@@ -404,6 +405,13 @@ object SdmDecode {
         return com.efira.app.modem.asn1.AsnNode(title, null, listOfNotNull(tick) + fields)
     }
 
+    /**
+     * An LTE RRC packet whose stated length is not its size: bytes of something else under its header, whose time
+     * (0, or one from seconds to hours off) is as wrong as the rest.
+     */
+    internal fun torn(raw: QcLogRaw): Boolean =
+        raw.code == SdmRaw.signalCode(LTE, RRC_OTA) && (raw.payload.size < 4 || 4 + Bytes(raw.payload).u16(2) != raw.payload.size)
+
     private fun read(raw: QcLogRaw, state: SdmState): ModemLog? {
         val group = (raw.code - 0x6000) shr 8
         val command = raw.code and 0xFF
@@ -775,11 +783,14 @@ object SdmDecode {
      * Settings the MAC applied at the last connection: 0x35 numberOfRA-Preambles and sizeOfRA-PreamblesGroupA (u16
      * each), 0x36 powerRampingStep (dB) and preambleInitialReceivedTargetPower (i8, dBm), 0x37 preambleTransMax,
      * ra-ResponseWindowSize (subframes) and mac-ContentionResolutionTimer (ms), 0x38 maxHARQ-Msg3Tx. Kept in [state]
-     * for the SIM's next random access.
+     * for the SIM's next random access, with the PCell's [uplink]: its PCI and width in resource blocks.
      */
-    private fun rachSettings(sim: Int, preambles: Bytes?, ramping: Bytes?, supervision: Bytes?, harq: Bytes?, pathloss: Double?, state: SdmState) {
+    private fun rachSettings(
+        sim: Int, preambles: Bytes?, ramping: Bytes?, supervision: Bytes?, harq: Bytes?, pathloss: Double?, uplink: Pair<Int, Int>?, state: SdmState,
+    ) {
         synchronized(state) {
             val rach = rachState(sim, state)
+            uplink?.let { (pci, blocks) -> rach.uplinkBlocks[pci] = blocks }
             if (pathloss != null) rach.pathloss = pathloss
             // The helper drops trailing zeros ("30 00 18 00" comes as three bytes): missing bytes read as zero.
             if (preambles == null || ramping == null || supervision == null || preambles.size == 0 || ramping.size == 0 || supervision.size == 0) return
@@ -798,92 +809,188 @@ object SdmDecode {
     /**
      * 0x55: kind (0 preamble sent, 1 response), cause, preamble group, preamble (a response also has the timing advance
      * at 7 and the temporary C-RNTI at 11). Cause codes, matched against the modem's 0x15, follow Qualcomm's: 1
-     * connection request, 2 handover, 5 uplink data, 7 downlink data. The response's values repeat in 0x17, which
-     * closes the attempt, so only the preamble record is used.
+     * connection request, 2 handover, 5 uplink data, 7 downlink data. The first SIM's response repeats in 0x17, which
+     * closes the attempt; the second SIM has no 0x17 of its own ([rachAttempt]), so its response closes it.
      */
     private fun rachMessage(raw: QcLogRaw, p: Bytes, state: SdmState): ModemLog? {
-        if (raw.payload.size < 4 || p.u8(0) != 0) return null
-        val preamble = p.u8(3)
-        val (config, pathloss, preambles) = synchronized(state) {
-            val rach = rachState(raw.sim, state)
-            rach.preamble = preamble
-            rach.failure = null
-            rach.lastTriggerAt = raw.at
-            Triple(rach.config, rach.pathloss, rach.preambles)
+        if (raw.payload.size < 4) return null
+        return when (p.u8(0)) {
+            0 -> synchronized(state) {
+                val rach = rachState(raw.sim, state)
+                val cause = p.u8(1)
+                val retry = rach.failedAt?.let { clock(raw) - it in 0..RACH_BACKOFF_MS } == true && rach.cause == cause
+                rach.preamble = p.u8(3)
+                rach.lastTriggerAt = raw.at
+                state.preamblesLogged = true
+                rach.open = true
+                rach.cause = cause
+                rach.tries = if (retry) rach.tries + 1 else 1
+                rach.failedAt = null
+                RachTrigger(
+                    raw.number, raw.at, raw.sim, reason = RACH_CAUSES[cause], contention = contention(rach), pathLoss = pathLoss(rach)?.roundToInt(),
+                    config = config(rach), retry = retry,
+                )
+            }
+            1 -> synchronized(state) {
+                val rach = rachState(raw.sim, state)
+                if (raw.sim < 2 || !rach.open || raw.payload.size < 13) null
+                else answered(raw, rach, rnti = p.u16(11).takeIf { it != 0 }, timingAdvance = p.u16(7).takeIf { it <= LTE_TA_MAX })
+            }
+            else -> null
         }
-        return RachTrigger(
-            raw.number, raw.at, raw.sim, reason = RACH_CAUSES[p.u8(1)],
-            // A dedicated preamble (past the cell's random ones) is assigned by the network: no contention.
-            contention = preambles?.let { preamble < it }, pathLoss = pathloss?.roundToInt(), config = config,
+    }
+
+    /** The modem's clock where the record has it (ticks of 1/32768 s), else the arrival, ms: arrivals come in bursts. */
+    private fun clock(raw: QcLogRaw): Long = raw.tick?.let { it * 1000 / 32_768 } ?: raw.at
+
+    /**
+     * Whether the SIM's access contends: a connection request always does, a dedicated preamble (past the cell's random
+     * ones) is assigned by the network. In a handover the settings read are still the cell's before: null where they
+     * would make the preamble a random one.
+     */
+    private fun contention(rach: SdmState.RachState): Boolean? = when {
+        rach.cause == CAUSE_CONNECTION -> true
+        else -> rach.preamble?.let { preamble -> rach.preambles?.let { preamble < it } }?.takeIf { !it || rach.cause != CAUSE_HANDOVER }
+    }
+
+    /** The settings and the path loss of the accessed cell; null in a handover, when those read are the last cell's. */
+    private fun config(rach: SdmState.RachState): RachConfig? = rach.config.takeIf { rach.cause != CAUSE_HANDOVER }
+
+    private fun pathLoss(rach: SdmState.RachState): Double? = rach.pathloss.takeIf { rach.cause != CAUSE_HANDOVER }
+
+    /**
+     * The response of the SIM's open attempt, as its end: a contention-based access still has to win the contention,
+     * whose failure 0x15 tells later ([rachEvent]).
+     */
+    private fun answered(raw: QcLogRaw, rach: SdmState.RachState, rnti: Int?, timingAdvance: Int?): RachAttemptEnd {
+        rach.open = false
+        rach.answeredRnti = rnti
+        rach.answeredAt = clock(raw)
+        return RachAttemptEnd(
+            raw.number, raw.at, raw.sim, counter = rach.tries.takeIf { it > 0 }, result = 0, contention = contention(rach), preamble = rach.preamble,
+            targetPower = null, backoffMs = null, temporaryRnti = rnti, timingAdvance = timingAdvance, grant = null, grantBytes = null, uplinkEarfcn = null,
+            txPower = initialPower(rach), config = config(rach), pathLoss = pathLoss(rach)?.roundToInt(), early = contention(rach) != false,
         )
     }
+
+    /** A failed attempt of the SIM that no 0x17 will tell of; [result] as [RachAttemptEnd.result]. */
+    private fun failed(raw: QcLogRaw, rach: SdmState.RachState, result: Int): RachAttemptEnd = RachAttemptEnd(
+        raw.number, raw.at, raw.sim, counter = rach.tries.takeIf { it > 0 }, result = result, contention = contention(rach), preamble = rach.preamble,
+        targetPower = null, backoffMs = null, temporaryRnti = null, timingAdvance = null, grant = null, grantBytes = null, uplinkEarfcn = null,
+        txPower = initialPower(rach), config = config(rach), pathLoss = pathLoss(rach)?.roundToInt(),
+    )
+
+    /** The first preamble's power by the cell's target and the path loss, dBm. */
+    private fun initialPower(rach: SdmState.RachState): Int? = config(rach)?.targetPower?.let { target -> pathLoss(rach)?.let { (target + it).roundToInt() } }
 
     /**
      * 0x15, LTE L1 Event: byte 0 is event type (0 RACH_ATTEMPT, 1 RACH_FAILURE), byte 1 is cause (0..4, matching
      * [RachTrigger.reason]) or failure note (0 Msg2, 1 Msg4 timer expiry, 2 Msg4 resolution failed, 3 aborted ->
-     * [RachAttemptEnd.result] 1..4). Failure notes attach to the immediately following 0x17 [rachAttempt], which only
-     * reports success vs non-success; attempts only emit [RachTrigger] when 0x55 did not already trigger within 200 ms.
+     * [RachAttemptEnd.result] 1..4). Attempts only emit [RachTrigger] when 0x55 did not already trigger within 200 ms.
+     *
+     * A failure at Msg2 comes with the 0x17 of the same attempt, which says as much; the second SIM has none, so the note
+     * ends its attempt. A later note comes when the contention timer has run out, 6 ms after its 64 or
+     * 96 ms, long after the 0x17 that told of the response: it is an end of its own, by the attempt's temporary C-RNTI.
      */
     private fun rachEvent(raw: QcLogRaw, p: Bytes, state: SdmState): ModemLog? {
         if (raw.payload.size < 2) return null
         val event = p.u8(0)
         val note = p.u8(1)
         return when (event) {
-            0 -> {
-                val reason = note.takeIf { it in 0..4 }
-                val (emit, config, pathloss) = synchronized(state) {
-                    val rach = rachState(raw.sim, state)
-                    rach.failure = null
-                    val recent = rach.lastTriggerAt != Long.MIN_VALUE && kotlin.math.abs(raw.at - rach.lastTriggerAt) <= 200L
-                    if (!recent) rach.lastTriggerAt = raw.at
-                    Triple(!recent, rach.config, rach.pathloss)
+            0 -> synchronized(state) {
+                val rach = rachState(raw.sim, state)
+                if (rach.lastTriggerAt != Long.MIN_VALUE && kotlin.math.abs(raw.at - rach.lastTriggerAt) <= 200L) null
+                else {
+                    rach.lastTriggerAt = raw.at
+                    RachTrigger(raw.number, raw.at, raw.sim, reason = note.takeIf { it in 0..4 }, contention = null, pathLoss = rach.pathloss?.roundToInt(), config = rach.config)
                 }
-                if (emit) RachTrigger(raw.number, raw.at, raw.sim, reason = reason, contention = null, pathLoss = pathloss?.roundToInt(), config = config) else null
             }
-            1 -> {
-                val failure = (note + 1).takeIf { it in 1..4 }
-                synchronized(state) { rachState(raw.sim, state).failure = failure }
-                null
+            1 -> synchronized(state) {
+                val rach = rachState(raw.sim, state)
+                val result = (note + 1).takeIf { it in 1..4 }
+                val now = clock(raw)
+                val rnti = rach.answeredRnti
+                when {
+                    result == null -> null
+                    result == 1 && raw.sim < 2 -> null
+                    result == 1 && rach.open -> {
+                        rach.open = false
+                        rach.failedAt = now
+                        failed(raw, rach, result)
+                    }
+                    result == 1 -> null
+                    !rach.open && rnti != null && rach.answeredAt?.let { now - it in 0..(rach.config?.contentionTimerMs ?: 64) + RACH_NOTE_MS } == true -> {
+                        rach.answeredRnti = null
+                        if (result < 4) rach.failedAt = now
+                        RachAttemptEnd(
+                            raw.number, raw.at, raw.sim, counter = null, result = result, contention = true, preamble = null, targetPower = null, backoffMs = null,
+                            temporaryRnti = rnti, timingAdvance = null, grant = null, grantBytes = null, uplinkEarfcn = null,
+                        )
+                    }
+                    rach.open -> {
+                        rach.open = false
+                        failed(raw, rach, result)
+                    }
+                    else -> null
+                }
             }
             else -> null
         }
     }
 
     /**
-     * 0x17, the attempt: EARFCN (u32), PCI (u16), RA-RNTI (u16), preamble count, transmit power (i8, dBm), the UL grant
-     * (u32), temporary C-RNTI (u16), timing advance (u16; 0xFFFF without a response), result (1 success). Up to ICD 6.06
-     * the EARFCN is 16 bits, so everything after it sits two bytes earlier (17 bytes in all, against 19).
+     * 0x17, the attempt: EARFCN (u32), PCI (u16), RA-RNTI (u16), preamble count, transmit power (i8, dBm), the response's
+     * UL grant (u32, its low 20 bits as TS 36.213 §6.2 packs them), temporary C-RNTI (u16), timing advance (u16; 0xFFFF
+     * without a response), result (1: answered). Up to ICD 6.06 the EARFCN is 16 bits, so everything after it sits two
+     * bytes earlier (17 bytes in all, against 19).
+     *
+     * It is the first SIM's only: at the second SIM's response the modem writes the first SIM's last record once more,
+     * under the first SIM. Such a copy has no preamble of its own before it, or an already ended attempt's C-RNTI; it is
+     * all zeros, with no preamble counted, while the first SIM has made no access.
      */
     private fun rachAttempt(raw: QcLogRaw, p: Bytes, state: SdmState): ModemLog? {
         if (raw.payload.size < 17) return null
         val shift = if (raw.payload.size < 19) -2 else 0
-        // The settings arrive during connection setup, after the trigger: the attempt picks them up if present.
-        val (preamble, config, pathloss, failure) = synchronized(state) {
+        val counter = p.u8(8 + shift)
+        if (counter == 0 && p.u16(0) == 0) return null
+        val success = p.u8(18 + shift) == 1
+        val rnti = p.u16(14 + shift).takeIf { it != 0 }
+        val pci = p.u16(4 + shift).takeIf { it in 0..503 }
+        return synchronized(state) {
             val rach = rachState(raw.sim, state)
-            val fail = rach.failure
-            rach.failure = null
-            arrayOf(rach.preamble, rach.config, rach.pathloss, fail)
+            if (state.preamblesLogged && !rach.open || success && rnti != null && rnti == rach.answeredRnti) return@synchronized null
+            // The settings arrive during connection setup, after the trigger: the attempt picks them up if present.
+            val base = if (success) answered(raw, rach, rnti, null) else {
+                rach.open = false
+                rach.failedAt = clock(raw)
+                failed(raw, rach, 1)
+            }
+            // Msg3 is contention's: after a dedicated preamble the grant is an ordinary one.
+            val bits = p.u32(10 + shift).takeIf { success && base.contention != false && it in 1..0xFFFFF }
+            val blocks = bits?.let { value -> pci?.let(rach.uplinkBlocks::get)?.let { Msg3Blocks.of(value, it) } }
+            RachAttemptEnd(
+                raw.number, raw.at, raw.sim, counter = counter.takeIf { it > 0 }, result = base.result, contention = base.contention,
+                preamble = base.preamble, targetPower = null, backoffMs = null, temporaryRnti = rnti, timingAdvance = p.u16(16 + shift).takeIf { it <= LTE_TA_MAX },
+                grant = bits?.let(com.efira.app.modem.qc.RachLogs::grant), grantBytes = blocks?.bytes, uplinkEarfcn = null, txPower = base.txPower,
+                actualTxPower = p.u8(9 + shift).toByte().toInt(), raRnti = p.u16(6 + shift), config = base.config, pathLoss = base.pathLoss,
+                earfcn = (if (shift < 0) p.u16(0) else p.u32(0)).takeIf { it in 1..262_143 }, pci = pci, rbStart = blocks?.start, rbCount = blocks?.count,
+                early = base.early,
+            )
         }
-        val pre = preamble as Int?
-        val cfg = config as RachConfig?
-        val pl = pathloss as Double?
-        val fail = failure as Int?
-        val preambles = cfg?.preambles
-        val initial = cfg?.targetPower?.let { target -> pl?.let { (target + it).roundToInt() } }
-        return RachAttemptEnd(
-            raw.number, raw.at, raw.sim, counter = p.u8(8 + shift).takeIf { it > 0 }, result = if (p.u8(18 + shift) == 1) 0 else fail,
-            contention = if (pre != null && preambles != null) pre < preambles else null, preamble = pre, targetPower = null, backoffMs = null,
-            temporaryRnti = p.u16(14 + shift).takeIf { it != 0 }, timingAdvance = p.u16(16 + shift).takeIf { it <= LTE_TA_MAX }, grant = null, grantBytes = null,
-            uplinkEarfcn = null, txPower = initial, actualTxPower = p.u8(9 + shift).toByte().toInt(), raRnti = p.u16(6 + shift), config = cfg,
-            pathLoss = pl?.roundToInt(),
-            earfcn = (if (shift < 0) p.u16(0) else p.u32(0)).takeIf { it in 1..262_143 }, pci = p.u16(4 + shift).takeIf { it in 0..503 },
-        )
     }
+
+    /** How long after a failed try the next preamble may come (the largest backoff, TS 36.321 7.2), ms. */
+    private const val RACH_BACKOFF_MS = 1_000L
+
+    /** The contention timer's end to the note about it, with a margin, ms. */
+    private const val RACH_NOTE_MS = 60
 
     /** The largest LTE timing advance a random access response gives (11 bits, TS 36.321 6.1.3.3). */
     private const val LTE_TA_MAX = 1282
 
-    private val RACH_CAUSES = mapOf(1 to 0, 2 to 4, 5 to 2, 7 to 3)
+    private const val CAUSE_CONNECTION = 1
+    private const val CAUSE_HANDOVER = 2
+    private val RACH_CAUSES = mapOf(CAUSE_CONNECTION to 0, CAUSE_HANDOVER to 4, 5 to 2, 7 to 3)
 
     // ── NR random access (0xF1 20 and 12, 0xF2 62) ────────────────────────
 
@@ -947,6 +1054,10 @@ object SdmDecode {
      * (0x01) and SINR (0x05) mostly cover only two, so they do not give the count.
      */
     class PhyParams(val pci: Int, val enbAntennas: Int?, val rxAntennas: Int?, val normalPrefix: Boolean, val ulExtendedPrefix: Boolean?)
+
+    /** 0x06's PCell: its PCI and uplink width in resource blocks (the bandwidth's code: 0 1.4 MHz … 5 20 MHz). */
+    internal fun uplinkWidth(p: Bytes): Pair<Int, Int>? =
+        if (p.size < 22) null else listOf(6, 15, 25, 50, 75, 100).getOrNull(p.u32(18))?.let { blocks -> p.u16(16).takeIf { it in 0..503 }?.let { it to blocks } }
 
     fun phyParameters(p: Bytes, icd: Int = 0): List<PhyParams> {
         if (p.size < 20) return emptyList()
@@ -1298,7 +1409,7 @@ object SdmDecode {
         val power = item(LTE, UPLINK_INFO)?.let { uplinkPower(it, icd) }
         rachSettings(
             raw.slot + 1, item(LTE, PREAMBLE_INFO, fresh = false), item(LTE, POWER_RAMPING, fresh = false), item(LTE, RA_SUPERVISION, fresh = false),
-            item(LTE, MSG3_HARQ, fresh = false), power?.pathloss, state,
+            item(LTE, MSG3_HARQ, fresh = false), power?.pathloss, item(LTE, PHY_PARAMETER, fresh = false)?.let(::uplinkWidth), state,
         )
         val extra = Extra(
             phy = item(LTE, PHY_PARAMETER, fresh = false)?.let { phyParameters(it, icd) }.orEmpty(), power = power, mods = item(SCHEDULED, LTE_MODS),

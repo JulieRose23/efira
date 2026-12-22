@@ -52,6 +52,16 @@ internal object QmiModemMode {
     fun of(reply: QmiReply): Int? = if (reply.ok) reply.read(0x01) { u8() } else null
 }
 
+/** A message's values, by type. */
+private fun valuesOf(from: QmiValue): Map<Int, ByteArray> {
+    val out = LinkedHashMap<Int, ByteArray>()
+    while (from.left > 0) {
+        val type = from.u8()
+        out[type] = from.bytes(from.u16())
+    }
+    return out
+}
+
 /** Band bitmask as the modem stores LTE and NR bands: band 1 is the lowest bit of the first byte. */
 internal fun bandBits(bands: Iterable<Int>, bytes: Int): ByteArray {
     val bits = ByteArray(bytes)
@@ -223,7 +233,11 @@ class QmiNrLock(
  * Whether the modem accepts separate NSA and SA band lists, from its replies when each list was written back unchanged
  * (true accepted, false refused, null no reply).
  */
-class QmiNrLists(val sa: Boolean?, val nsa: Boolean?) {
+class QmiNrLists(
+    val sa: Boolean?, val nsa: Boolean?,
+    /** Whether the modem takes an NR mode, asked the same way (an X52 refuses even its own back); null: not known. */
+    val mode: Boolean? = null,
+) {
     /** Known only when both replied; separate only when both were accepted. */
     val separate: Boolean? get() = if (sa == null || nsa == null) null else sa && nsa
 }
@@ -274,6 +288,7 @@ class QmiHeld(
             nrCells = nrLock?.cells?.takeIf { !hardware?.nr.isNullOrEmpty() },
             nrLockSa = false,
             nrSeparate = nrLists?.separate,
+            nrModeSettable = nrLists?.mode != false,
             plmn = selection.network,
             usage = selection.usage,
         )
@@ -383,12 +398,45 @@ object QmiForcing {
     val NR_RELEASE: QmiRequest = qmiRequest(0x010E) { value(0x01) { u32(2) } }
 
     /**
+     * Bars a GSM cell, or ends its bar. The modem compares the whole identity (seen on an X52: a request without the
+     * cell ID, or with another one, bars nothing), leaves the cell at once if it is on it and skips it in later
+     * searches, through a radio restart and a stay on LTE, until the time runs out or the modem restarts. A new bar of
+     * the same cell replaces the old one, so [bar] false gives it the shortest time.
+     */
+    fun barGsm(cell: com.efira.app.modem.GsmCellId, bar: Boolean): QmiRequest = qmiRequest(0x00BE) {
+        value(0x01) {
+            u16(cell.arfcn)
+            u8(cell.bsic)
+            bytes(plmnOctets(cell.mcc, cell.mnc, cell.mncDigits))
+            u16(cell.cid)
+            u16(cell.lac)
+        }
+        value(0x02) { u32(if (bar) BAR_LONGEST else BAR_OVER) }
+    }
+
+    /**
+     * The bar's time. An X52 takes it as milliseconds (25 000 ended after 25 s), though the interface describes
+     * minutes. This value stays long, and positive as a signed number, either way: 22 days as milliseconds, 19 as
+     * minutes turned into milliseconds in 32 bits.
+     */
+    const val BAR_LONGEST = 0x71000000L
+    const val BAR_OVER = 1L
+
+    /** A PLMN as TS 24.008 10.5.1.3 packs it: MCC and MNC digits in half octets, 0xF for a missing third MNC digit. */
+    internal fun plmnOctets(mcc: Int, mnc: Int, mncDigits: Int): ByteArray {
+        val c = "%03d".format(mcc).map { it - '0' }
+        val n = mnc.toString().padStart(mncDigits, '0').map { it - '0' }
+        return byteArrayOf((c[1] shl 4 or c[0]).toByte(), ((n.getOrNull(2) ?: 0xF) shl 4 or c[2]).toByte(), (n[1] shl 4 or n[0]).toByte())
+    }
+
+    /**
      * A request's short name for the app's log and errors. A selection preference change is named by its first value
      * other than the duration (0x17); the builders above write one each.
      */
     fun name(request: QmiRequest): String = when (request.message) {
         0x00D8 -> "LTE cell lock"
         0x010E -> "NR cell lock"
+        0x00BE -> "GSM cell block"
         0x0033 -> when (firstValue(request.values, skip = 0x17)) {
             0x11 -> "Network type"
             0x12 -> "GSM/WCDMA bands"
@@ -413,6 +461,43 @@ object QmiForcing {
             at += 3 + ((values[at + 1].toInt() and 0xFF) or ((values[at + 2].toInt() and 0xFF) shl 8))
         }
         return null
+    }
+
+    /**
+     * Whether [held] shows what [request] asked for. False as well for what the modem's answers don't tell, or tell in
+     * another form.
+     */
+    fun shownBy(request: QmiRequest, held: QmiHeld): Boolean = try {
+        val values = valuesOf(QmiValue(request.values))
+        when (request.message) {
+            0x0033 -> held.selection?.let { now -> values.all { (type, bytes) -> shownBy(type, QmiValue(bytes), bytes, now) } } == true
+            0x00D8 -> held.lteCells != null && held.lteCells.toSet() == values[0x01]?.let { cells -> QmiValue(cells).run { list(u8()) { u16().let { pci -> CellLock(u32().toInt() and 0xFFFF, pci) } } } }?.toSet()
+            0x010E -> when (values[0x01]?.let { QmiValue(it).u32().toInt() }) {
+                0 -> held.nrLock?.cells == values[0x10]?.let { cell -> QmiValue(cell).run { u16().let { pci -> skip(4); listOf(CellLock(u32().toInt(), pci)) } } }
+                1 -> held.nrLock?.cells == values[0x11]?.let { list -> QmiValue(list).run { skip(1); listOf(CellLock(u32().toInt(), -1)) } }
+                2 -> held.nrLock?.none == true
+                else -> false
+            }
+            else -> false
+        }
+    } catch (_: QmiFormatException) {
+        false
+    }
+
+    /** [shownBy] for one value of a selection preference change ([preference]). */
+    private fun shownBy(type: Int, value: QmiValue, bytes: ByteArray, now: QmiSelection): Boolean = when (type) {
+        // How long it lasts, and the length of the MNC.
+        0x17, 0x1A -> true
+        0x11 -> now.technologyBits == value.u16()
+        0x12 -> now.legacy == value.u64()
+        0x15, 0x24 -> now.lte == bandsOf(bytes)
+        0x2B -> bandsOf(bytes).let { now.nrSa == it && now.nrNsa == it }
+        0x2F -> now.nrSa == bandsOf(bytes)
+        0x30 -> now.nrNsa == bandsOf(bytes)
+        0x2E -> now.nrMode == QmiSelection.MODES[value.u32().toInt()]
+        0x21 -> value.u32().toInt().let { asked -> now.usage?.let(QmiSelection.USAGES::get) == asked }
+        0x16 -> if (value.u8() == 0) !now.network.manual else now.network.manual && now.network.mcc == value.u16() && now.network.mnc == value.u16()
+        else -> false
     }
 
     /** Whether [request] changes the NR cell lock (re-read separately afterwards, which may take a moment). */
@@ -478,7 +563,10 @@ object QmiForcing {
         is ForcingCommand.LockPlmn -> listOf(network(command))
         ForcingCommand.ReleasePlmn -> listOf(network(null))
         is ForcingCommand.Usage -> listOf(usage(command.usage))
-        is ForcingCommand.LockCellOf -> throw IllegalArgumentException("this modem has no ${command.rat.label} cell lock")
+        // GSM and 3G locks and blocked LTE channels are NV items, the blocked GSM cells a list the app keeps: ModemMonitor
+        // sees to them.
+        is ForcingCommand.LockCellOf, is ForcingCommand.ReleaseCellOf, is ForcingCommand.BlockGsm, is ForcingCommand.BlockLte -> emptyList()
+        is ForcingCommand.Choice -> throw IllegalArgumentException("technologies, bands and mode are set one by one here")
         is ForcingCommand.Aggregation -> throw IllegalArgumentException("this modem has no aggregation switch")
         is ForcingCommand.ClearAll -> buildList {
             val state = command.state
@@ -566,6 +654,9 @@ object QmiForcing {
     /** Result of a [probe] write: true accepted (no effect counts), false refused, null no reply or not written. */
     internal fun listTaken(answer: QmiPipe.Answer?): Boolean? = answer?.reply?.let { it.ok || it.error == QMI_NO_EFFECT }
 
+    /** As [listTaken], but false only where the modem never takes such a value: a busy one tells nothing. */
+    internal fun valueTaken(answer: QmiPipe.Answer?): Boolean? = listTaken(answer)?.takeIf { it || lasting(answer) }
+
     /**
      * Whether the answer is final for this modem: accepted, or refused as a value it never takes. A busy modem or no
      * reply is probed again at the next app start.
@@ -629,12 +720,7 @@ class QmiChanges {
 
     private fun values(from: QmiValue): Map<Int, ByteArray> {
         from.skip(2)
-        val out = LinkedHashMap<Int, ByteArray>()
-        while (from.left > 0) {
-            val type = from.u8()
-            out[type] = from.bytes(from.u16())
-        }
-        return out
+        return valuesOf(from)
     }
 
     /** What values [QmiForcing] writes would change; others (how long a change lasts…) are left out. */

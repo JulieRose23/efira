@@ -396,7 +396,7 @@ object IphoneTrace {
         val nr = stats.optJSONArray("nr") ?: JSONArray()
         val carriers = stats.optJSONArray("carriers")?.takeIf { it.length() > 0 } ?: return json
         val measured = carriers.objects().any { it.opt("rsrp") is Number }
-        val used = measured || carriers.objects().any { it.optInt("tb") > 0 || it.has("ul_rbs") || it.has("rank") }
+        val used = measured || carriers.objects().any { it.optInt("tb") > 0 || it.has("ul_mbps") || it.has("ul_rbs") || it.has("rank") }
         val gone = when (stats.optString("nr_mode")) {
             "left" -> "nr".takeIf { nr.length() > 0 }
             "SA" -> "carriers".takeIf { nr.length() > 0 || !used }

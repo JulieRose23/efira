@@ -1,7 +1,10 @@
 package com.efira.app.modem.qc
 
+import com.efira.app.modem.CallState
 import com.efira.app.modem.EventTracker
 import com.efira.app.modem.LteCellId
+import com.efira.app.modem.VolteCall
+import com.efira.app.modem.payloadSize
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -171,7 +174,7 @@ class QcCompatTest {
               "gsm": { "ci": 14.5, "dsc": 33, "bcch_arfcn": 61, "bsic": 35, "cid": 4660, "lac": 22136, "ba": 3, "surround": 2 },
               "qdj": { "delay": 40, "qsize": 4, "target": 60, "state": 2, "uflow": 3, "rx": 50, "rat": 1 },
               "rtp_loss": { "lost": 5, "codec": 7, "type": 1, "frames": 3, "total_lost": 12, "total_pkts": 100 },
-              "vocoder": { "frames": 10, "drops": 2, "dir": 1, "net_id": 78308, "media_id": 4038, "drop_cnt": 2, "frame_hdr": 119, "umts_frames": 4, "umts_bfi": 1, "rate": 3 },
+              "vocoder": { "frames": 10, "media_id": 69574, "frame_hdr": 7, "umts_frames": 4, "umts_bfi": 1, "rate": 3 },
               "nas": { "emm": 6, "emm_sub": 0, "mm5g": 1, "mm5g_sub": 2, "gmm": 1, "mm": 3, "reg": 2, "cm_srv": 2, "cm_dom": 3 },
               "nr_rlm": { "t310": 1, "t310_ms": 1000, "is_bler": 25.0, "oos_bler": 12.5 },
               "nr_ntn": { "freq": 400000, "cell_id": 999, "eph_type": 1, "epoch_sfn": 512, "validity_s": 180 },
@@ -239,5 +242,30 @@ class QcCompatTest {
         assertEquals(42, roundTrip.gprs?.egprsCValue)
         assertEquals(19, roundTrip.gprs?.gmskMeanBep)
         assertEquals(24, roundTrip.gprs?.psk8MeanBep)
+    }
+
+    /** A call whose modem writes no 0x1568 (helper efira-128): packets from RoHC, codec and bytes from the vocoder. */
+    @Test
+    fun callWithoutRtpLogs() {
+        val stats = DiagStats.parse(
+            JSONObject(
+                """{ "ok": true, "sim": 1, "carriers": [], "nr": [],
+                "rtp_down": [1000, 49, 2989, 1, 61, -1, 4.25, 16000, 6553, 1, null, null, 0], "rtp_up": [1000, 50, null, 0, 0, -1, 0.10, 16000, 8704, 0, null, null, 0],
+                "speech": ["EVS-SWB 24.4", "EVS-SWB 24.4"], "rohc": [2.5, 7.5] }""",
+            ),
+        )
+        val down = stats.rtpDown!!
+        assertNull(down.ssrcText)
+        assertEquals(6553L, down.total)
+        assertEquals(23.9, down.kbps!!, 0.05)
+        assertEquals("EVS-SWB 24.4", stats.speech?.down)
+        assertNull(stats.rtpUp!!.kbps)
+        assertNull(payloadSize(stats.rtpUp, null))
+        assertEquals(61, payloadSize(down, null))
+        // Under hf-only=1 the payload is longer than the frame.
+        val call = VolteCall("a@x", null, null, CallState.CONNECTED, false, mapOf(112 to "EVS/16000"), 0, 0)
+        assertEquals(61, payloadSize(down, call))
+        assertNull(payloadSize(down, call.copy(headerFull = setOf(112))))
+        assertEquals(62, payloadSize(down.copy(ssrc = 7, payloadBytes = 62), call.copy(headerFull = setOf(112))))
     }
 }

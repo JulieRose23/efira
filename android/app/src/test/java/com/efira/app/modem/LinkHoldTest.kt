@@ -75,6 +75,29 @@ class LinkHoldTest {
     }
 
     @Test
+    fun anScellThatWasThePcellHasNoUplinkOfItsOwn() {
+        val hold = LinkHold()
+        // PCell n28 sending, n3 beside it down only.
+        hold.on(snapshot(nr(pci = 117, arfcn = 156510, power = 27.4, pucch = 12.8, srs = 27.8, bler = 3.0, rbs = 15.1, mbps = 0.7, grants = 9.0, rx = 2), nr(pci = 963, arfcn = 372750, pcell = false)))
+        // The network swaps them; the window still holds the last of n28's grants as the PCell.
+        val swapped = snapshot(nr(pci = 963, arfcn = 372750, power = 26.0, pucch = 11.0), nr(pci = 117, arfcn = 156510, pcell = false, pucch = 12.8, rbs = 4.0, mbps = 0.1))
+        val atSwap = hold.on(swapped)!!
+        val after = snapshot(nr(pci = 963, arfcn = 372750, power = 25.0, pucch = 11.0), nr(pci = 117, arfcn = 156510, pcell = false))
+        val (pcell, scell) = shown(after, hold.on(after) ?: atSwap).nr
+        assertEquals(true, pcell.goesUp)
+        assertEquals(false, scell.goesUp)
+        assertNull(scell.ulPucch)
+        assertNull(scell.ulPower)
+        assertNull(scell.ulMbps)
+        // What it received stays.
+        assertEquals(2, scell.rxAntennas)
+        // Its own grants as an SCell are held again.
+        hold.on(snapshot(nr(pci = 963, arfcn = 372750, pucch = 11.0), nr(pci = 117, arfcn = 156510, pcell = false, power = 20.0, rbs = 4.0, mbps = 0.1)))
+        val quiet = snapshot(nr(pci = 963, arfcn = 372750, pucch = 11.0), nr(pci = 117, arfcn = 156510, pcell = false))
+        assertEquals(20.0, shown(quiet, hold.on(quiet)!!).nr[1].ulPower!!, 0.0)
+    }
+
+    @Test
     fun aQuietSecondDownTheSame() {
         val hold = LinkHold()
         // SIM 2 (n1, PCI 517): 34 assignments, 2 layers, 4 Rx chains; then a second without, CSI report still present.
@@ -236,6 +259,31 @@ class LinkHoldTest {
     }
 
     @Test
+    fun anUplinkCountedWithoutItsBlocksHasNoneOfTheirFigures() {
+        val hold = LinkHold()
+        val whole = lte(power = 21.0, bler = 3.0, rbs = 12.0, mbps = 5.0).copy(ulMcs = 14.0, ulModulation = "16QAM", ulMods = listOf(0L, 1L, 9L, 0L, 0L))
+        hold.on(snapshot(lte = listOf(whole)))
+        // The next second's rate is the MAC's: what its blocks were is unknown, neither the last ones nor 0.
+        val counted = RadioSnapshot(SourceKind.QUALCOMM, 0L, listOf(sim(0, DiagStats(1000, listOf(lte(mbps = 4.0)), lteUpPartial = true))))
+        val partial = shown(counted, hold.on(counted)).carriers.single()
+        assertEquals(4.0, partial.ulMbps!!, 0.0)
+        assertEquals(21.0, partial.ulPower!!, 0.0)
+        assertNull(partial.ulRbs)
+        assertNull(partial.ulMods)
+        assertNull(partial.ulBler)
+        assertNull(partial.ulMcs)
+        assertNull(partial.ulModulation)
+        // A quiet second after it: nothing sent is 0 again, and the link as it was before the unknown blocks is not told.
+        val quiet = snapshot(lte = listOf(lte()))
+        val after = shown(quiet, hold.on(quiet)).carriers.single()
+        assertEquals(0.0, after.ulRbs!!, 0.0)
+        assertEquals(0.0, after.ulBler!!, 0.0)
+        assertEquals(0.0, after.ulMbps!!, 0.0)
+        assertNull(after.ulMcs)
+        assertNull(after.ulModulation)
+    }
+
+    @Test
     fun aSourceThatReadsItsSchedulerHasZerosFromTheFirstQuietSecond() {
         // Pixel 9 on Telekom.de 4xCA, quiet from the start: no grant in the whole session, while the modem's scheduler
         // items came every second. The SCell on 1444 has its own uplink, 3749 does not.
@@ -263,6 +311,18 @@ class LinkHoldTest {
         // No link state is invented before the first grant.
         assertNull(shown[0].ulMcs)
         assertNull(shown[0].ulModulation)
+
+        // A text screen (Samsung's service mode) gives the RBs of the PCell only and no rate by carrier: a quiet second
+        // makes the PCell's RBs 0, but not an SCell's, and no rate; what the link was like is held.
+        fun screen(dlRbs: Double?) = RadioSnapshot(SourceKind.SHIZUKU, 0L, listOf(sim(1, DiagStats(1000, listOf(lte(dlRbs = dlRbs), lte(slot = 1).copy(earfcn = 1444, pci = 386)), ratesMeasured = false))))
+        val text = LinkHold()
+        text.on(screen(75.0))
+        val still = screen(null)
+        val held = ResolvedSim(still.sims[0], null, null, emptyList(), emptyList()).withHeld(text.on(still)).sim.diag!!.carriers
+        assertEquals(listOf(0.0, null), held.map { it.rbs })
+        assertEquals(listOf(null, null), held.map { it.cwMbps })
+        assertEquals(listOf(null, null), held.map { it.ulMbps })
+        assertEquals(listOf("64QAM", null), held.map { it.modulation })
 
         // A source that does not report counting: null until the modem gives the figure.
         val untold = quiet(false)

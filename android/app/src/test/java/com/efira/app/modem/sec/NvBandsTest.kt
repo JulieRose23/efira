@@ -68,6 +68,45 @@ class NvBandsTest {
         assertThrowsIo { NvBands.nsaWrites("sw", "list", listOf(b(0)), list, emptySet()) }
     }
 
+    /** The manual mode's codes as read off an Exynos 5400 after each set of technologies was chosen in its menu. */
+    @Test
+    fun theManualModeNamesTheTechnologiesWithNr() {
+        val lte = com.efira.app.modem.BandFamily.LTE
+        val wcdma = com.efira.app.modem.BandFamily.WCDMA
+        val gsm = com.efira.app.modem.BandFamily.GSM
+        assertEquals(
+            listOf(0x0CL, 0x0DL, 0x0EL, 0x0FL, 0x10L, 0x11L, 0x12L, 0x13L),
+            listOf(emptySet(), setOf(lte), setOf(lte, wcdma, gsm), setOf(lte, gsm), setOf(lte, wcdma), setOf(gsm), setOf(wcdma), setOf(wcdma, gsm)).map(NvBands::manualCode),
+        )
+        assertEquals(0x0DL, NvBands.manualCode(setOf(lte, com.efira.app.modem.BandFamily.NR_NSA)))
+        // Read back: what each leaves out. 02 is LTE alone, as an LTE cell lock leaves it.
+        assertEquals(emptySet<Any>(), NvBands.barred(listOf(b(0x0E))))
+        assertEquals(setOf(gsm, wcdma), NvBands.barred(listOf(b(0x0D))))
+        assertEquals(setOf(lte, wcdma, gsm), NvBands.barred(listOf(b(0x0C))))
+        assertEquals(setOf(lte), NvBands.barred(listOf(b(0x13))))
+        assertEquals(setOf(com.efira.app.modem.BandFamily.NR_SA, com.efira.app.modem.BandFamily.NR_NSA, wcdma, gsm), NvBands.barred(listOf(b(0x02))))
+        assertEquals(emptySet<Any>(), NvBands.barred(listOf(b(0x55))))
+        assertEquals(emptySet<Any>(), NvBands.barred(emptyList()))
+    }
+
+    /** Two switch elements: the second SIM has the second, and the second half of the list. */
+    @Test
+    fun theSecondSimHasTheSecondHalfOfTheNsaList() {
+        val switch = listOf(b(0), b(1))
+        val list = listOf(u16(3), u16(0), u16(0), u16(0), u16(1), u16(28), u16(78), u16(0))
+        assertEquals(0..3, NvBands.nsaPart(0, switch, list))
+        assertEquals(4..7, NvBands.nsaPart(1, switch, list))
+        assertNull(NvBands.nsaPart(1, listOf(b(1)), list))
+        assertNull(NvBands.nsaPart(0, emptyList(), list))
+        val writes = NvBands.nsaWrites("sw", "list", switch, list, setOf(78), slot = 1)
+        assertEquals(listOf(4 to 78, 5 to 0, 6 to 0, 7 to 0), writes.dropLast(1).map { it.index to ShannonNv.numberOf(it.value).toInt() })
+        assertEquals("sw" to 1, writes.last().let { it.name to it.index })
+        assertEquals(1, NvBands.nsaWrites("sw", "list", switch, list, null, slot = 1).single().index)
+        // Four elements each: three bands and the 0.
+        assertThrowsIo { NvBands.nsaWrites("sw", "list", switch, list, setOf(1, 3, 28, 78), slot = 1) }
+        assertThrowsIo { NvBands.nsaWrites("sw", "list", listOf(b(1)), list, setOf(78), slot = 1) }
+    }
+
     @Test
     fun gsmIsFourBitsCopiedToTheOperatorsItem() {
         assertEquals(setOf(850, 900, 1800, 1900), NvBands.gsmBands(listOf(b(0x0F))))
@@ -112,6 +151,36 @@ class NvBandsTest {
         assertNull(NvBands.nrBand("LTE_ALL"))
         assertNull(NvBands.nrBand("NR SA"))
         assertNull(NvBands.nrBand("RESET"))
+        assertEquals(18, NvBands.lteBand("LTE_18"))
+        assertEquals(3, NvBands.lteBand("LTE_B3"))
+        assertNull(NvBands.lteBand("LTE_ALL"))
+        assertNull(NvBands.lteBand("NR_SA_78"))
+    }
+
+    /** SIM 2's item names on Exynos 5123, 5300 and 5400; those of NR NSA are the same for both. */
+    @Test
+    fun theSecondSimHasNamesOfItsOwn() {
+        val first = NvBands.names(0)!!
+        assertEquals("!SAEL3.Manual.Band.Select Enb/ Dis", first.lteSwitch)
+        val nsa = listOf("!LTE.NR Manual Band Enable/Disable", "!LTE.NR Manual Band List")
+        assertEquals(nsa, first.optional.take(2))
+        val second = NvBands.names(1)!!
+        assertEquals(
+            listOf(
+                "!DS_SAEL3.Manual.Band.Select Enb/ Dis", "!DS_SAEL3.Manual.Enabled.RFBands.BitMap",
+                "!NRRRC.NUM_MANUAL_NR_BAND_LIST_DS", "!NRRRC.MANUAL_NR_BAND_LIST_DS",
+            ),
+            second.all,
+        )
+        assertEquals(
+            nsa + listOf(
+                "DS_GL3.Edge_Band_Config", "DS_GL3.Operator Specific Band",
+                "ds_UL3.Etc.disabled_band", "ds_UL3.Etc.max_band", "ds_UL3.Etc.Storing Last Camped Bands",
+                "DS_NASU.SIPC.NetworkMode.ManualEnable", "DS_NASU.SIPC.NetworkMode.ManualMode",
+            ),
+            second.optional,
+        )
+        assertNull(NvBands.names(2))
     }
 
     private fun assertThrowsIo(block: () -> Unit) {

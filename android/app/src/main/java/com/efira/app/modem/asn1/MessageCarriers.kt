@@ -25,6 +25,12 @@ data class NamedCarrier(
 )
 
 /**
+ * The [index]th entry of [list], one of the parallel lists that repeat an earlier list's entries in its order to add
+ * fields to them (36.331 5.1.2): EARFCNs past 65535, for which the first list has 65535, and sub-priorities.
+ */
+internal fun AsnNode.entry(list: String, index: Int): AsnNode? = find(list)?.children?.getOrNull(index)
+
+/**
  * Carriers named by LTE System Information or an RRC Connection Reconfiguration, as the message's overview (like the
  * combinations of UE Capability Information). Checked against a Telekom site's SIB3/5/24 and measurement objects.
  */
@@ -40,29 +46,44 @@ object MessageCarriers {
         val out = ArrayList<NamedCarrier>()
         when (message.name) {
             "System Information" -> {
-                tree.find("sib3")?.find("cellReselectionServingFreqInfo")?.let { serving ->
-                    if (own != null) out += NamedCarrier(Rat.LTE, own, lteBandForEarfcn(own), null, priority(serving, "cellReselectionPriority", null), "SIB3")
+                tree.find("sib3")?.let { sib3 ->
+                    val serving = sib3.find("cellReselectionServingFreqInfo") ?: return@let
+                    val rank = priority(serving, "cellReselectionPriority", sib3.find("cellReselectionServingFreqInfo-v1310"))
+                    if (own != null) out += NamedCarrier(Rat.LTE, own, lteBandForEarfcn(own), null, rank, "SIB3")
                 }
-                tree.find("sib5")?.find("interFreqCarrierFreqList")?.children?.forEach { item ->
-                    val channel = (item.child("dl-CarrierFreq-v9e0") ?: item.child("dl-CarrierFreq"))?.value?.toIntOrNull() ?: return@forEach
-                    out += NamedCarrier(Rat.LTE, channel, lteBandForEarfcn(channel), width(item.child("allowedMeasBandwidth")?.value), priority(item, "cellReselectionPriority", "cellReselectionSubPriority-r13"), "SIB5")
+                tree.find("sib5")?.let { sib5 ->
+                    fun carrier(item: AsnNode, suffix: String, far: AsnNode?, sub: AsnNode?) {
+                        val channel = (far?.child("dl-CarrierFreq-v9e0") ?: item.child("dl-CarrierFreq$suffix"))?.value?.toIntOrNull() ?: return
+                        out += NamedCarrier(
+                            Rat.LTE, channel, lteBandForEarfcn(channel), width(item.child("allowedMeasBandwidth$suffix")?.value),
+                            priority(item, "cellReselectionPriority$suffix", sub), "SIB5",
+                        )
+                    }
+                    sib5.find("interFreqCarrierFreqList")?.children?.forEachIndexed { index, item ->
+                        carrier(item, "", sib5.entry("interFreqCarrierFreqList-v9e0", index), sib5.entry("interFreqCarrierFreqList-v1310", index))
+                    }
+                    // Rel-12's second list, used even where the first is not full.
+                    sib5.find("interFreqCarrierFreqListExt-r12")?.children?.forEachIndexed { index, item ->
+                        carrier(item, "-r12", null, sib5.entry("interFreqCarrierFreqListExt-v1310", index))
+                    }
                 }
                 tree.find("carrierFreqListNR-r15")?.children?.forEach { item ->
                     val channel = item.child("carrierFreq-r15")?.value?.toIntOrNull() ?: return@forEach
                     val bands = item.child("multiBandInfoList-r15")?.children.orEmpty().mapNotNull { it.value?.toIntOrNull() }.distinct()
-                    out += NamedCarrier(Rat.NR, channel, bands.firstOrNull(), null, priority(item, "cellReselectionPriority-r15", "cellReselectionSubPriority-r15"), "SIB24", bands)
+                    out += NamedCarrier(Rat.NR, channel, bands.firstOrNull(), null, priority(item, "cellReselectionPriority-r15"), "SIB24", bands)
                 }
                 tree.find("sib6")?.find("carrierFreqListUTRA-FDD")?.children?.forEach { item ->
                     val channel = item.child("carrierFreq")?.value?.toIntOrNull() ?: return@forEach
-                    out += NamedCarrier(Rat.WCDMA, channel, null, null, priority(item, "cellReselectionPriority", null), "SIB6")
+                    out += NamedCarrier(Rat.WCDMA, channel, null, null, priority(item, "cellReselectionPriority"), "SIB6")
                 }
             }
             "RRC Connection Reconfiguration" -> {
-                tree.find("measObjectToAddModList")?.children?.forEach { item ->
+                tree.find("measObjectToAddModList")?.children?.forEachIndexed { index, item ->
                     val id = item.child("measObjectId")?.value
                     val source = "Obj ${id ?: "?"}"
                     item.find("measObjectEUTRA")?.let { lte ->
-                        val channel = (lte.child("carrierFreq-r13") ?: lte.child("carrierFreq"))?.value?.toIntOrNull() ?: return@let
+                        val far = tree.entry("measObjectToAddModList-v9e0", index)?.child("measObjectEUTRA-v9e0")?.child("carrierFreq-v9e0")
+                        val channel = (far ?: lte.child("carrierFreq-r13") ?: lte.child("carrierFreq"))?.value?.toIntOrNull() ?: return@let
                         out += NamedCarrier(Rat.LTE, channel, lteBandForEarfcn(channel), width(lte.child("allowedMeasBandwidth")?.value), null, source)
                     }
                     item.find("measObjectNR-r15")?.let { nr ->
@@ -100,11 +121,11 @@ object MessageCarriers {
 
     private fun AsnNode.child(name: String): AsnNode? = children.firstOrNull { it.name == name }
 
-    /** Priority 0–7 plus sub-priority "oDot2"… "oDot8" as tenths. */
-    private fun priority(node: AsnNode, field: String, sub: String?): Double? {
+    /** Priority 0–7 plus sub-priority "oDot2"… "oDot8" as tenths, in [node] itself or, for LTE's lists, in [beside]. */
+    internal fun priority(node: AsnNode, field: String, beside: AsnNode? = null): Double? {
         val whole = node.child(field)?.value?.toIntOrNull() ?: return null
-        val tenths = sub?.let { node.child(it)?.value }?.removePrefix("oDot")?.toIntOrNull() ?: 0
-        return whole + tenths / 10.0
+        val sub = (node.children + beside?.children.orEmpty()).firstOrNull { it.name.startsWith("cellReselectionSubPriority") }
+        return whole + (sub?.value?.removePrefix("oDot")?.toIntOrNull() ?: 0) / 10.0
     }
 
     /** AllowedMeasBandwidth "mbw6"… "mbw100" (resource blocks) as MHz. */

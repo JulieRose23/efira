@@ -162,7 +162,7 @@ internal fun ColumnScope.NvramSwitchesView(nvram: MtkNvram, database: MtkDatabas
     }
     val list = rememberLazyListState()
     LazyColumn(Modifier.weight(1f).easedListHeight(list).listScrollbar(list), state = list, contentPadding = PaddingValues(bottom = LocalCapsBottom.current)) {
-        item(key = "note") { NvramNote(stringResource(if (found.isEmpty()) R.string.nvram_sw_none else R.string.nvram_sw_note)) }
+        item(key = "note") { NvramNote(stringResource(if (found.isEmpty()) R.string.nvram_sw_none else if (records > 1) R.string.nvram_sw_note else R.string.nvram_sw_note_one)) }
         item(key = "hint") {
             AnimatedVisibility(found.isNotEmpty() && writable && !unlocked, enter = expandVertically(tween(220)) + fadeIn(tween(220)), exit = shrinkVertically(tween(200)) + fadeOut(tween(150))) {
                 NvramNote(stringResource(R.string.nvram_sw_unlock_hint))

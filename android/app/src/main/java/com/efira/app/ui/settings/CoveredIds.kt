@@ -1,6 +1,8 @@
 package com.efira.app.ui.settings
 
 import android.view.View
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.EnterExitState
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.LocalTextStyle
@@ -20,6 +22,7 @@ import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
@@ -217,25 +220,78 @@ internal class TextPlace {
  * Says that the content fades with [opacity], so the bars over its identities fade too. Goes with the graphicsLayer that
  * does the fading.
  */
-internal fun Modifier.coversFade(opacity: () -> Float): Modifier = this then CoversFadeElement(opacity)
+internal fun Modifier.coversFade(opacity: () -> Float): Modifier = this then CoversNoteElement(CoversNote.FADE, opacity)
 
-private data class CoversFadeElement(val opacity: () -> Float) : ModifierNodeElement<CoversFadeNode>() {
-    override fun create() = CoversFadeNode(opacity)
+/** Says that the content is blurred with [radius] (px), so the bars over its identities are too. */
+internal fun Modifier.coversBlur(radius: () -> Float): Modifier = this then CoversNoteElement(CoversNote.BLUR, radius)
 
-    override fun update(node: CoversFadeNode) {
-        node.opacity = opacity
+/** Says that black of this [opacity] lies over the content, so the bars over its identities darken too. */
+internal fun Modifier.coversShade(opacity: () -> Float): Modifier = this then CoversNoteElement(CoversNote.SHADE, opacity)
+
+/**
+ * Says when the glass panel inside is opaque: identities under it then need no bars. Without it that is only assumed
+ * once the window has been still for a while ([ScreenshotCover]), which live pages may never be.
+ */
+internal fun Modifier.coversWhole(whole: () -> Boolean): Modifier = this then CoversNoteElement(CoversNote.WHOLE) { if (whole()) 1f else 0f }
+
+/** [coversWhole] for a panel that comes and goes with this AnimatedVisibility: opaque between its entrance and exit. */
+internal fun AnimatedVisibilityScope.coversWhole(): Modifier =
+    Modifier.coversWhole { transition.currentState == EnterExitState.Visible && transition.targetState == EnterExitState.Visible }
+
+private enum class CoversNote { FADE, BLUR, SHADE, WHOLE }
+
+private data class CoversNoteElement(val note: CoversNote, val value: () -> Float) : ModifierNodeElement<CoversNoteNode>() {
+    override fun create() = CoversNoteNode(note, value)
+
+    override fun update(node: CoversNoteNode) {
+        node.note = note
+        node.value = value
     }
 
     override fun InspectorInfo.inspectableProperties() {
-        name = "coversFade"
+        name = "covers"
+        properties["note"] = note
     }
 }
 
-private class CoversFadeNode(var opacity: () -> Float) : Modifier.Node(), TraversableNode {
-    override val traverseKey: Any get() = CoversFadeKey
+private class CoversNoteNode(var note: CoversNote, var value: () -> Float) : Modifier.Node(), TraversableNode {
+    override val traverseKey: Any get() = CoversNoteKey
 }
 
-private object CoversFadeKey
+private object CoversNoteKey
+
+/**
+ * What the ancestors say of an identity or a panel: its [opacity], whether it is in content that blurs ([blurs]) and by
+ * how much now ([blur], px), the black over it ([shade]), and whether a panel is surely opaque ([whole]).
+ */
+internal class Standing(val opacity: Float, val blurs: Boolean, val blur: Float, val shade: Float, val whole: Boolean)
+
+internal fun DelegatableNode.standing(): Standing {
+    var opacity = 1f
+    var blurs = false
+    var blur = 0f
+    var shade = 0f
+    var told = false
+    var whole = true
+    traverseAncestors(CoversNoteKey) {
+        it as CoversNoteNode
+        val value = it.value()
+        when (it.note) {
+            CoversNote.FADE -> opacity *= value
+            CoversNote.BLUR -> {
+                blurs = true
+                blur = max(blur, value)
+            }
+            CoversNote.SHADE -> shade = max(shade, value)
+            CoversNote.WHOLE -> {
+                told = true
+                if (value < 1f) whole = false
+            }
+        }
+        true
+    }
+    return Standing(opacity.coerceIn(0f, 1f), blurs, blur, shade.coerceIn(0f, 1f), told && whole && opacity >= 1f)
+}
 
 private data class IdSpotsElement(val place: TextPlace, val marked: MarkedText, val color: Color, val background: Color) : ModifierNodeElement<IdSpotsNode>() {
     override fun create() = IdSpotsNode(place, marked, color, background)
@@ -271,16 +327,6 @@ internal class IdSpotsNode(var place: TextPlace, var marked: MarkedText, var col
 
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
         this.coordinates = coordinates
-    }
-
-    /** Opacity of the content the text stands in ([coversFade]). */
-    fun opacity(): Float {
-        var share = 1f
-        traverseAncestors(CoversFadeKey) {
-            share *= (it as CoversFadeNode).opacity()
-            true
-        }
-        return share.coerceIn(0f, 1f)
     }
 
     override fun ContentDrawScope.draw() {

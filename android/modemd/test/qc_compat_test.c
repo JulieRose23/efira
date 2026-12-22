@@ -119,7 +119,7 @@ static void test_layouts_present(void) {
     const int demapper[] = { 21, 24, 25, 26, 27, 28, 101, 102, 121, 141, 142, 143 };
     const int ic[] = { 25, 26, 32, 33, 34, 35, 56 };
     for (unsigned i = 0; i < sizeof demapper / sizeof *demapper; ++i)
-        check(!LAYOUT(B126, demapper[i]), "B126 unconfirmed layout");
+        check(LAYOUT(B126, demapper[i]) != NULL, "B126 21, 24-28, 101, 102, 121, 141-143 present");
     for (unsigned i = 0; i < sizeof ic / sizeof *ic; ++i)
         check(!LAYOUT(B18F, ic[i]), "B18F unconfirmed padding");
     for (int v = 1; v <= 7; v++) check(!LAYOUT(B16D, v), "B16D unconfirmed early record");
@@ -282,10 +282,8 @@ static void test_vocoder_and_rtp_loss(void) {
     put_u16(mvs, 86);
     put_u32(mvs + 10, 0x131E1u);
     put_u32(mvs + 16, 0x11C05000u); /* VSID sentinel */
-    put_u32(mvs + 28, 0x131E4u);    /* net_id */
-    put_u16(mvs + 32, 2);           /* drop_cnt */
-    put_u32(mvs + 48, 0x0FC6u);     /* media_id */
-    mvs[54] = 0x77;                 /* frame_hdr */
+    put_u32(mvs + 48, 0x10FC6u);    /* AMR */
+    mvs[54] = 0x07;                 /* a 12.20 speech frame */
     feed_log(0x1914, 1, mvs, (int)sizeof mvs);
     int k1914 = code_index(0x1914);
     check(k1914 >= 0 && raw_ring[k1914][0].kept == 55 && raw_ring[k1914][0].len == 86, "0x1914 speech stripped to 55B");
@@ -307,7 +305,7 @@ static void test_vocoder_and_rtp_loss(void) {
 
     char out[16384];
     check(write_stats(out, sizeof out, 1) > 0, "write_stats vocoder");
-    check(strstr(out, "\"vocoder\":{\"frames\":1,\"drops\":2,\"dir\":1,\"net_id\":78308,\"media_id\":4038,\"drop_cnt\":2,\"frame_hdr\":119,\"umts_frames\":1,\"umts_bfi\":1}") != NULL, "vocoder JSON");
+    check(strstr(out, "\"vocoder\":{\"frames\":1,\"media_id\":69574,\"frame_hdr\":7,\"umts_frames\":1,\"umts_bfi\":1}") != NULL, "vocoder JSON");
     check(strstr(out, "297816064") == NULL && strstr(out, "vsid") == NULL, "VSID never emitted");
     check(strstr(out, "\"rtp_loss\":{\"lost\":5,\"codec\":7,\"type\":1,\"frames\":3,\"total_lost\":12,\"total_pkts\":100}") != NULL, "rtp_loss JSON");
     check(strstr(out, "3735928559") == NULL && strstr(out, "ssrc") == NULL, "SSRC never emitted");
@@ -604,7 +602,7 @@ static void test_lte_pdcp_ul_not_in_layers(void) {
  * stay are still written beside them. */
 static void test_removed_logs_unread(void) {
     static const uint16_t GONE[] = { 0x156B, 0x156C, 0x156D, 0x7130, 0x7131, 0x7132, 0x7B30, 0x7B31, 0x7B32, 0xB063,
-                                     0xB064, 0xB16C, 0xB80C, 0xB881, 0xB885, 0xB888, 0xB959, 0xBA09, 0xBA0A };
+                                     0xB064, 0xB16C, 0xB80C, 0xB881, 0xB888, 0xB959, 0xBA09, 0xBA0A };
     for (size_t k = 0; k < sizeof GONE / sizeof GONE[0]; k++) check(code_index(GONE[k]) < 0, "removed code absent from CODES[]");
     reset_state();
     test_ms += 1000;

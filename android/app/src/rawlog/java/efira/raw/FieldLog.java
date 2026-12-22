@@ -53,9 +53,11 @@ import org.json.JSONObject;
  * Varints are little-endian groups of seven bits. The module and the type are one byte each (some logs have records
  * of type F0): read as varints, the records after them would be lost. The group is 0 but where said below. The module:
  * 0 the recorder itself; the modem's, as the
- * head numbers it (its module's index, 1); FF another processor, whose DIAG logs (0x1FFB) carry no time of the modem's
- * clock and would throw it years ahead: the modem's records are read of the modem's module alone. The records read, by
- * type:
+ * head numbers it (its module's index, 1); FF another processor. Its DIAG logs are left out but for the NR ones
+ * (0xB800–0xBFFF): a phone of the first 5G generation (Snapdragon 855 with an X50) has NR in a modem of its own, LTE
+ * and NAS in the chip's, and the two write to one log. The X50 has its own clock, seconds off the chip's, so the time of
+ * its logs is set to the chip's ({@link ModemClock}). The rest of FF (0x1FFB) carries no time of a modem's clock and
+ * would throw it years ahead. The records read, by type:
  * <ul>
  *   <li>0x00 — the start: u64 µs since 1970; the records after it count from it;</li>
  *   <li>0x03 — a modem's record behind a mask (older logs keep whole DIAG codes so, LTE RRC and NAS among them):
@@ -1155,6 +1157,11 @@ final class FieldLog {
         private final Records records;
         private final boolean named;
         private final Map<Long, Long> slots;
+        private final ModemClock clock = new ModemClock(), secondClock = new ModemClock();
+        /** ms: a second modem's log waits this long at most for the first's to reach its time. */
+        private static final long HOLD_MS = 1000;
+        private final java.util.ArrayDeque<Held> held = new java.util.ArrayDeque<>();
+        private long stamped = Long.MIN_VALUE;
         private long lastAt = Long.MIN_VALUE, heardMs = Long.MIN_VALUE;
         private final java.util.ArrayDeque<byte[]> after = new java.util.ArrayDeque<>();
         long skipped;
@@ -1172,7 +1179,8 @@ final class FieldLog {
          * The next packet. Before a modem log: [0xED] alone after a pause of the recorder over [GAP_US] (the converter
          * takes a jump ahead of its clock without a return for a step of the modem's clock, and a pause must stay one);
          * [0xEE][u64 ms since 1970] when the recorder's time moved by a second or more (the converter takes the base of
-         * a window's first logs that agrees with it).
+         * a window's first logs that agrees with it). A second modem's log comes after the first's of its time: ahead of
+         * them it would end the converter's windows early, with the first's logs of the last 0.2 s still on their way.
          */
         @Override
         public byte[] next() throws IOException {
@@ -1181,11 +1189,26 @@ final class FieldLog {
                 if (records.type == 0x1C && records.module == modemModule && records.length >= 32 && (records.data[0] & 0xFF) == 0x9E) {
                     return java.util.Arrays.copyOf(records.data, records.length);
                 }
-                if (records.type != 0x10 || records.module != modemModule) continue;
+                if (records.type != 0x10) continue;
                 int n = records.length;
+                boolean second = records.module == SECOND_MODEM && modemModule != SECOND_MODEM;
+                if (second ? n < 12 || Detect.u16(records.data, 2) >>> 11 != 0xB800 >>> 11 : records.module != modemModule) continue;
                 if (n < 2 || Detect.u16(records.data, 0) != n) {
                     skipped++;
                     continue;
+                }
+                if (n >= 12) {
+                    long ts = Detect.u64(records.data, 4), ms = Detect.diagMs(ts);
+                    (second ? secondClock : clock).heard(Math.floorDiv(records.at, 1000L), ms);
+                    if (second) {
+                        if (!clock.known()) continue;
+                        // Never later than it came: its clock may have been set, which is not told by one log.
+                        long lag = Math.min(secondClock.lag(), Math.floorDiv(records.at, 1000L) - ms);
+                        ts += (lag - clock.lag()) * (1L << 18) / 5;
+                        for (int b = 0; b < 8; b++) records.data[4 + b] = (byte) (ts >>> 8 * b);
+                    } else {
+                        stamped = ms;
+                    }
                 }
                 int at = named ? 8 : 0;
                 byte[] p = new byte[at + 4 + n];
@@ -1199,21 +1222,78 @@ final class FieldLog {
                 p[at + 2] = (byte) n;
                 p[at + 3] = (byte) (n >>> 8);
                 System.arraycopy(records.data, 0, p, at + 4, n);
+                long recorded = Math.floorDiv(records.at, 1000L);
                 boolean gap = lastAt != Long.MIN_VALUE && records.at - lastAt > GAP_US;
                 lastAt = records.at;
-                if (gap) after.add(new byte[]{(byte) 0xED});
-                long heard = Math.floorDiv(records.at, 1000L);
-                if (heard >= HEARD_FROM_MS && (gap || heardMs == Long.MIN_VALUE || heard - heardMs >= 1000 || heard < heardMs)) {
+                if (gap) {
+                    while (!held.isEmpty()) after.add(held.poll().packet());
+                    after.add(new byte[]{(byte) 0xED});
+                }
+                if (second) held.add(new Held(Detect.diagMs(Detect.u64(records.data, 4)), recorded, p));
+                if (recorded >= HEARD_FROM_MS && (gap || heardMs == Long.MIN_VALUE || recorded - heardMs >= 1000 || recorded < heardMs)) {
                     byte[] mark = new byte[9];
                     mark[0] = (byte) 0xEE;
-                    for (int b = 0; b < 8; b++) mark[1 + b] = (byte) (heard >>> 8 * b);
+                    for (int b = 0; b < 8; b++) mark[1 + b] = (byte) (recorded >>> 8 * b);
                     after.add(mark);
-                    heardMs = heard;
+                    heardMs = recorded;
                 }
-                after.add(p);
-                return after.poll();
+                if (!second) after.add(p);
+                while (!held.isEmpty() && (held.peek().ms() <= stamped || recorded - held.peek().heard() > HOLD_MS)) after.add(held.poll().packet());
+                if (!after.isEmpty()) return after.poll();
             }
-            return null;
+            return held.isEmpty() ? null : held.poll().packet();
+        }
+    }
+
+    /** The module of a second modem's records. */
+    private static final int SECOND_MODEM = 0xFF;
+
+    /** A second modem's log: its time by the first's clock and when it was recorded, ms since 1970. */
+    private record Held(long ms, long heard, byte[] packet) {
+    }
+
+    /**
+     * How far a modem's clock is behind the recorder's: the least its logs of late came after their own time. A log's way
+     * to the recorder takes up to 0.2 s, so the least is nearest the truth; it stands until logs come sooner still, or
+     * until all of the last [WINDOW_MS] came later by over [STEP_MS] (the clock was set, or drifts while it searches). A log
+     * over [FAR_MS] ahead of the others counts only after [FAR_LOGS] such in a row: single ones have a wrong time.
+     */
+    static final class ModemClock {
+        private static final long WINDOW_MS = 2000, STEP_MS = 250, FAR_MS = 1000, NONE = Long.MAX_VALUE;
+        private static final int FAR_LOGS = 8;
+        private long lag = NONE, least = NONE, before = NONE, since = Long.MIN_VALUE;
+        private int far;
+
+        boolean known() {
+            return lag != NONE;
+        }
+
+        long lag() {
+            return lag;
+        }
+
+        /** A log stamped [modemMs] came at [heardMs], both ms since 1970. */
+        void heard(long heardMs, long modemMs) {
+            long l = heardMs - modemMs;
+            if (lag != NONE && l < lag - FAR_MS) {
+                if (++far < FAR_LOGS) return;
+                least = before = NONE;
+                since = heardMs;
+                lag = l;
+            }
+            far = 0;
+            if (lag == NONE) {
+                since = heardMs;
+                lag = l;
+            }
+            if (heardMs - since >= WINDOW_MS || heardMs < since) {
+                before = least;
+                least = NONE;
+                since = heardMs;
+            }
+            least = Math.min(least, l);
+            if (l < lag) lag = l;
+            else if (before != NONE && Math.min(least, before) > lag + STEP_MS) lag = Math.min(least, before);
         }
     }
 

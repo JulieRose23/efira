@@ -1,7 +1,5 @@
 package com.efira.app.ui.modem
 
-import android.content.Intent
-import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -24,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -32,7 +31,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -41,9 +40,12 @@ import com.efira.app.R
 import com.efira.app.modem.ModemMonitor
 import com.efira.app.modem.shizuku.ServiceModeReading
 import com.efira.app.modem.shizuku.ServiceModeWindow
+import com.efira.app.modem.shizuku.ServiceModeWindow.Phase
+import com.efira.app.modem.shizuku.ServiceModeWindow.Reason
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.GlassModalSheet
 import com.efira.app.ui.settings.BtnKind
+import com.efira.app.ui.settings.Card
 import com.efira.app.ui.settings.CardRows
 import com.efira.app.ui.settings.Segment
 import com.efira.app.ui.settings.Segmented
@@ -63,15 +65,8 @@ import kotlinx.coroutines.delay
 @Composable
 internal fun SamsungServiceModeRow(modem: ModemMonitor) {
     val colors = appColors
-    val context = LocalContext.current
     val state by modem.samsungWindow.state.collectAsStateWithLifecycle()
-    // The reader also works without the window (the menu on screen or in a pop-up): polled at its refresh rate.
-    val reading by produceState(ServiceModeReading.NONE, modem) {
-        while (true) {
-            value = modem.samsungWindow.reading()
-            delay(1_000L)
-        }
-    }
+    val screen = fromTheScreen(modem, state)
     var open by rememberSaveable { mutableStateOf(false) }
 
     SettingsRow(
@@ -80,13 +75,34 @@ internal fun SamsungServiceModeRow(modem: ModemMonitor) {
         onClick = { open = true },
         trailing = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StatusPill(state, reading)
+                // One short word: a longer one would leave the text beside it a narrow column.
+                StatusPill(state, screen, short = true)
                 AppIcon(R.drawable.ic_arrow_right, tint = colors.mutedForeground, size = 15.dp)
             }
         },
     )
+    ServiceModeSheet(modem, open) { open = false }
+}
 
-    GlassModalSheet(open, { open = false }, cornerRadius = 14.dp) {
+/** The reader gets figures from the menu on the phone's screen while no window of ours runs: polled at its refresh rate. */
+@Composable
+private fun fromTheScreen(modem: ModemMonitor, state: ServiceModeWindow.State): ServiceModeReading? {
+    val reading by produceState(ServiceModeReading.NONE, modem) {
+        while (true) {
+            value = modem.samsungWindow.reading()
+            delay(1_000L)
+        }
+    }
+    return reading.takeIf { it.fresh && it.merged && (state.phase == Phase.OFF || state.phase == Phase.SETUP_REQUIRED || state.phase == Phase.ERROR) }
+}
+
+@Composable
+private fun ServiceModeSheet(modem: ModemMonitor, open: Boolean, onDismiss: () -> Unit) {
+    val colors = appColors
+    val window = modem.samsungWindow
+    val state by window.state.collectAsStateWithLifecycle()
+    val screen = fromTheScreen(modem, state)
+    GlassModalSheet(open, onDismiss, cornerRadius = 14.dp) {
         Row(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -96,7 +112,7 @@ internal fun SamsungServiceModeRow(modem: ModemMonitor) {
                 Text(stringResource(R.string.shizuku_samsung_sm_title), style = AppType.base.copy(fontWeight = FontWeight(500)), color = colors.foreground)
                 Text(stringResource(R.string.shizuku_samsung_sm_subtitle), style = AppType.xs, color = colors.mutedForeground)
             }
-            StatusPill(state, reading)
+            StatusPill(state, screen, short = false)
         }
         Hairline(colors.border)
         Column(
@@ -109,174 +125,200 @@ internal fun SamsungServiceModeRow(modem: ModemMonitor) {
         ) {
             CardRows {
                 StackedRow(stringResource(R.string.shizuku_samsung_sm_sim), plain(stringResource(R.string.shizuku_samsung_sm_sim_hint))) {
+                    val chosen by modem.serviceModeSim.collectAsStateWithLifecycle()
                     Segmented(
                         listOf(
+                            Segment(ServiceModeWindow.AUTO, stringResource(R.string.shizuku_samsung_sm_sim_auto), R.drawable.ic_sim_dual),
                             Segment(1, stringResource(R.string.shizuku_samsung_sm_sim_n, 1), R.drawable.ic_sim),
                             Segment(2, stringResource(R.string.shizuku_samsung_sm_sim_n, 2), R.drawable.ic_sim),
                         ),
-                        state.sim,
-                        modem.samsungWindow::selectSim,
+                        chosen,
+                        window::selectSim,
                     )
                 }
             }
-
-            val showGuide = state.phase == ServiceModeWindow.Phase.OFF ||
-                state.phase == ServiceModeWindow.Phase.SETUP_REQUIRED ||
-                state.phase == ServiceModeWindow.Phase.ERROR
-            AnimatedVisibility(
-                showGuide,
-                enter = expandVertically(tween(ANIM_MS)) + fadeIn(tween(ANIM_MS)),
-                exit = shrinkVertically(tween(ANIM_MS)) + fadeOut(tween(ANIM_MS)),
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        stringResource(R.string.shizuku_samsung_sm_guide),
-                        style = AppType.xs,
-                        color = colors.mutedForeground,
-                        modifier = Modifier.padding(horizontal = 4.dp),
-                    )
-                    SetButton(
-                        stringResource(R.string.shizuku_samsung_sm_dial),
-                        {
-                            runCatching {
-                                val dial = Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode("*#0011#")))
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                context.startActivity(dial)
-                            }
-                        },
-                        Modifier.fillMaxWidth(),
-                        kind = BtnKind.OUTLINE,
-                        icon = R.drawable.ic_phone,
-                    )
-                }
+            // The text stays for the moment an opening takes, so the height does.
+            val words = words(state).takeUnless { state.phase == Phase.STARTING }
+            Fading(words ?: Words(stringResource(R.string.shizuku_samsung_sm_about), null)) { shown ->
+                Text(shown.text, style = AppType.xs, color = shown.ink ?: colors.mutedForeground, modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp))
             }
-
-            val detail = whyText(state).takeIf { !onScreen(state, reading) }
-            var keptDetail by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-            if (detail != null) keptDetail = detail to (state.phase == ServiceModeWindow.Phase.ERROR)
+            StartButton(window, state)
             AnimatedVisibility(
-                detail != null,
+                state.on,
                 enter = expandVertically(tween(ANIM_MS)) + fadeIn(tween(ANIM_MS)),
                 exit = shrinkVertically(tween(ANIM_MS)) + fadeOut(tween(ANIM_MS)),
             ) {
-                keptDetail?.let { kept ->
-                    AnimatedContent(
-                        kept,
-                        transitionSpec = { fadeIn(tween(ANIM_MS)) togetherWith fadeOut(tween(ANIM_MS)) },
-                        label = "sm-detail",
-                    ) { (text, failed) ->
-                        Text(
-                            text,
-                            style = AppType.xs,
-                            color = if (failed) colors.destructive else colors.amber,
-                            modifier = Modifier.padding(horizontal = 4.dp),
-                        )
+                SetButton(
+                    stringResource(R.string.shizuku_samsung_sm_turn_off), window::turnOff, Modifier.fillMaxWidth(),
+                    kind = BtnKind.OUTLINE, icon = R.drawable.ic_stop_circle,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * The one step left for the user, if there is one: switch on, open the menu's code, try again. It turns while the start
+ * it was pressed for goes on; one the app makes by itself brings no button.
+ */
+@Composable
+private fun StartButton(window: ServiceModeWindow, state: ServiceModeWindow.State) {
+    var pressed by remember { mutableStateOf(false) }
+    LaunchedEffect(state.phase) { if (state.phase != Phase.STARTING && state.phase != Phase.OFF) pressed = false }
+    val step = when (state.phase) {
+        Phase.OFF -> if (state.on) Step.AGAIN else Step.TURN_ON
+        Phase.STARTING -> Step.STARTING.takeIf { pressed }
+        Phase.DIALING -> Step.OPEN
+        Phase.SETUP_REQUIRED -> if (state.reason == Reason.NOT_IN_RECENTS) Step.OPEN else Step.AGAIN
+        Phase.ERROR, Phase.NO_READINGS -> Step.AGAIN
+        Phase.READING, Phase.WAITING_UNLOCK -> null
+    }
+    var kept by remember { mutableStateOf(Step.TURN_ON) }
+    if (step != null) kept = step
+    AnimatedVisibility(
+        step != null,
+        enter = expandVertically(tween(ANIM_MS)) + fadeIn(tween(ANIM_MS)),
+        exit = shrinkVertically(tween(ANIM_MS)) + fadeOut(tween(ANIM_MS)),
+    ) {
+        Fading(kept) { shown ->
+            SetButton(
+                stringResource(
+                    when (shown) {
+                        Step.TURN_ON -> R.string.shizuku_samsung_sm_turn_on
+                        Step.STARTING -> R.string.shizuku_samsung_sm_starting
+                        Step.OPEN -> R.string.shizuku_samsung_sm_open
+                        Step.AGAIN -> R.string.shizuku_samsung_sm_again
+                    },
+                ),
+                {
+                    if (shown != Step.STARTING) {
+                        pressed = true
+                        window.turnOn()
                     }
-                }
-            }
-
-            // Keyed on the action, not the phase: phases that share an action must not re-run the transition.
-            val action = when (state.phase) {
-                ServiceModeWindow.Phase.STARTING -> SmAction.STARTING
-                ServiceModeWindow.Phase.READING, ServiceModeWindow.Phase.NO_READINGS, ServiceModeWindow.Phase.WAITING_UNLOCK -> SmAction.STOP
-                else -> SmAction.START
-            }
-            AnimatedContent(
-                action,
-                transitionSpec = { fadeIn(tween(ANIM_MS)) togetherWith fadeOut(tween(ANIM_MS)) },
-                label = "sm-action",
-            ) { shown ->
-                when (shown) {
-                    SmAction.STARTING -> SetButton(
-                        stringResource(R.string.shizuku_samsung_sm_starting),
-                        {},
-                        Modifier.fillMaxWidth(),
-                        kind = BtnKind.PRIMARY,
-                        loading = true,
-                    )
-                    SmAction.STOP -> SetButton(
-                        stringResource(R.string.shizuku_samsung_sm_stop),
-                        modem.samsungWindow::stop,
-                        Modifier.fillMaxWidth(),
-                        kind = BtnKind.OUTLINE,
-                        icon = R.drawable.ic_stop_circle,
-                    )
-                    SmAction.START -> SetButton(
-                        stringResource(R.string.shizuku_samsung_sm_start),
-                        modem.samsungWindow::start,
-                        Modifier.fillMaxWidth(),
-                        kind = BtnKind.PRIMARY,
-                        icon = R.drawable.ic_play,
-                    )
-                }
-            }
+                },
+                Modifier.fillMaxWidth(),
+                kind = BtnKind.PRIMARY,
+                icon = when (shown) {
+                    Step.TURN_ON -> R.drawable.ic_play
+                    Step.STARTING -> null
+                    Step.OPEN -> R.drawable.ic_phone
+                    Step.AGAIN -> R.drawable.ic_refresh
+                },
+                loading = shown == Step.STARTING,
+            )
         }
     }
 }
 
-private enum class SmAction { STARTING, STOP, START }
+private enum class Step { TURN_ON, STARTING, OPEN, AGAIN }
 
-/** The reader gets figures from the menu on the phone's screen while no window of ours runs. */
-private fun onScreen(state: ServiceModeWindow.State, reading: ServiceModeReading): Boolean =
-    reading.fresh && reading.merged && (state.phase == ServiceModeWindow.Phase.OFF || state.phase == ServiceModeWindow.Phase.SETUP_REQUIRED || state.phase == ServiceModeWindow.Phase.ERROR)
+/** A line about the state; [ink] null for the quiet colour. */
+private data class Words(val text: String, val ink: Color?)
 
-/** What to tell the user about the state: why no readings, or what setup is needed; null when nothing. */
+/** What the state means for the user, and what is left to do; null while it reads or is off. */
 @Composable
-private fun whyText(state: ServiceModeWindow.State): String? {
-    val shown = state.phase == ServiceModeWindow.Phase.NO_READINGS ||
-        state.phase == ServiceModeWindow.Phase.SETUP_REQUIRED ||
-        state.phase == ServiceModeWindow.Phase.ERROR
-    if (!shown) return null
-    return when (state.reason) {
-        ServiceModeWindow.Reason.SILENT -> stringResource(R.string.shizuku_samsung_sm_why_silent)
-        ServiceModeWindow.Reason.MENU -> stringResource(R.string.shizuku_samsung_sm_why_menu, state.sim)
-        ServiceModeWindow.Reason.NO_SIM_ROW -> stringResource(R.string.shizuku_samsung_sm_why_no_row, state.sim)
-        ServiceModeWindow.Reason.DUMP_FAILED -> stringResource(R.string.shizuku_samsung_sm_why_dump)
-        ServiceModeWindow.Reason.UNREAD -> stringResource(R.string.shizuku_samsung_sm_why_unread)
-        ServiceModeWindow.Reason.OTHER_SIM -> stringResource(R.string.shizuku_samsung_sm_why_other_sim)
-        ServiceModeWindow.Reason.NO_MATCH -> stringResource(R.string.shizuku_samsung_sm_why_no_match, state.sim)
-        ServiceModeWindow.Reason.CLOSED -> stringResource(R.string.shizuku_samsung_sm_why_closed)
-        ServiceModeWindow.Reason.NOT_IN_RECENTS -> stringResource(R.string.shizuku_samsung_sm_why_recents)
-        ServiceModeWindow.Reason.OTHER, null -> state.detail
-    }
-}
-
-@Composable
-private fun StatusPill(state: ServiceModeWindow.State, reading: ServiceModeReading) {
+private fun words(state: ServiceModeWindow.State): Words? {
     val colors = appColors
-    val screen = onScreen(state, reading)
+    val text = when (state.phase) {
+        Phase.READING -> return null
+        Phase.OFF -> return if (state.on) Words(stringResource(R.string.shizuku_samsung_sm_waiting_shizuku), null) else null
+        Phase.STARTING -> return Words(stringResource(R.string.shizuku_samsung_sm_opening), null)
+        Phase.WAITING_UNLOCK -> return Words(stringResource(R.string.shizuku_samsung_sm_locked), null)
+        Phase.DIALING -> stringResource(R.string.shizuku_samsung_sm_dialing)
+        Phase.NO_READINGS, Phase.SETUP_REQUIRED, Phase.ERROR -> when (state.reason) {
+            Reason.SILENT -> stringResource(R.string.shizuku_samsung_sm_why_silent)
+            Reason.MENU -> stringResource(R.string.shizuku_samsung_sm_why_menu, state.sim)
+            Reason.NO_SIM_ROW -> stringResource(R.string.shizuku_samsung_sm_why_no_row, state.sim)
+            Reason.DUMP_FAILED -> stringResource(R.string.shizuku_samsung_sm_why_dump)
+            Reason.UNREAD -> stringResource(R.string.shizuku_samsung_sm_why_unread)
+            Reason.OTHER_SIM -> stringResource(R.string.shizuku_samsung_sm_why_other_sim)
+            Reason.NO_MATCH -> stringResource(R.string.shizuku_samsung_sm_why_no_match, state.sim)
+            Reason.CLOSED -> stringResource(R.string.shizuku_samsung_sm_why_closed)
+            Reason.NOT_IN_RECENTS -> stringResource(R.string.shizuku_samsung_sm_why_recents)
+            Reason.NO_SHIZUKU -> stringResource(R.string.shizuku_samsung_sm_why_shizuku)
+            Reason.OTHER, null -> state.detail ?: return null
+        }
+    }
+    return Words(text, if (state.phase == Phase.ERROR) colors.destructive else colors.amber)
+}
+
+/**
+ * In place of a page's figures while the service mode is on but has none for the SIM: what it is doing, or the step left
+ * for the user.
+ */
+@Composable
+internal fun ServiceModeWait(modem: ModemMonitor, slot: Int) {
+    val state by modem.samsungWindow.state.collectAsStateWithLifecycle()
+    // Still on the other SIM's page: about to be opened on this one's.
+    val turning = state.phase == Phase.READING && state.sim != slot + 1
+    Card {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp).animateContentSize(tween(ANIM_MS)), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Fading(words(if (turning) state.copy(phase = Phase.STARTING) else state) ?: Words(stringResource(R.string.shizuku_samsung_sm_waiting_data), null)) { shown ->
+                Text(shown.text, style = AppType.sm, color = shown.ink ?: appColors.mutedForeground, modifier = Modifier.fillMaxWidth())
+            }
+            // While it opens there is nothing to press.
+            if (state.phase != Phase.OFF && state.phase != Phase.STARTING) StartButton(modem.samsungWindow, state)
+        }
+    }
+}
+
+/** On a Samsung read without root: what the service mode adds, with the switch. */
+@Composable
+internal fun ServiceModeOffer(modem: ModemMonitor) {
+    val state by modem.samsungWindow.state.collectAsStateWithLifecycle()
+    AnimatedVisibility(
+        !state.on,
+        enter = expandVertically(tween(ANIM_MS)) + fadeIn(tween(ANIM_MS)),
+        exit = shrinkVertically(tween(ANIM_MS)) + fadeOut(tween(ANIM_MS)),
+    ) {
+        Column(Modifier.padding(top = 10.dp)) {
+            Card {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column {
+                        Text(stringResource(R.string.shizuku_samsung_sm_offer), style = AppType.sm.copy(fontWeight = FontWeight(500)), color = appColors.foreground)
+                        Text(stringResource(R.string.shizuku_samsung_sm_offer_text), style = AppType.xs, color = appColors.mutedForeground)
+                    }
+                    SetButton(stringResource(R.string.shizuku_samsung_sm_turn_on), modem.samsungWindow::turnOn, Modifier.fillMaxWidth(), kind = BtnKind.OUTLINE, icon = R.drawable.ic_play)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun <T> Fading(value: T, content: @Composable (T) -> Unit) = AnimatedContent(
+    value, transitionSpec = { fadeIn(tween(ANIM_MS)) togetherWith fadeOut(tween(ANIM_MS)) }, label = "sm-fading",
+) { content(it) }
+
+@Composable
+private fun StatusPill(state: ServiceModeWindow.State, screen: ServiceModeReading?, short: Boolean) {
+    val colors = appColors
     val targetInk = when {
-        screen -> colors.emerald
+        screen != null -> colors.emerald
         else -> when (state.phase) {
-            ServiceModeWindow.Phase.READING -> colors.emerald
-            ServiceModeWindow.Phase.NO_READINGS, ServiceModeWindow.Phase.WAITING_UNLOCK, ServiceModeWindow.Phase.SETUP_REQUIRED -> colors.amber
-            ServiceModeWindow.Phase.ERROR -> colors.destructive
-            ServiceModeWindow.Phase.OFF, ServiceModeWindow.Phase.STARTING -> colors.mutedForeground
+            Phase.READING -> colors.emerald
+            Phase.NO_READINGS, Phase.DIALING, Phase.SETUP_REQUIRED -> colors.amber
+            Phase.ERROR -> colors.destructive
+            Phase.OFF, Phase.STARTING, Phase.WAITING_UNLOCK -> colors.mutedForeground
         }
     }
-    val targetFill = when {
-        screen -> colors.emerald.copy(alpha = 0.14f)
-        else -> when (state.phase) {
-            ServiceModeWindow.Phase.READING -> colors.emerald.copy(alpha = 0.14f)
-            ServiceModeWindow.Phase.NO_READINGS, ServiceModeWindow.Phase.WAITING_UNLOCK, ServiceModeWindow.Phase.SETUP_REQUIRED -> colors.amber.copy(alpha = 0.14f)
-            ServiceModeWindow.Phase.ERROR -> colors.destructive.copy(alpha = 0.14f)
-            ServiceModeWindow.Phase.OFF, ServiceModeWindow.Phase.STARTING -> colors.muted
-        }
-    }
+    val quiet = targetInk == colors.mutedForeground
     val ink by animateColorAsState(targetInk, tween(ANIM_MS), label = "sm-ink")
-    val fill by animateColorAsState(targetFill, tween(ANIM_MS), label = "sm-fill")
+    val fill by animateColorAsState(if (quiet) colors.muted else targetInk.copy(alpha = 0.14f), tween(ANIM_MS), label = "sm-fill")
+    val sim = if (screen != null) screen.slot?.plus(1) else state.sim
     val label = when {
-        screen -> reading.slot?.let { stringResource(R.string.shizuku_samsung_sm_on_screen, it + 1) }
-            ?: stringResource(R.string.shizuku_samsung_sm_on_screen_any)
-        else -> when (state.phase) {
-            ServiceModeWindow.Phase.OFF -> stringResource(R.string.shizuku_samsung_sm_off)
-            ServiceModeWindow.Phase.STARTING -> stringResource(R.string.shizuku_samsung_sm_starting)
-            ServiceModeWindow.Phase.READING -> stringResource(R.string.shizuku_samsung_sm_active, state.sim)
-            ServiceModeWindow.Phase.NO_READINGS -> stringResource(R.string.shizuku_samsung_sm_no_readings)
-            ServiceModeWindow.Phase.WAITING_UNLOCK -> stringResource(R.string.shizuku_samsung_sm_waiting)
-            ServiceModeWindow.Phase.SETUP_REQUIRED -> stringResource(R.string.shizuku_samsung_sm_setup)
-            ServiceModeWindow.Phase.ERROR -> stringResource(R.string.shizuku_samsung_sm_error)
-        }
+        screen != null || state.phase == Phase.READING ->
+            if (short || sim == null) stringResource(R.string.shizuku_samsung_sm_reading) else stringResource(R.string.shizuku_samsung_sm_active, sim)
+        else -> stringResource(
+            when (state.phase) {
+                Phase.OFF -> if (state.on) R.string.shizuku_samsung_sm_paused else R.string.shizuku_samsung_sm_off
+                Phase.STARTING -> R.string.shizuku_samsung_sm_starting
+                Phase.DIALING, Phase.SETUP_REQUIRED -> R.string.shizuku_samsung_sm_setup
+                Phase.NO_READINGS -> R.string.shizuku_samsung_sm_no_readings
+                Phase.WAITING_UNLOCK -> R.string.shizuku_samsung_sm_waiting
+                Phase.ERROR, Phase.READING -> R.string.shizuku_samsung_sm_error
+            },
+        )
     }
     Box(
         Modifier
@@ -284,13 +326,7 @@ private fun StatusPill(state: ServiceModeWindow.State, reading: ServiceModeReadi
             .padding(horizontal = 9.dp, vertical = 3.dp)
             .animateContentSize(tween(ANIM_MS)),
     ) {
-        AnimatedContent(
-            label,
-            transitionSpec = { fadeIn(tween(ANIM_MS)) togetherWith fadeOut(tween(ANIM_MS)) },
-            label = "sm-status",
-        ) { text ->
-            Text(text, style = AppType.xsMedium, color = ink, maxLines = 1)
-        }
+        Fading(label) { text -> Text(text, style = AppType.xsMedium, color = ink, maxLines = 1, softWrap = false) }
     }
 }
 

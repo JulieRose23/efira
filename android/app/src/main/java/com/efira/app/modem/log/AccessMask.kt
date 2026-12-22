@@ -38,6 +38,7 @@ internal object AccessMask {
                 set("contention", log.contention?.let { if (it) 1 else 0 })
                 set("path_loss", log.pathLoss)
                 set("config", log.config?.let(::config))
+                if (log.retry) put("retry", true)
             }
             is RachMsg1 -> json(MtkRach.CODE_MSG1) {
                 set("preamble", log.preamble)
@@ -84,6 +85,9 @@ internal object AccessMask {
                 set("path_loss", log.pathLoss)
                 set("earfcn", log.earfcn)
                 set("pci", log.pci?.let { mask.code(Rat.LTE, it) })
+                set("rb", log.rbStart)
+                set("rbs", log.rbCount)
+                if (log.early) put("early", true)
             }
             is NrRachTrigger -> json(MtkRach.CODE_NR_TRIGGER) {
                 set("reason", log.reason)

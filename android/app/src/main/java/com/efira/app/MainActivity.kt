@@ -197,6 +197,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        com.efira.app.modem.AppFront.focused = hasFocus
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -280,6 +285,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        com.efira.app.modem.AppFront.focused = false
         cover?.stop()
         (application as EfiraApp).services.updater.appHidden()
         super.onStop()

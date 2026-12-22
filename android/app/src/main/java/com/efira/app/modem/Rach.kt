@@ -131,6 +131,31 @@ data class RachAccess(
     /** The current attempt number. */
     val tries: Int? get() = last?.counter ?: attempts.size.takeIf { it > 0 }
 
+    /**
+     * This access on a cell with [settings]: they fill what the modem's record lacks, the handover command tells whether
+     * its preamble was assigned, and the count of random preambles whether an access of no known kind contended. Msg3 and
+     * Msg4 are contention's alone.
+     */
+    fun on(settings: LteAccessSettings): RachAccess {
+        val config = (settings.common ?: config)?.let(settings::fill)
+        val preamble = last?.preamble
+        val random = when {
+            preamble == null -> null
+            reason == RachReason.HANDOVER -> when (settings.handoverPreamble) {
+                0 -> true
+                preamble -> false
+                else -> null
+            }
+            contention == null -> settings.common?.let { preamble < it.preambles }
+            else -> null
+        } ?: return copy(config = config)
+        val attempts = attempts.map {
+            if (random) it.copy(contentionPassed = it.contentionPassed ?: true.takeIf { _ -> it.result == RachResult.SUCCESS })
+            else it.copy(grant = null, grantBytes = null, rbStart = null, rbCount = null, mcs = null)
+        }
+        return copy(config = config, contention = random, attempts = attempts)
+    }
+
     /** From the first preamble to contention resolution, ms, on the cell's clock. */
     val totalMs: Int? get() {
         val from = attempts.firstOrNull()?.sent ?: return null
@@ -202,6 +227,8 @@ class RachTracker {
         val list = sims.getOrPut(log.sim - 1) { ArrayDeque() }
         when (log) {
             is RachTrigger -> {
+                val failed = list.lastOrNull()?.takeIf { it.reason == RachReason.of(log.reason) }?.last?.let { it.closed && it.result in RETRIED } ?: false
+                if (log.retry && failed) return
                 list.addLast(RachAccess(log.at, RachReason.of(log.reason), log.contention, log.pathLoss, log.config, emptyList()))
                 while (list.size > KEPT) list.removeFirst()
             }
@@ -233,12 +260,24 @@ class RachTracker {
                 }
             }
             is RachAttemptEnd -> {
+                // Contention resolution failed after the response had closed the attempt.
+                val over = list.lastOrNull()
+                val told = over?.last
+                if (told != null && told.closed && told.result == RachResult.SUCCESS && log.temporaryRnti != null && told.temporaryRnti == log.temporaryRnti &&
+                    (log.result ?: 0) >= RachResult.TIMER_EXPIRED.ordinal && log.at - over.at in 0..ACCESS_MS) {
+                    val passed = if (log.result == RachResult.CONTENTION_LOST.ordinal) false else null
+                    list[list.lastIndex] = over.copy(attempts = over.attempts.dropLast(1) + told.copy(result = RachResult.of(log.result), contentionPassed = passed))
+                    return
+                }
                 attempt(list, log.at) {
                     it.copy(
                         txPower = it.txPower ?: log.txPower, actualTxPower = it.actualTxPower ?: log.actualTxPower, raRnti = it.raRnti ?: log.raRnti,
                         counter = log.counter, preamble = it.preamble ?: log.preamble, backoffMs = log.backoffMs,
                         temporaryRnti = it.temporaryRnti ?: log.temporaryRnti, timingAdvance = it.timingAdvance ?: log.timingAdvance,
                         grant = log.grant, grantBytes = log.grantBytes, mcs = it.mcs ?: log.grant?.mcs,
+                        rbStart = it.rbStart ?: log.rbStart, rbCount = it.rbCount ?: log.rbCount,
+                        // A contention-based access that stands has won it.
+                        contentionPassed = it.contentionPassed ?: true.takeIf { log.early && log.result == 0 && log.contention == true },
                         result = RachResult.of(log.result), closed = true, earfcn = log.earfcn ?: it.earfcn, pci = log.pci ?: it.pci,
                     )
                 }
@@ -398,6 +437,8 @@ class RachTracker {
 
     private companion object {
         const val KEPT = 30
+        /** Outcomes after which the modem sends another preamble within the same access. */
+        val RETRIED = setOf(RachResult.NO_RESPONSE, RachResult.TIMER_EXPIRED, RachResult.CONTENTION_LOST)
         /** Max time between an RRC request and the access's first preamble (either order), ms. */
         const val REQUEST_MS = 3_000L
         /** Max time between a PRACH record and its attempt's preamble (either order), ms. */

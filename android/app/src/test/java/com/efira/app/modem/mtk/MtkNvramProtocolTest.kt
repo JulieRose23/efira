@@ -13,8 +13,21 @@ import org.junit.Test
  * to the NVRAM module and cut to a short record.
  */
 class MtkNvramProtocolTest {
+    private fun message(number: Int, size: Int, lid: Pair<Int, Int>, record: Int, amount: Int? = null, result: Int? = null) = MtkNvramProtocol.Message(
+        number, MtkNvramProtocol.Fields(size, MtkInject.Field(lid.first, lid.second), MtkInject.Field(record, 2), amount?.let { MtkInject.Field(it, 2) }, result?.let { MtkInject.Field(it, 1) }),
+    )
+
     private val protocol = MtkNvramProtocol(
-        inject = 0x0E, moduleFilter = 0x29, sapFilter = 0x2A, module = 7, sap = 4, readRequest = 7759, readConfirm = 7760, writeRequest = 7761, writeConfirm = 7762,
+        inject = 0x0E, moduleFilter = 0x29, sapFilter = 0x2A, module = 7, sap = 4,
+        readRequest = message(7759, 16, 8 to 4, 12, amount = 14), readConfirm = message(7760, 20, 8 to 4, 12, result = 16),
+        writeRequest = message(7761, 16, 8 to 4, 12), writeConfirm = message(7762, 16, 8 to 4, 12, result = 14),
+    )
+
+    /** A Dimensity 800U's: MOD_NVRAM 6, the LID a u16. */
+    private val narrow = MtkNvramProtocol(
+        inject = 0x0E, moduleFilter = 0x29, sapFilter = 0x2A, module = 6, sap = 4,
+        readRequest = message(7562, 12, 6 to 2, 8, amount = 10), readConfirm = message(7563, 14, 6 to 2, 8, result = 12),
+        writeRequest = message(7564, 10, 6 to 2, 8), writeConfirm = message(7565, 12, 6 to 2, 8, result = 10),
     )
 
     private fun hex(s: String): ByteArray = s.replace(" ", "").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -96,5 +109,31 @@ class MtkNvramProtocolTest {
         assertEquals(5, protocol.written(writtenRecord(7, 5))!!.result)
         assertNull(protocol.written(writtenRecord(1010, 0)))
         assertNull(protocol.confirm(writtenRecord(7, 0)))
+    }
+
+    @Test
+    fun narrowRequests() {
+        assertArrayEquals(
+            hex("02 1000 1800" + "0600 0600 0400 8a1d 0000 0c00 00000000 0c000000 00000000 00000000 00000000" + "00" + "01 00 0c00 5a 00 c003 0100 0100"),
+            narrow.readMessage(lid = 0x03C0, record = 1, access = 0x5A),
+        )
+        // The local parameters as in the modem's own write of LID 0x0A81 in a log: 01.. 0a00 01.. 810a 0100.
+        assertArrayEquals(
+            hex("02 1000 1800" + "0600 0600 0400 8c1d 0000 0a00 0000 0000 0a000000 0200 0000 02000000 01 00 00 00" + "00" + "01 00 0a00 01 00 810a 0100" + "00" + "aabb"),
+            narrow.writeMessage(lid = 0x0A81, record = 1, access = 1, data = hex("aabb")),
+        )
+    }
+
+    @Test
+    fun narrowConfirms() {
+        // The modem's own confirm of that write as the log had it, turned to the NVRAM module (it was for 0x17).
+        val written = narrow.written(hex("152c0000 0000f8f8 0600 0600 0400 8d1d 0c000000 00000000 10e32e2a 00000000 01240c00 01f7 810a 0100 00f2"))!!
+        assertEquals(listOf(1, 0x0A81, 1, 0), listOf(written.access, written.lid, written.record, written.result))
+        // A read's, made up in the same shape: three bytes of a record.
+        val read = narrow.confirm(hex("15390000 0000f8f8 0600 0600 0400 8b1d 0e000000 0b000000 10e32e2a 7ce42e2a 01000e00 5a00 c003 0200 0300 0000" + "0300 01 00 0000 0000" + "010203"))!!
+        assertEquals(listOf(0x5A, 0x03C0, 2, 0), listOf(read.access, read.lid, read.record, read.result))
+        assertArrayEquals(hex("010203"), read.bytes)
+        // Parameters of the other build's size are not this one's.
+        assertNull(protocol.confirm(hex("15390000 0000f8f8 0700 0700 0400 501e 0e000000 0b000000 10e32e2a 7ce42e2a 01000e00 5a00 c003 0200 0300 0000" + "0300 01 00 0000 0000" + "010203")))
     }
 }

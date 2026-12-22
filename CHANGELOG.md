@@ -1,6 +1,34 @@
 # What's new in Efira for Android
 
-## v1.7-beta (1471) · 2026-12-21
+## v1.8-beta (1556) · 2026-12-22
+
+- Battery: on Pixel with root the modem helper no longer keeps a processor core busy — in the background the phone draws about a third of the power it did with 1.7.
+- Forcing with root: lock to 2G channels and to a 3G channel or cell; on Qualcomm also «Block this cell» for 2G and blocked LTE channels.
+- Forcing without root (Shizuku), Pixel: lock to up to six 2G channels; a 3G lock the phone doesn't hold is taken back.
+- Forcing is much faster: on Pixel bands in 1-1.5s and a template with a cell lock in 5-10 s instead of up to a minute and a half; on Qualcomm most locks apply almost at once.
+- Forcing: a network lock holds after a band change and a modem restart; a template that fails brings back what was set before.
+- Forcing, Pixel 6/6a: bands, network types, NR mode and locks work, for SIM 2 too. Pixel 7/8: the choice of NR SA bands takes effect.
+- Samsung without root (Shizuku): *#0011# starts by itself and follows the SIM on the page; speeds and power from its screen, and «VxLTE / VoNR Analysis» with the codec during a call.
+- Samsung (Qualcomm / root): codec, packets, loss, jitter and rate of a VoLTE call.
+- Qualcomm: Payload and Throughput of a call without the RTP header, right size of EVS-128.
+- Qualcomm, NR Dedicated Mode: PDCCH aggregation levels and DCI formats, DRX, SS-SINR and CSI-SINR per antenna.
+- Phones with Snapdragon 855 and a separate X50 modem: 5G next to LTE, live and in raw logs.
+- NSA CA Matrix DL instead of Dual Connectivity: every NR carrier with beam, CSI-RSRP, CSI-SINR, grants and modulation; switching between NSA and SA keeps you on the same matrix.
+- NR uplink: no more false second carrier when the network gave only one.
+- LTE Cell Configurations: DeltaF PUCCH from SIB2.
+- SA Sessions: without 5G NAS logs, sessions come from Android and RRC; the page says when the modem encrypts these logs.
+- Signalling search: short names (mib, sib1, tau, smc), PCI and channel (PCI 245, EARFCN 1300), words in any order; message fields by short names too (pci, tac, scs).
+- Signalling hints (LTE and 5G): measurement and idle thresholds, secondary carriers, SSB beams, lost cell, access barring, sessions not resumed, time until a retry.
+- Signalling hints (2G and 3G): events and thresholds, cell levels and load, reports during a call.
+- Signalling: position, speed and GNSS time in measurement reports as fields, not bytes.
+- Pixel: RACH with Msg3, Msg4 and PRACH settings, no false «OK»; signalling keeps the right time after a modem restart.
+- GPS spoofing: false satellite time counts as a sign of it.
+- «Hide in screenshots and recordings»: the covers no longer lie over menus, sheets and Settings.
+- MediaTek: the two SIMs no longer swap places on Dimensity 800U; NVRAM records are read on it.
+- Info: the transceiver is named on X105 (SDR885), every USIM service has a name, more Qualcomm carrier combinations are read.
+- Other fixes and improvements.
+
+## v1.7-beta (1483) · 2026-12-21
 
 - Modem logs: raw logs open in the app — .qmdl, .qmdl2, .qdss, .dlf, .sdmraw, .sdm, .muxz, .muxraw, .trp and field-test .log / .log.gz; add a .gpx for the track.
 - Modem logs: a .trp without the modem's own packets opens too, from the values its recorder decoded.

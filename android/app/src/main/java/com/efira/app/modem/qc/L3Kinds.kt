@@ -1,5 +1,7 @@
 package com.efira.app.modem.qc
 
+import com.efira.app.modem.SearchWords
+
 /** Signalling filter groups; only protocols the app decodes. */
 enum class L3Group(val title: String) {
     NAS("NAS"), GERAN("RRC GERAN"), UMTS("RRC UMTS"), CDMA("CDMA / 1xEV"),
@@ -49,23 +51,98 @@ object L3Kinds {
     }
 
     /**
-     * Whether every one of [words] (lower case) occurs in the message's protocol, channel, name, inner message, detail
-     * or hints ([facts]): "nr reconf" finds NR reconfigurations, "release" releases of either RAT.
+     * Whether every one of [words] occurs in the message's protocol, channel, name, inner message (either also by its
+     * [otherNames] or [written together][together]), detail, cell or hints ([facts]): "nr reconf" finds NR
+     * reconfigurations, "release" releases of either RAT, "mib" the MIB of every RAT, "pci 245" what came from that cell
+     * or names it.
      */
     fun matches(message: L3Message, words: List<String>, facts: String? = null): Boolean {
         if (words.isEmpty()) return true
-        val text = listOfNotNull(message.layer.label, message.channel, message.name, message.inside, message.detail, facts).joinToString(" ").lowercase()
-        return words.all { it in text }
+        val text = listOfNotNull(
+            message.layer.label, otherLabel(message.layer.label), message.channel, message.name, otherNames(message.name), message.inside, message.inside?.let(::otherNames),
+            message.detail, SearchWords.cell(message.pci, message.arfcn, umts = message.layer == L3Layer.UMTS_RRC), facts,
+        ).joinToString(" ").lowercase()
+        return words.all { SearchWords.holds(text, it) || together(message.name, it) || message.inside?.let { inside -> together(inside, it) } == true }
     }
 
-    /** Lower-case words of a search. */
-    fun words(query: String): List<String> = query.trim().lowercase().split(' ', '\t').filter { it.isNotEmpty() }
+    /** 3GPP's name, lower case, of a protocol with another [label] ([L3Layer.label]); empty for the rest. */
+    fun otherLabel(label: String): String = when (label) {
+        L3Layer.NR_MM.label -> "5gmm"
+        L3Layer.NR_SM.label -> "5gsm"
+        else -> ""
+    }
+
+    /**
+     * Short forms of the terms in message names, applied in this order: TR 21.905 (HO, LAU, RAU, SIB), TS 24.301 (ESR,
+     * TAU), 24.501 (NSSAA), 38.300 (MIB, SMC), 38.331 (IDC, SI). The number joins the short form: "SIB1", GERAN's "SI2quater".
+     */
+    private val SHORT = listOf(
+        "master information block" to "mib",
+        "(?:system information block type|sysinfotype) (?=\\d)" to "sib",
+        "system information type " to "si",
+        "system information(?! block)" to "si",
+        "tracking area update" to "tau",
+        "routing area update" to "rau",
+        "location updating" to "lau",
+        "security mode command" to "smc",
+        "extended service request" to "esr",
+        "network slice-specific authentication" to "nssaa",
+        "in-device coexistence" to "idc",
+        "handover" to "ho",
+        "downlink" to "dl",
+        "uplink" to "ul",
+    ).map { (full, short) -> Regex(full) to short }
+
+    /** The reverse for the blocks the logs name in short: NR's and UMTS's "MIB", "SIB1", "SysInfoType 1". */
+    private val FULL = listOf(
+        "\\bmib\\b" to "master information block",
+        "(?:\\bsib|sysinfotype )(?=\\d)" to "system information block type ",
+    ).map { (short, full) -> Regex(short) to full }
+
+    /** [otherNames] by name: a search asks for every message of the list, while the names are few. */
+    private val others = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * What else a message [name] is searched by, lower case: with 3GPP's short forms for its terms and with full ones for
+     * its short ones ("System Information Block Type 1-NB": "sib1-nb"; "MIB": "master information block"). Empty if neither.
+     */
+    fun otherNames(name: String): String = others.getOrPut(name) {
+        val text = name.lowercase()
+        listOf(SHORT, FULL).map { forms -> forms.fold(text) { now, (form, other) -> form.replace(now, other) } }.filter { it != text }.joinToString(" ")
+    }
+
+    /** [name] and its [otherNames] without spaces and hyphens from each of their words on, each after a bar. */
+    private val joined = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * Whether [word] begins a run of the words of a message [name] written together, as the specifications write them:
+     * "rrcreconfiguration", "securitymode". From five letters on: a shorter one joins words by chance ("sms" in "SM Status").
+     */
+    private fun together(name: String, word: String): Boolean {
+        if (' ' in word) return false
+        val run = word.filter { it.isLetterOrDigit() }
+        if (run.length < TOGETHER_MIN) return false
+        val runs = joined.getOrPut(name) {
+            listOf(name.lowercase(), otherNames(name)).joinToString("") { text ->
+                val parts = text.split(' ').map { part -> part.filter { it.isLetterOrDigit() } }.filter { it.isNotEmpty() }
+                parts.indices.joinToString("") { "|" + parts.drop(it).joinToString("") }
+            }
+        }
+        val at = runs.indexOf("|$run")
+        return at >= 0 && (!run.last().isDigit() || generateSequence(at) { from -> runs.indexOf("|$run", from + 1).takeIf { it >= 0 } }
+            .any { runs.getOrNull(it + run.length + 1)?.isDigit() != true })
+    }
+
+    private const val TOGETHER_MIN = 5
+
+    /** Words of a search ([SearchWords.of]). */
+    fun words(query: String): List<String> = SearchWords.of(query)
 
     /**
      * Kinds of [tree] with a word starting with each of [words] (lower case) in their group, protocol or channel and
-     * name, in the tree's order: "ue ca" finds the UE capability messages of every RAT, "lte ue ca" LTE's, "pcch" every
-     * paging. Word starts, unlike [matches], so that two letters already narrow it down: "ue" skips "Request". The layer
-     * labels [matches] searches by count too ("lte", "sip").
+     * name (its [otherNames] and written [together] too), in the tree's order: "ue ca" finds the UE capability messages of every RAT, "lte ue
+     * ca" LTE's, "pcch" every paging. Word starts, unlike [matches], so that two letters already narrow it down: "ue"
+     * skips "Request". The layer labels [matches] searches by count too ("lte", "sip").
      */
     fun find(tree: List<L3FilterGroup>, words: List<String>): List<L3Kind> {
         if (words.isEmpty()) return emptyList()
@@ -78,20 +155,13 @@ object L3Kinds {
                 else -> ""
             }
             group.subs.flatMap { sub ->
-                val where = "${group.group.title} $label ${sub.title} ".lowercase()
-                sub.kinds.filter { kind -> (where + kind.name.lowercase()).let { text -> words.all { startsWord(text, it) } } }
+                val where = "${group.group.title} $label ${sub.title} ${otherLabel(sub.title)} ".lowercase()
+                sub.kinds.filter { kind ->
+                    val text = where + kind.name.lowercase() + " " + otherNames(kind.name)
+                    words.all { SearchWords.holds(text, it, start = true) || together(kind.name, it) }
+                }
             }
         }
-    }
-
-    /** Whether [word] occurs in [text] at the start of a word: after a space, hyphen, bracket or the text's start. */
-    private fun startsWord(text: String, word: String): Boolean {
-        var at = text.indexOf(word)
-        while (at >= 0) {
-            if (at == 0 || !text[at - 1].isLetterOrDigit()) return true
-            at = text.indexOf(word, at + 1)
-        }
-        return false
     }
 
     /**

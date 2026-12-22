@@ -2,6 +2,7 @@ package com.efira.app.modem.asn1
 
 import com.efira.app.modem.ImsVoice
 import com.efira.app.modem.Rat
+import com.efira.app.modem.asn1.MessageCarriers.priority
 import com.efira.app.modem.bwpBlocks
 import com.efira.app.modem.singlePanelPorts
 import com.efira.app.modem.SipText
@@ -21,9 +22,10 @@ enum class FactTone { GOOD, BAD, WARN, PLAIN }
 enum class FactKind(val tone: FactTone) {
     // Cell broadcast.
     CELL(FactTone.PLAIN), SHARED_NETWORK(FactTone.PLAIN), CELL_BARRED(FactTone.BAD), SA_BARRED(FactTone.WARN), OPERATOR_ONLY(FactTone.WARN),
+    OPERATOR_ONLY_FOR(FactTone.WARN), ALSO_BANDS(FactTone.PLAIN), PRIVATE_NETWORK(FactTone.WARN), SATELLITE(FactTone.PLAIN),
     ICON_5G(FactTone.GOOD), ICON_5G_FOR(FactTone.GOOD),
     BARRING_DATA(FactTone.WARN), BARRING_SIGNALLING(FactTone.WARN), BARRING_VOICE(FactTone.WARN), BARRING_VIDEO(FactTone.WARN),
-    BARRING_EMERGENCY(FactTone.BAD), BARRING_ACCESS(FactTone.WARN),
+    BARRING_EMERGENCY(FactTone.BAD), BARRING_SMS(FactTone.WARN), BARRING_ACCESS(FactTone.WARN),
     LTE_CARRIERS(FactTone.PLAIN), NR_CARRIERS(FactTone.PLAIN), NR_SA(FactTone.GOOD), UMTS_CARRIERS(FactTone.PLAIN), GSM_CARRIERS(FactTone.PLAIN),
 
     // Connection establishment cause.
@@ -32,22 +34,25 @@ enum class FactKind(val tone: FactTone) {
     CAUSE_DELAY_TOLERANT(FactTone.PLAIN), CAUSE_AREA_UPDATE(FactTone.PLAIN),
 
     // Connection.
-    REJECTED(FactTone.BAD), REJECTED_WAIT(FactTone.BAD), DROP_HANDOVER(FactTone.BAD), DROP_RECONFIGURATION(FactTone.BAD), DROP(FactTone.BAD),
+    REJECTED(FactTone.BAD), REJECTED_WAIT(FactTone.BAD), DROP_HANDOVER(FactTone.BAD), DROP_RECONFIGURATION(FactTone.BAD), DROP(FactTone.BAD), LOST_CELL(FactTone.PLAIN),
     CIPHERING(FactTone.PLAIN), NO_CIPHERING(FactTone.BAD), NO_INTEGRITY(FactTone.BAD),
     REDIRECT(FactTone.WARN), PRIORITIES(FactTone.PLAIN), LOAD_BALANCING(FactTone.WARN), CSFB(FactTone.WARN), INACTIVE(FactTone.PLAIN), WAIT(FactTone.WARN),
     HANDOVER(FactTone.PLAIN), NR_CELL(FactTone.GOOD), NR_OFF(FactTone.WARN), CA(FactTone.GOOD), CA_RELEASED(FactTone.PLAIN),
     NR_CA(FactTone.GOOD), NR_CA_RELEASED(FactTone.PLAIN), LOOK_FOR_NR(FactTone.PLAIN),
     NR_LOST_SIGNAL(FactTone.BAD), NR_LOST_RACH(FactTone.BAD), NR_LOST_RLC(FactTone.BAD), NR_FAILED_SYNC(FactTone.BAD), NR_FAILED_CONFIG(FactTone.BAD),
-    NR_LOST(FactTone.BAD), LINK_LOST(FactTone.BAD),
+    NR_LOST(FactTone.BAD), LOST_LEVEL(FactTone.PLAIN), LINK_LOST(FactTone.BAD),
     REESTABLISHED(FactTone.GOOD), REESTABLISH_REJECTED(FactTone.BAD), SECURITY_FAILED(FactTone.BAD), EPS_FALLBACK(FactTone.WARN),
 
     // Measurements: configuration and reports.
     MEASURES(FactTone.PLAIN), MEASURES_OFF(FactTone.PLAIN), MEASURES_OFF_ANY(FactTone.PLAIN), GAPS_ON(FactTone.WARN), GAPS_ON_ANY(FactTone.WARN), GAPS_OFF(FactTone.PLAIN),
-    MEAS_A1(FactTone.PLAIN), MEAS_A2(FactTone.WARN), MEAS_A3(FactTone.PLAIN), MEAS_A4(FactTone.PLAIN), MEAS_A5(FactTone.PLAIN), MEAS_A6(FactTone.PLAIN),
-    MEAS_B1(FactTone.PLAIN), MEAS_B1_NR(FactTone.GOOD), MEAS_B2(FactTone.PLAIN), MEAS_IDENTITY(FactTone.PLAIN), MEAS_STRONGEST(FactTone.PLAIN),
-    MEAS(FactTone.PLAIN),
+    MEAS_A1(FactTone.PLAIN), MEAS_A2(FactTone.WARN), MEAS_A3(FactTone.PLAIN), MEAS_A4(FactTone.PLAIN), MEAS_A5(FactTone.PLAIN), MEAS_A5_ANY(FactTone.PLAIN), MEAS_A6(FactTone.PLAIN),
+    MEAS_B1(FactTone.PLAIN), MEAS_B1_NR(FactTone.GOOD), MEAS_B2(FactTone.PLAIN), MEAS_B2_ANY(FactTone.PLAIN), MEAS_IDENTITY(FactTone.PLAIN),
+    MEAS_STRONGEST(FactTone.PLAIN), MEAS_SERVING(FactTone.PLAIN), MEAS(FactTone.PLAIN),
+    MEAS_1A(FactTone.PLAIN), MEAS_1B(FactTone.PLAIN), MEAS_1C(FactTone.PLAIN), MEAS_1D(FactTone.PLAIN), MEAS_1E(FactTone.PLAIN), MEAS_1F(FactTone.PLAIN),
+    MEAS_3C(FactTone.PLAIN), SIGNAL_WEAK(FactTone.WARN), SIGNAL_BELOW(FactTone.WARN), SIGNAL_GOOD(FactTone.PLAIN), SIGNAL_ABOVE(FactTone.PLAIN),
+    TRAFFIC_ABOVE(FactTone.PLAIN), TRAFFIC_BELOW(FactTone.PLAIN), TRANSMIT_ABOVE(FactTone.PLAIN), TRANSMIT_BELOW(FactTone.PLAIN), TRANSMIT_FULL(FactTone.WARN),
     REPORT_DROP(FactTone.BAD), REPORT_HANDOVER_FAILED(FactTone.BAD), REPORT_RACH(FactTone.PLAIN), REPORT_RACH_CONTENTION(FactTone.WARN),
-    REPORT_CONNECT_FAILED(FactTone.BAD),
+    REPORT_CONNECT_FAILED(FactTone.BAD), REPORT_NEIGHBOUR(FactTone.PLAIN), REPORT_LOGGED(FactTone.PLAIN), REPORT_RACHES(FactTone.PLAIN),
 
     // Connection configuration.
     DRX_ON(FactTone.PLAIN), DRX_OFF(FactTone.PLAIN), UPLINK_NR(FactTone.PLAIN), UPLINK_LTE(FactTone.PLAIN), UPLINK_SPLIT(FactTone.PLAIN),
@@ -56,13 +61,16 @@ enum class FactKind(val tone: FactTone) {
     ENDC_ONLY_ASKED(FactTone.PLAIN), ENDC_OMITTED(FactTone.PLAIN), SEGMENTS_ALLOWED(FactTone.PLAIN), CAPS_SENT(FactTone.PLAIN),
     REPORT_ASKED_RACH(FactTone.PLAIN), REPORT_ASKED_DROP(FactTone.PLAIN), REPORT_ASKED_CONNECT(FactTone.PLAIN), REPORT_ASKED_LOGGED(FactTone.PLAIN),
     REPORT_ASKED_HISTORY(FactTone.WARN), REPORT_WAITING_DROP(FactTone.PLAIN), REPORT_WAITING_CONNECT(FactTone.PLAIN), REPORT_WAITING_LOGGED(FactTone.PLAIN),
-    LTE_LINK(FactTone.PLAIN), NR_LINK(FactTone.PLAIN), NR_RANK(FactTone.PLAIN), NR_DSS(FactTone.PLAIN), NR_SRS_SWITCHING(FactTone.PLAIN),
+    LTE_LINK(FactTone.PLAIN), NR_LINK(FactTone.PLAIN), SCELL_LINK(FactTone.PLAIN), NR_RANK(FactTone.PLAIN), NR_DSS(FactTone.PLAIN), NR_SRS_SWITCHING(FactTone.PLAIN),
     NR_BWPS(FactTone.PLAIN), NR_BWPS_FIRST(FactTone.PLAIN), TDD_PATTERN(FactTone.PLAIN), REFERENCE_POWER(FactTone.PLAIN), REDCAP(FactTone.PLAIN),
+    SSB_BEAMS(FactTone.PLAIN), NSA_ONLY(FactTone.WARN), NSA_ONLY_FOR(FactTone.WARN),
     OWN_PRIORITY(FactTone.PLAIN), PRIORITIES_FOR(FactTone.PLAIN),
-    CAMP_LEVEL(FactTone.PLAIN), CELL_UPLINK_POWER(FactTone.PLAIN), LTE_M(FactTone.PLAIN), HIGH_SPEED(FactTone.PLAIN), CLOSED_CELL(FactTone.WARN),
+    CAMP_LEVEL(FactTone.PLAIN), IDLE_SEARCH(FactTone.PLAIN), IDLE_LEAVE(FactTone.PLAIN), CELL_UPLINK_POWER(FactTone.PLAIN), LTE_M(FactTone.PLAIN), HIGH_SPEED(FactTone.PLAIN), CLOSED_CELL(FactTone.WARN),
+    GSM_ABOVE_LTE(FactTone.WARN), NO_NEIGHBOURS(FactTone.WARN),
 
     // 2G packet channel and radio; rarer connection events.
-    PACKET_CHANNEL(FactTone.PLAIN), UPLINK_CODING(FactTone.PLAIN), TIMING_ADVANCE(FactTone.PLAIN), EDGE(FactTone.GOOD), HANDOVER_FAILED(FactTone.BAD),
+    PACKET_CHANNEL(FactTone.PLAIN), UPLINK_CODING(FactTone.PLAIN), TIMING_ADVANCE(FactTone.PLAIN), TIMING_ADVANCE_NEAR(FactTone.PLAIN), EDGE(FactTone.GOOD),
+    GPRS_ONLY(FactTone.WARN), CELL_CHANNELS(FactTone.PLAIN), HANDOVER_FAILED(FactTone.BAD),
     ASSIGNMENT_FAILED(FactTone.BAD), DATA_SUSPENDED(FactTone.WARN), RECONFIGURATION_FAILED(FactTone.BAD), FAST_DORMANCY(FactTone.PLAIN),
     OVERHEATING(FactTone.WARN), POWER_SAVING(FactTone.PLAIN), RELEASE_ASKED(FactTone.PLAIN), COEXISTENCE(FactTone.WARN), COUNTER_CHECK(FactTone.PLAIN),
     RESUMED(FactTone.GOOD), LOGGED_MEASUREMENTS(FactTone.PLAIN), SYSTEM_INFO_ASKED(FactTone.PLAIN), CONDITIONAL_HANDOVER(FactTone.PLAIN),
@@ -70,41 +78,43 @@ enum class FactKind(val tone: FactTone) {
 
     // Paging.
     PAGED(FactTone.PLAIN), PAGED_CS(FactTone.WARN), PAGING_IMSI(FactTone.WARN), SYSTEM_INFO_CHANGES(FactTone.PLAIN), PUBLIC_WARNING(FactTone.WARN),
+    PUBLIC_WARNING_TEXT(FactTone.WARN), PUBLIC_WARNING_PART(FactTone.WARN),
 
     // NAS.
     VOLTE(FactTone.GOOD), NO_VOLTE(FactTone.WARN), NETWORK_NAME(FactTone.PLAIN), APN(FactTone.PLAIN), AMBR(FactTone.PLAIN),
-    VOICE_BEARER(FactTone.GOOD), VIDEO_BEARER(FactTone.GOOD), BEARER_QCI(FactTone.PLAIN),
+    VOICE_BEARER(FactTone.GOOD), VIDEO_BEARER(FactTone.GOOD), BEARER_QCI(FactTone.PLAIN), GUARANTEED(FactTone.PLAIN),
     CSFB_OUT(FactTone.WARN), CSFB_IN(FactTone.WARN), CSFB_EMERGENCY(FactTone.WARN), CS_CALL_IN(FactTone.WARN),
-    TAU_PERIODIC(FactTone.PLAIN), TAU_NEW_AREA(FactTone.PLAIN),
+    TAU_PERIODIC(FactTone.PLAIN), TAU_NEW_AREA(FactTone.PLAIN), CAPS_CHANGED(FactTone.PLAIN),
     PERIODIC_UPDATE(FactTone.PLAIN), PERIODIC_UPDATE_HOURS(FactTone.PLAIN), EMERGENCY_IMS(FactTone.PLAIN), NO_EMERGENCY_IMS(FactTone.WARN),
     EMERGENCY_IMS_LIMITED(FactTone.PLAIN), ECALL_IMS(FactTone.PLAIN),
     EMERGENCY_NUMBERS(FactTone.PLAIN), USAGE_VOICE(FactTone.PLAIN), USAGE_DATA(FactTone.PLAIN), VOICE_IMS_ONLY(FactTone.PLAIN),
     VOICE_IMS_PREFERRED(FactTone.PLAIN), VOICE_CS_PREFERRED(FactTone.PLAIN), VOICE_CS_ONLY(FactTone.PLAIN),
     USER_INTEGRITY(FactTone.GOOD), USER_NO_CIPHERING(FactTone.BAD),
     NR_OFFERED(FactTone.PLAIN), NR_NOT_OFFERED(FactTone.WARN), NSA_RESTRICTED(FactTone.WARN), UL_TX_SWITCH_ON(FactTone.PLAIN), UL_TX_SWITCH_ON_AS(FactTone.PLAIN),
-    LOCATION_ASKED(FactTone.WARN), TTI_BUNDLING(FactTone.WARN),
+    LOCATION_ASKED(FactTone.WARN), POSITION_SENT(FactTone.WARN), POSITION_SENT_AT(FactTone.WARN), POSITION_MEASURED(FactTone.WARN), GSM_REDIRECT_FORBIDDEN(FactTone.GOOD), TTI_BUNDLING(FactTone.WARN),
 
     // 5G NAS, 2G and 3G.
     REGISTRATION(FactTone.PLAIN), DEREGISTER(FactTone.PLAIN), DEREGISTERED_BY_NETWORK(FactTone.WARN), REJECTED_BECAUSE(FactTone.BAD),
     IMSI_ASKED(FactTone.WARN), SUCI_PLAIN(FactTone.WARN), AUTH_REJECTED(FactTone.BAD), VONR(FactTone.GOOD), NO_VONR(FactTone.WARN),
     SLICES(FactTone.PLAIN), DNN(FactTone.PLAIN), VOICE_FLOW(FactTone.GOOD), BEARER_5QI(FactTone.PLAIN),
-    CAUSE_REGISTRATION(FactTone.PLAIN), CAUSE_INTER_RAT(FactTone.PLAIN), CAUSE_REESTABLISH(FactTone.WARN), CAUSE_SS(FactTone.PLAIN),
-    RRC_STATE(FactTone.PLAIN), HSDPA(FactTone.GOOD), HSUPA(FactTone.GOOD), DC_HSDPA(FactTone.GOOD), SOFT_HANDOVER(FactTone.PLAIN),
+    CAUSE_REGISTRATION(FactTone.PLAIN), CAUSE_INTER_RAT(FactTone.PLAIN), FROM_LTE(FactTone.PLAIN), FROM_NR(FactTone.PLAIN), CAUSE_REESTABLISH(FactTone.WARN), CAUSE_SS(FactTone.PLAIN),
+    RRC_STATE(FactTone.PLAIN), UPLINK_NOISE(FactTone.PLAIN), HSPA_CELL(FactTone.GOOD), UMTS_LINK(FactTone.PLAIN), HSDPA(FactTone.GOOD), HSUPA(FactTone.GOOD), DC_HSDPA(FactTone.GOOD), SOFT_HANDOVER(FactTone.PLAIN),
     CS_BEARER(FactTone.GOOD), CELL_RESELECTION(FactTone.PLAIN), BACK_IN_SERVICE(FactTone.PLAIN), CONGESTION(FactTone.WARN),
     SMS_OUT(FactTone.PLAIN), SMS_IN(FactTone.PLAIN), SMS_FAILED(FactTone.BAD),
-    IMEI_ASKED(FactTone.PLAIN), IMSI_SENT(FactTone.WARN), SWITCH_OFF(FactTone.PLAIN), DEREGISTERED_BECAUSE(FactTone.WARN), REREGISTER(FactTone.WARN),
+    IMEI_ASKED(FactTone.PLAIN), IMSI_SENT(FactTone.WARN), IMSI_GIVEN(FactTone.WARN), IMEI_GIVEN(FactTone.PLAIN), SWITCH_OFF(FactTone.PLAIN), DEREGISTERED_BECAUSE(FactTone.WARN), REREGISTER(FactTone.WARN),
     AUTH_FAILED(FactTone.WARN), BEARER_RELEASED(FactTone.PLAIN), SESSION_RELEASED(FactTone.PLAIN), SESSION_CLOSING(FactTone.PLAIN),
     CS_REFUSED(FactTone.WARN), SMS_ONLY(FactTone.WARN), IPV4_ONLY(FactTone.PLAIN), IPV6_ONLY(FactTone.PLAIN), EQUIVALENT_NETWORKS(FactTone.PLAIN),
     NETWORK_TIME(FactTone.PLAIN), REREGISTER_ASKED(FactTone.WARN), SMS_OVER_NAS(FactTone.PLAIN), NO_N26(FactTone.PLAIN), SLICES_REJECTED(FactTone.WARN),
-    SESSION_REQUEST(FactTone.PLAIN), IMS_FLOW(FactTone.PLAIN), UE_POLICY(FactTone.PLAIN), SMS_ACK(FactTone.PLAIN),
+    SESSION_REQUEST(FactTone.PLAIN), SESSION_NOT_RESUMED(FactTone.BAD), SESSION_NOT_RESUMED_BECAUSE(FactTone.BAD),
+    RETRY_SECONDS(FactTone.WARN), RETRY(FactTone.WARN), RETRY_HOURS(FactTone.WARN), RETRY_OFF(FactTone.BAD), IMS_FLOW(FactTone.PLAIN), UE_POLICY(FactTone.PLAIN), SMS_ACK(FactTone.PLAIN),
     IMS_BEARER(FactTone.PLAIN), SMS_TO(FactTone.PLAIN), SMS_FROM(FactTone.PLAIN), SMS_REPORT(FactTone.PLAIN),
 
     // IMS.
     CALL_OUT(FactTone.PLAIN), CALL_IN(FactTone.PLAIN), CALL_OUT_ANY(FactTone.PLAIN), CALL_IN_ANY(FactTone.PLAIN), CALL_UPDATE(FactTone.PLAIN),
-    RINGING(FactTone.PLAIN), ANSWERED(FactTone.GOOD), CALL_END(FactTone.PLAIN), CALL_END_REASON(FactTone.PLAIN), CALL_CANCEL(FactTone.WARN),
+    RINGING(FactTone.PLAIN), ANSWERED(FactTone.GOOD), CALL_END(FactTone.PLAIN), CALL_END_REASON(FactTone.PLAIN), CALL_CANCEL(FactTone.WARN), CALL_CANCEL_REASON(FactTone.WARN), CALLER_NAME(FactTone.PLAIN),
     BUSY(FactTone.BAD), UNAVAILABLE(FactTone.BAD), CANCELLED(FactTone.WARN), DECLINED(FactTone.BAD), CALL_FAILED(FactTone.BAD),
     CODEC_HD(FactTone.GOOD), CODEC(FactTone.PLAIN),
-    IMS_REGISTER(FactTone.PLAIN), IMS_DEREGISTER(FactTone.WARN), IMS_REGISTERED(FactTone.GOOD), IMS_SIGNED_OUT(FactTone.WARN), IMS_FAILED(FactTone.BAD),
+    IMS_REGISTER(FactTone.PLAIN), IMS_DEREGISTER(FactTone.WARN), IMS_REGISTERED(FactTone.GOOD), IMS_REGISTERED_ANY(FactTone.GOOD), IMS_SIGNED_OUT(FactTone.WARN), IMS_FAILED(FactTone.BAD),
     VIA_NR(FactTone.GOOD), VIA_LTE(FactTone.PLAIN), VIA_WIFI(FactTone.PLAIN), SMS_IMS(FactTone.PLAIN),
     IMS_UNENCRYPTED(FactTone.WARN), IMS_ENCRYPTED(FactTone.PLAIN), IMS_CHALLENGE(FactTone.PLAIN), IMS_ENDED(FactTone.BAD), IMS_SUBSCRIBE(FactTone.PLAIN),
     VIDEO_CALL(FactTone.PLAIN), CALL_HOLD(FactTone.PLAIN), CALL_FORWARDED(FactTone.PLAIN), CALL_FORWARDING(FactTone.PLAIN), CALL_PROGRESS(FactTone.PLAIN),
@@ -162,14 +172,14 @@ private const val NAS = "NAS"
 /** The carrier of a measurement object; [channel] −1 where its cells are not known by it. */
 private class Carrier(val label: String, val nr: Boolean, val channel: Int = -1)
 
-/** A cell in a measurement report: how the fact writes it, and what it was measured as. */
-private class Neighbour(val text: String, val rat: Rat, val code: String?, val level: Int? = null, val channel: Int? = null)
+/** A cell in a measurement report: how the fact names it, what it was measured as, and its values. */
+private class Neighbour(val name: String, val rat: Rat, val code: String?, val reading: Reading = Reading(null), val channel: Int? = null) {
+    /** "PCI 245 −95 dBm", with the value an event on [measured] compares. */
+    fun text(measured: Measured): String = listOfNotNull(name.ifEmpty { null }, reading.text(measured)).joinToString(" ")
+}
 
 /** The NR cell of a sync: how the fact writes it, and the cell itself where the sync names it. */
 private class SyncedCell(val text: String, val cell: NamedCell?)
-
-/** What a report configuration reports: an event ("A3"), a neighbour's CGI, or neither (periodic strongest cells). */
-private class Trigger(val event: String?, val identity: Boolean)
 
 /** A SIM's measurement configuration on one RAT, as accumulated from its reconfigurations. */
 private class Measurements {
@@ -212,6 +222,25 @@ class MessageFacts {
      */
     private val nrOwnBands = HashMap<Int, String>()
 
+    /**
+     * The minimum level and quality of the last cells' SIB1 (Qrxlevmin and Qqualmin; dBm, dB), by SIM, RAT, channel and
+     * PCI: SIB3 and SIB2 give idle-mode thresholds relative to them.
+     */
+    private val minimums = object : LinkedHashMap<String, Pair<Int, Int?>>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Int, Int?>>?): Boolean = size > 32
+    }
+
+    /** The last cells' own reselection priorities from SIB3, by the same key. */
+    private val priorities = object : LinkedHashMap<String, Double>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Double>?): Boolean = size > 32
+    }
+
+    /** Per SIM: the last LTE cell to name itself. Logs that give no channel and PCI have one key for all cells. */
+    private val lteCell = HashMap<Int, Long>()
+
+    private val warnings = PublicWarnings()
+    private val umtsMeasurements = UmtsMeasurements(::lteLabel)
+
     /** Per SIM: measurement configuration on LTE and NR (SA, or the NSA leg). */
     private val lteMeasurements = HashMap<Int, Measurements>()
     private val nrMeasurements = HashMap<Int, Measurements>()
@@ -228,6 +257,15 @@ class MessageFacts {
 
     /** Per SIM: the phone's latest 2G/3G temporary identities (TMSI, P-TMSI; hex), to recognise its pagings. */
     private val gsmIdentities = HashMap<Int, LinkedHashSet<String>>()
+
+    /**
+     * Per SIM: the last cells its connections' messages were logged on, the newest last. A drop names the lost one by its
+     * PCI alone; after a failed handover that is the cell before the target, which the last message is logged on already.
+     */
+    private val connected = HashMap<Int, ArrayDeque<NamedCell>>()
+
+    /** Per SIM: the stored reports the phone has announced on this connection; it repeats them with every answer. */
+    private val announced = HashMap<Int, HashSet<FactKind>>()
 
     /** SIM and channel of the current message, for helpers that don't take them as parameters. */
     private var nowSim = 0
@@ -270,6 +308,8 @@ class MessageFacts {
                 "RRC Resume" -> out += MessageFact(FactKind.RESUMED)
                 "Logged Measurement Configuration" -> out += MessageFact(FactKind.LOGGED_MEASUREMENTS)
                 "RRC System Info Request" -> out += MessageFact(FactKind.SYSTEM_INFO_ASKED)
+                // Where a satellite is, for its cells alone.
+                "SIB19" -> out += MessageFact(FactKind.SATELLITE)
                 else -> if (message.name in NR_RRC) decode(message)?.let { nrRrc(message, it, out) }
             }
             L3Layer.LTE_EMM, L3Layer.LTE_ESM -> when (message.name) {
@@ -278,13 +318,23 @@ class MessageFacts {
                 else -> if (message.name in LTE_NAS) decode(message)?.let { lteNas(message.name, it, message.uplink, out) }
             }
             L3Layer.SIP -> sip(message, out)
+            // Positioning (LPP, SUPL): the network's request by name, the phone's answer by its fields.
+            L3Layer.LPP -> when (message.name) {
+                "Request Location Information" -> out += MessageFact(FactKind.LOCATION_ASKED)
+                "Provide Location Information" -> decode(message)?.let { positioning(it, out) }
+            }
+            L3Layer.ULP -> when (message.name) {
+                "SUPL INIT" -> out += MessageFact(FactKind.LOCATION_ASKED)
+                "SUPL POS" -> decode(message)?.let { positioning(it, out) }
+                "SUPL POS INIT", "SUPL START", "SUPL REPORT", "SUPL TRIGGERED START", "SUPL END" -> if (message.uplink == true) decode(message)?.let { suplPosition(it, out) }
+            }
             L3Layer.NR_MM, L3Layer.NR_SM -> decode(message)?.let { nrNas(it, message.sim, out) }
             L3Layer.GSM_RR -> when (message.name) {
                 "GPRS Suspension Request" -> out += MessageFact(FactKind.DATA_SUSPENDED)
                 else -> if (message.name in GSM_RR) decode(message)?.let { gsmRr(message.name, it, out) }
             }
-            L3Layer.GSM_RMAC -> if (message.name in GSM_RMAC) decode(message)?.let { rlcMac(message, it, out) }
-            L3Layer.GMM, L3Layer.GSM_SM, L3Layer.GSM_MM, L3Layer.GSM_CC, L3Layer.SMS ->
+            L3Layer.GSM_RMAC -> if (message.name in GSM_RMAC || message.joined.isNotEmpty()) decode(message)?.let { rlcMac(message, it, out) }
+            L3Layer.GMM, L3Layer.GSM_SM, L3Layer.GSM_MM, L3Layer.GSM_CC, L3Layer.SMS, L3Layer.SS ->
                 if (message.name in GSM_NAS) decode(message)?.let { gsmNas(message.name, it, message.uplink, out) }
             L3Layer.UMTS_RRC -> when (message.name) {
                 "Security Mode Failure" -> out += MessageFact(FactKind.SECURITY_FAILED)
@@ -292,6 +342,13 @@ class MessageFacts {
                 else -> if (message.name in UMTS_RRC) decode(message)?.let { umtsRrc(message.name, it, message.uplink, out) }
             }
             else -> Unit
+        }
+        if (message.pci != null && message.arfcn != null && message.channel?.endsWith("L-DCCH") == true && (message.layer == L3Layer.LTE_RRC || message.layer == L3Layer.NR_RRC)) {
+            val rat = if (message.layer == L3Layer.LTE_RRC) Rat.LTE else Rat.NR
+            val cells = connected.getOrPut(message.sim) { ArrayDeque() }
+            val last = cells.lastOrNull()
+            if (last == null || last.code != message.pci || last.channel != message.arfcn || last.rat != rat) cells += NamedCell(rat, message.arfcn, message.pci)
+            if (cells.size > 4) cells.removeFirst()
         }
         return out.distinct()
     }
@@ -305,11 +362,20 @@ class MessageFacts {
                 tree.find("sib2")?.let { lteSib2(message, it, out) }
                 // SIB3: this carrier's reselection priority.
                 tree.find("sib3")?.let { sib3 ->
-                    val whole = sib3.child("cellReselectionServingFreqInfo")?.child("cellReselectionPriority")?.value?.toIntOrNull() ?: return@let
-                    val tenths = sib3.find("cellReselectionSubPriority-r13")?.value?.removePrefix("oDot")?.toIntOrNull() ?: 0
-                    out += MessageFact(FactKind.OWN_PRIORITY, if (tenths == 0) whole.toString() else "$whole.$tenths")
+                    val serving = sib3.child("cellReselectionServingFreqInfo") ?: return@let
+                    priority(serving, "cellReselectionPriority", sib3.find("cellReselectionServingFreqInfo-v1310"))?.let {
+                        priorities[cellKey(message)] = it
+                        out += MessageFact(FactKind.OWN_PRIORITY, MessageCarriers.number(it))
+                    }
+                    // Rel-9's values, for level and quality, replace the plain one where given.
+                    val search = sib3.find("s-NonIntraSearch-v920")
+                    idleLevels(
+                        message, search?.number("s-NonIntraSearchP-r9") ?: serving.number("s-NonIntraSearch"), search?.number("s-NonIntraSearchQ-r9"),
+                        serving.number("threshServingLow"), sib3.find("threshServingLowQ-r9")?.value?.toIntOrNull(), out,
+                    )
                 }
                 broadcastCarriers(message, tree, out)
+                warned(message, tree.find("sib10"), tree.find("sib11") ?: tree.find("sib12-v920"), out)
             }
             // Carrier bandwidth: from the message, or from Qualcomm's own MIB log.
             "Master Information Block" -> {
@@ -333,15 +399,23 @@ class MessageFacts {
                 }
                 tree.find("establishmentCause")?.value?.let { cause(it, out) }
             }
-            "Measurement Report" -> tree.find("measResults")?.let { lteReport(message, it, out) }
+            "Measurement Report" -> tree.find("measResults")?.let {
+                lteReport(message, it, out)
+                position(it.child("locationInfo-r10"), out)
+            }
             // The NSA leg's NR measurement report, carried over LTE.
             "UL Information Transfer MRDC" -> tree.find("ul-DCCH-MessageNR-r15")?.find("measResults")?.let { nrReport(message.sim, it, out) }
-            "UE Information Response" -> lteInformation(tree, out)
+            "UE Information Response" -> {
+                announced.remove(message.sim)
+                lteInformation(tree, out)
+                position(tree, out)
+            }
             "Paging" -> ltePaging(message.sim, tree, out)
             "UE Capability Enquiry" -> capabilityAsked(tree, out)
             "UE Capability Information" -> capabilitySent(tree, out)
             "UE Information Request" -> informationAsked(tree, out)
-            "RRC Connection Setup Complete", "RRC Connection Reconfiguration Complete", "RRC Connection Reestablishment Complete", "RRC Connection Resume Complete" -> kept(tree, out)
+            "RRC Connection Setup Complete", "RRC Connection Reconfiguration Complete", "RRC Connection Reestablishment Complete", "RRC Connection Resume Complete" ->
+                kept(tree, message.name == "RRC Connection Setup Complete", out)
             "RRC Connection Resume Request" -> (tree.find("resumeCause") ?: tree.find("resumeCause-r13") ?: tree.find("resumeCause-r15"))?.value?.let { cause(it, out) }
             "RRC Connection Reject" -> {
                 val wait = tree.find("extendedWaitTime-r10")?.value ?: tree.find("waitTime")?.value
@@ -350,7 +424,7 @@ class MessageFacts {
             }
             "UE Assistance Information" -> assistance(tree, out)
             "Failure Information" -> (tree.find("failureType-r15") ?: tree.find("failureType-r16"))?.value?.let { out += MessageFact(FactKind.LINK_LOST, failureToken(it)) }
-            "RRC Connection Reestablishment Request" -> tree.find("reestablishmentCause")?.value?.let { drop(it, out) }
+            "RRC Connection Reestablishment Request" -> drop(message.sim, tree, Rat.LTE, out)
             "Security Mode Command" -> security(RRC, tree.find("cipheringAlgorithm")?.value, tree.find("integrityProtAlgorithm")?.value, out)
             "RRC Connection Release" -> lteRelease(tree, out)
             "RRC Connection Reconfiguration" -> lteReconfiguration(message, tree, out)
@@ -360,7 +434,10 @@ class MessageFacts {
                     ?: tree.find("cellChangeOrder")?.child("targetRAT-Type")?.children?.firstOrNull()?.name
                 ratName(target)?.let { out += MessageFact(FactKind.HANDOVER, it) }
             }
-            "SCG Failure Information NR" -> (tree.find("failureType-r15") ?: tree.find("failureType-v1610"))?.value?.let { scgFailure(it, out) }
+            "SCG Failure Information NR" -> {
+                (tree.find("failureType-r15") ?: tree.find("failureType-v1610"))?.value?.let { scgFailure(it, out) }
+                lostLevel(tree, out)
+            }
         }
     }
 
@@ -369,7 +446,8 @@ class MessageFacts {
         val entries = access.child("plmn-IdentityList")?.children.orEmpty()
         val networks = plmnList(entries.mapNotNull { it.child("plmn-Identity") })
         plmns[message.sim] = networks
-        val band = (sib1.find("freqBandIndicator-v9e0") ?: sib1.child("freqBandIndicator"))?.value?.toIntOrNull()
+        // 64 stands for a band past it, in a later field; that field's name is also in the list of further bands.
+        val band = sib1.number("freqBandIndicator").let { if (it == 64) sib1.find("freqBandIndicator-v9e0")?.value?.toIntOrNull() else it }
         val identity = access.child("cellIdentity")?.value?.let(ReadableTree::bits)?.takeIf { it.second == 28 }?.first
         val tac = access.child("trackingAreaCode")?.value?.let(ReadableTree::bits)?.first
         cell(
@@ -378,14 +456,40 @@ class MessageFacts {
         )
         if (networks.size > 1) out += MessageFact(FactKind.SHARED_NETWORK, networks.joinToString(", "))
         if (access.child("cellBarred")?.value == "barred") out += MessageFact(FactKind.CELL_BARRED)
-        if (entries.any { it.child("cellReservedForOperatorUse")?.value == "reserved" }) out += MessageFact(FactKind.OPERATOR_ONLY)
+        operatorOnly(entries.map { it.child("cellReservedForOperatorUse")?.value to listOfNotNull(it.child("plmn-Identity")) }, networks, out)
+        // Further bands the same carrier belongs to, for phones without the first.
+        val further = sib1.find("multiBandInfoList")?.children.orEmpty().mapIndexedNotNull { index, item -> sib1.entry("multiBandInfoList-v9e0", index)?.number("freqBandIndicator-v9e0") ?: item.value?.toIntOrNull() }
+        alsoBands(further.filter { it != 64 }, band, "B", out)
+        if (sib1.find("cellBarred-NTN-r17") != null) out += MessageFact(FactKind.SATELLITE)
         // Closed subscriber group: a home or enterprise cell.
         if (access.child("csg-Indication")?.value == "true") out += MessageFact(FactKind.CLOSED_CELL)
-        camping(sib1.child("cellSelectionInfo")?.child("q-RxLevMin")?.value, sib1.child("p-Max")?.value, out)
+        if (identity != null && lteCell.put(message.sim, identity) != identity && message.pci == null) priorities.remove(cellKey(message))
+        val minimum = sib1.child("cellSelectionInfo")?.number("q-RxLevMin")
+        minimum?.let { minimums[cellKey(message)] = it * 2 to sib1.find("q-QualMin-r9")?.value?.toIntOrNull() }
+        camping(minimum, sib1.child("p-Max")?.value, out)
+        // Reselection to any other cell needs SIB3, 4 or 5; a cell that schedules none keeps the phone to itself.
+        val scheduled = sib1.child("schedulingInfoList")?.children?.flatMap { it.child("sib-MappingInfo")?.children.orEmpty() }?.mapNotNull { it.value }
+        if (scheduled != null && scheduled.none { it == "sibType3" || it == "sibType4" || it == "sibType5" }) out += MessageFact(FactKind.NO_NEIGHBOURS)
         // LTE TDD: the frame's ten subframes per configuration number (36.211 table 4.2-2).
         sib1.child("tdd-Config")?.child("subframeAssignment")?.value?.removePrefix("sa")?.toIntOrNull()?.let { LTE_TDD.getOrNull(it) }
             ?.let { out += MessageFact(FactKind.TDD_PATTERN, it) }
         imsEmergency(sib1, "ims-EmergencySupport-r9", "eCallOverIMS-Support-r14", out)
+    }
+
+    private fun alsoBands(listed: List<Int>, own: Int?, prefix: String, out: MutableList<MessageFact>) {
+        listed.distinct().filter { it != own }.takeIf { it.isNotEmpty() }?.let { bands -> out += MessageFact(FactKind.ALSO_BANDS, bands.joinToString("/") { prefix + it }) }
+    }
+
+    /** Networks for whose own staff alone the cell is (cellReservedForOperatorUse, set per network), named unless they are all of the cell's. */
+    private fun operatorOnly(entries: List<Pair<String?, List<AsnNode>>>, networks: List<String>, out: MutableList<MessageFact>) {
+        // An omitted MCC repeats the previous entry's, so the networks are read in order.
+        var mcc: AsnNode? = null
+        val reserved = LinkedHashSet<String>()
+        for ((use, identities) in entries) for (identity in identities) {
+            mcc = identity.child("mcc") ?: mcc
+            if (use == "reserved") reserved += "${digits(mcc)}-${digits(identity.child("mnc"))}"
+        }
+        if (reserved.isNotEmpty()) out += if (reserved.containsAll(networks)) MessageFact(FactKind.OPERATOR_ONLY) else MessageFact(FactKind.OPERATOR_ONLY_FOR, reserved.joinToString(", "))
     }
 
     /**
@@ -401,10 +505,25 @@ class MessageFacts {
      * Camping requirements: minimum receive level (q-RxLevMin, 2 dBm steps) and maximum transmit power (p-Max); 26 dBm
      * lets a power class 2 phone use its extra 3 dB.
      */
-    private fun camping(level: String?, power: String?, out: MutableList<MessageFact>) {
-        level?.toIntOrNull()?.let { out += MessageFact(FactKind.CAMP_LEVEL, (it * 2).toString().replace('-', '−')) }
+    private fun camping(level: Int?, power: String?, out: MutableList<MessageFact>) {
+        level?.let { out += MessageFact(FactKind.CAMP_LEVEL, (it * 2).toString().replace('-', '−')) }
         power?.toIntOrNull()?.let { out += MessageFact(FactKind.CELL_UPLINK_POWER, it.toString().replace('-', '−')) }
     }
+
+    /**
+     * Where an idle phone starts to look at other carriers of its own or a lower priority, and where it leaves for one of
+     * a lower priority (36.304 and 38.304 5.2.4.2, 5.2.4.5). Thresholds are above the minimum of the cell's SIB1: 2 dB
+     * steps for the level, 1 dB for the quality, which alone decides the second where given. Higher priorities are looked
+     * at at any level.
+     */
+    private fun idleLevels(message: L3Message, search: Int?, searchQuality: Int?, leave: Int?, leaveQuality: Int?, out: MutableList<MessageFact>) {
+        val (level, quality) = minimums[cellKey(message)] ?: return
+        fun quality(above: Int?): String? = if (above != null && quality != null) decibels((quality + above) * 2) else null
+        listOfNotNull(search?.let { dbm(level + it * 2) }, quality(searchQuality)).takeIf { it.isNotEmpty() }?.let { out += MessageFact(FactKind.IDLE_SEARCH, it.joinToString(" / ")) }
+        (quality(leaveQuality) ?: leave?.let { dbm(level + it * 2) })?.let { out += MessageFact(FactKind.IDLE_LEAVE, it) }
+    }
+
+    private fun cellKey(message: L3Message): String = "${message.sim} ${message.layer} ${message.arfcn} ${message.pci}"
 
     private fun lteSib2(message: L3Message, sib2: AsnNode, out: MutableList<MessageFact>) {
         // Reference signal power; path loss is this minus RSRP.
@@ -430,6 +549,12 @@ class MessageFacts {
         }
         sib2.find("ssac-BarringForMMTEL-Voice-r9")?.let { out += MessageFact(FactKind.BARRING_VOICE, pass(it, "ac-BarringFactor")) }
         sib2.find("ssac-BarringForMMTEL-Video-r9")?.let { out += MessageFact(FactKind.BARRING_VIDEO, pass(it, "ac-BarringFactor")) }
+        // Networks of a shared cell with limits of their own (Rel-12).
+        sib2.find("ac-BarringPerPLMN-List-r12")?.children?.forEach { entry ->
+            val index = entry.number("plmn-IdentityIndex-r12") ?: return@forEach
+            val network = plmns[message.sim]?.getOrNull(index - 1) ?: "PLMN $index"
+            for ((field, kind) in OWN_BARRING) entry.find(field)?.let { out += MessageFact(kind, "$network · ${pass(it, "ac-BarringFactor")}") }
+        }
     }
 
     /** Other carriers listed in the broadcast for reselection, highest priority first. */
@@ -445,11 +570,23 @@ class MessageFacts {
             out += MessageFact(FactKind.UMTS_CARRIERS, ordered(list.map { carrierLabel(it) to it.priority }))
         }
         tree.find("sib7")?.find("carrierFreqsInfoList")?.children?.takeIf { it.isNotEmpty() }?.let { list ->
-            out += MessageFact(FactKind.GSM_CARRIERS, ordered(list.map { item ->
+            val groups = list.map { item ->
                 val freqs = item.child("carrierFreqs")
                 gsmLabel(freqs?.child("startingARFCN")?.value?.toIntOrNull(), freqs?.child("bandIndicator")?.value) to
                     item.find("cellReselectionPriority")?.value?.toDoubleOrNull()
-            }))
+            }
+            out += MessageFact(FactKind.GSM_CARRIERS, ordered(groups))
+            // A phone would leave good LTE for any 2G it hears: no network does so, a cell that wants it on 2G might.
+            val own = priorities[cellKey(message)]
+            if (own != null && groups.any { (_, rank) -> rank != null && rank > own }) out += MessageFact(FactKind.GSM_ABOVE_LTE)
+        }
+    }
+
+    /** A public warning in the broadcast: [primary], the short notification of its kind, or [segment], a part of its text. */
+    private fun warned(message: L3Message, primary: AsnNode?, segment: AsnNode?, out: MutableList<MessageFact>) {
+        primary?.child("warningType")?.value?.let(PublicWarnings::primary)?.let { out += MessageFact(FactKind.PUBLIC_WARNING, it) }
+        segment?.let { warnings.on(message.sim, it) }?.let { part ->
+            out += part.text?.let { MessageFact(FactKind.PUBLIC_WARNING_TEXT, part.kind, it) } ?: MessageFact(FactKind.PUBLIC_WARNING_PART, part.kind, part.number.toString())
         }
     }
 
@@ -459,7 +596,8 @@ class MessageFacts {
             "loadBalancingTAUrequired" -> out += MessageFact(FactKind.LOAD_BALANCING)
             "cs-FallbackHighPriority-v1020" -> out += MessageFact(FactKind.CSFB)
         }
-        tree.find("redirectedCarrierInfo")?.children?.firstOrNull()?.let { choice ->
+        // EARFCNs past 65535 have fields of their own here: another redirection, and lists beside the priorities'.
+        (tree.find("redirectedCarrierInfo") ?: tree.find("redirectedCarrierInfo-v9e0"))?.children?.firstOrNull()?.let { choice ->
             val target = when (choice.name) {
                 "eutra", "eutra-v9e0" -> choice.value?.toIntOrNull()?.let { lteCarrier(it) }
                 "utra-FDD" -> choice.value?.toIntOrNull()?.let { "3G ${wcdmaBandForUarfcn(it)?.let { band -> "B$band · " } ?: ""}$it" }
@@ -472,9 +610,13 @@ class MessageFacts {
         }
         val priorities = ArrayList<Pair<String, Double?>>()
         tree.find("idleModeMobilityControlInfo")?.let { idle ->
-            idle.child("freqPriorityListEUTRA")?.children?.forEach { item ->
-                val channel = item.child("carrierFreq")?.value?.toIntOrNull() ?: return@forEach
-                priorities += lteLabel(channel) to priority(item, "cellReselectionPriority")
+            idle.child("freqPriorityListEUTRA")?.children?.forEachIndexed { index, item ->
+                val channel = (tree.entry("freqPriorityListEUTRA-v9e0", index)?.child("carrierFreq-v9e0") ?: item.child("carrierFreq"))?.value?.toIntOrNull() ?: return@forEachIndexed
+                priorities += lteLabel(channel) to priority(item, "cellReselectionPriority", tree.entry("freqPriorityListEUTRA-v1310", index))
+            }
+            tree.find("freqPriorityListExtEUTRA-r12")?.children?.forEachIndexed { index, item ->
+                val channel = item.child("carrierFreq-r12")?.value?.toIntOrNull() ?: return@forEachIndexed
+                priorities += lteLabel(channel) to priority(item, "cellReselectionPriority-r12", tree.entry("freqPriorityListExtEUTRA-v1310", index))
             }
             idle.child("freqPriorityListUTRA-FDD")?.children?.forEach { item ->
                 val channel = item.child("carrierFreq")?.value?.toIntOrNull() ?: return@forEach
@@ -519,13 +661,14 @@ class MessageFacts {
             }
             else -> {
                 nr.find("reconfigurationWithSync")?.let {
-                    out += nrSync(FactKind.NR_CELL, it, message.sim)
+                    nrSync(FactKind.NR_CELL, it, message.sim, out)
                     pattern(message.sim, it, out)
                 }
-                link(nr = true, nr.find("spCellConfigDedicated"), out)
+                link(FactKind.NR_LINK, nrSettings(nr.find("spCellConfigDedicated")), out)
             }
         }
-        link(nr = false, own?.child("radioResourceConfigDedicated")?.child("physicalConfigDedicated"), out)
+        val physical = own?.child("radioResourceConfigDedicated")?.child("physicalConfigDedicated")
+        link(FactKind.LTE_LINK, lteSettings(physical, tree.find("antennaInfoDedicatedPCell-v10i0"), primary = true), out)
         // Uplink path of a split bearer between LTE and NR, and each leg's power limit.
         (tree.find("nr-RadioBearerConfig1-r15") ?: tree.find("nr-RadioBearerConfig2-r15"))?.let { uplinkPath(tree, out) }
         userPlane(tree.find("nr-RadioBearerConfig1-r15"), out)
@@ -541,7 +684,8 @@ class MessageFacts {
         val released = (tree.find("sCellToReleaseList-r10")?.children.orEmpty() + tree.find("sCellToReleaseListExt-r13")?.children.orEmpty())
             .map { item -> item.value?.toIntOrNull()?.let { index -> cells.remove(index) } }
         val addedCells = ArrayList<NamedCell>()
-        val added = (tree.find("sCellToAddModList-r10")?.children.orEmpty() + tree.find("sCellToAddModListExt-r13")?.children.orEmpty()).mapNotNull { item ->
+        val changed = tree.find("sCellToAddModList-r10")?.children.orEmpty() + tree.find("sCellToAddModListExt-r13")?.children.orEmpty()
+        val added = changed.mapNotNull { item ->
             val identity = item.child("cellIdentification-r10") ?: item.child("cellIdentification-r13") ?: return@mapNotNull null
             val channel = (item.find("dl-CarrierFreq-v1090") ?: identity.child("dl-CarrierFreq-r10") ?: identity.child("dl-CarrierFreq-r13"))?.value?.toIntOrNull()
             addedCells += cellAt(Rat.LTE, channel, (identity.child("physCellId-r10") ?: identity.child("physCellId-r13"))?.value)
@@ -556,44 +700,76 @@ class MessageFacts {
             "+" + label + if (more.isEmpty()) "" else " (${more.joinToString(", ")})"
         }
         aggregation(FactKind.CA, FactKind.CA_RELEASED, added, released, addedCells, out)
+        // An entry without the cell's identity changes one added earlier. An added cell's four layers are in its CA text.
+        secondaryLinks(
+            changed.map { item ->
+                val index = item.number("sCellIndex-r10") ?: item.number("sCellIndex-r13")
+                val dedicated = (item.child("radioResourceConfigDedicatedSCell-r10") ?: item.child("radioResourceConfigDedicatedSCell-r13"))
+                    ?.let { it.child("physicalConfigDedicatedSCell-r10") ?: it.child("physicalConfigDedicatedSCell-r13") }
+                val known = item.child("cellIdentification-r10") == null && item.child("cellIdentification-r13") == null
+                (cells[index] ?: "SCell ${index ?: "?"}") to lteSettings(dedicated, item.child("antennaInfoDedicatedSCell-v10i0").takeIf { known }, primary = false)
+            },
+            out,
+        )
         nr?.let { nrAggregation(it, message.sim, out) }
         nr?.takeIf { it.child("release") == null }?.let { nrServing(it, message.sim, out) }
-        // B1 on NR: the network is looking for a 5G cell to add.
-        val reports = tree.find("reportConfigToAddModList")
-        if (reports?.find("eventB1-NR-r15") != null) {
-            val bands = MessageCarriers.all(message, tree).filter { it.rat == Rat.NR }.map { carrierLabel(it) }.distinct()
-            // The B1 threshold if all configurations agree (38.133: value − 156 dBm).
-            val levels = reports.children.mapNotNull { it.find("b1-ThresholdNR-r15")?.child("nr-RSRP-r15")?.value?.toIntOrNull() }.distinct()
-            val from = levels.singleOrNull()?.takeIf { it > 0 }?.let { " ≥ ${it - 156} dBm".replace('-', '−') }.orEmpty()
-            out += MessageFact(FactKind.LOOK_FOR_NR, bands.ifEmpty { listOf("NR") }.joinToString(" · ") + from)
-        }
-        // Other measurements: LTE's own, then the NR leg's (its reports also come over LTE).
+        // Measurements: LTE's own, then the NR leg's (its reports also come over LTE).
         conditional(tree, out)
         if (tree.find("fullConfig-r9") != null) lteMeasurements[message.sim]?.clear()
-        own?.child("measConfig")?.let { measuring(lteMeasurements.getOrPut(message.sim) { Measurements() }, it, skipLookingForNr = true, out) }
+        val measured = lteMeasurements.getOrPut(message.sim) { Measurements() }
+        val measures = ArrayList<MessageFact>()
+        own?.child("measConfig")?.let { measuring(measured, it, nr = false, measures) }
+        tree.find("reportConfigToAddModList")?.let { lookingForNr(message, tree, it, measured, out) }
+        out += measures
         // Located by its fixed path in the carried NR reconfiguration: a search would walk the whole tree.
         tree.find("nr-SecondaryCellGroupConfig-r15")?.let { carried -> (carried.child("criticalExtensions")?.child("rrcReconfiguration") ?: carried).child("measConfig") }
-            ?.let { measuring(nrMeasurements.getOrPut(message.sim) { Measurements() }, it, skipLookingForNr = false, out) }
+            ?.let { measuring(nrMeasurements.getOrPut(message.sim) { Measurements() }, it, nr = true, out) }
         drx(lteDrx, message.sim, own?.child("radioResourceConfigDedicated")?.child("mac-MainConfig")?.find("drx-Config"), out)
+    }
+
+    /**
+     * B1 on NR ([reports] has it): the network is looking for a 5G cell to add. The carriers and thresholds of the
+     * measurements that use it, or, where none is known by its number, the message's NR carriers.
+     */
+    private fun lookingForNr(message: L3Message, tree: AsnNode, reports: AsnNode, state: Measurements, out: MutableList<MessageFact>) {
+        val given = reports.children.filter { it.find("eventB1-NR-r15") != null }
+        if (given.isEmpty()) return
+        val numbers = given.mapNotNullTo(HashSet()) { it.number("reportConfigId") }
+        val asked = state.ids.entries.sortedBy { it.key }.map { it.value }.filter { it.second in numbers }
+            .mapNotNull { (carrier, trigger) -> state.carriers[carrier]?.takeIf { it.nr }?.let { Triple("", it.label, state.triggers[trigger]?.condition.orEmpty()) } }
+        val text = Trigger.listed(asked).ifEmpty { MessageCarriers.all(message, tree).filter { it.rat == Rat.NR }.map { carrierLabel(it) }.distinct().joinToString("/") }
+        out += MessageFact(FactKind.LOOK_FOR_NR, text.ifEmpty { "NR" })
     }
 
     /** An LTE measurement report: serving cell level and reported neighbours. */
     private fun lteReport(message: L3Message, results: AsnNode, out: MutableList<MessageFact>) {
-        val serving = results.child("measResultPCell") ?: results.child("measResultServCell")
-        val level = serving?.child("rsrpResult")?.value?.toIntOrNull()?.let(::lteRsrp)
-        val quality = serving?.child("rsrqResult")?.value?.toIntOrNull()?.let { decibels(it - 40) }
+        // Codes to the lower edges of their steps (36.133 9.1.4, 9.1.7, 9.1.17; 38.133 10.1.6, 10.1.11, 10.1.16).
+        fun lte(cell: AsnNode?, sinr: AsnNode? = cell) =
+            Reading(cell?.number("rsrpResult")?.let(::lteDbm), cell?.number("rsrqResult")?.let { it - 40 }, sinr?.number("rs-sinr-Result-r13")?.let { it - 47 })
+        val serving = lte(results.child("measResultPCell") ?: results.child("measResultServCell"), results.child("measResultPCell-v1310"))
         val list = results.child("measResultNeighCells")?.children?.firstOrNull()
         val cells = list?.children.orEmpty()
         val neighbours = when {
             list == null -> emptyList()
-            list.name.startsWith("measResultListEUTRA") -> cells.map { neighbour(Rat.LTE, it.child("physCellId")?.value, it.child("measResult")?.child("rsrpResult")?.value?.toIntOrNull()?.let(::lteDbm)) }
-            list.name.startsWith("measResultNeighCellListNR") -> cells.map { neighbour(Rat.NR, it.child("pci-r15")?.value, it.child("measResultCell-r15")?.child("rsrpResult-r15")?.value?.toIntOrNull()?.let(::nrDbm)) }
+            list.name.startsWith("measResultListEUTRA") -> cells.map { neighbour(Rat.LTE, it.child("physCellId")?.value, lte(it.child("measResult"))) }
+            list.name.startsWith("measResultNeighCellListNR") -> cells.map { item ->
+                val result = item.child("measResultCell-r15")
+                neighbour(
+                    Rat.NR, item.child("pci-r15")?.value,
+                    Reading(result?.number("rsrpResult-r15")?.let(::nrDbm), result?.number("rsrqResult-r15")?.let { it - 87 }, result?.number("rs-sinr-Result-r15")?.let { it - 47 }),
+                )
+            }
+            // 25.133 9.1.1 and 9.1.2, 45.008 8.1.4: RSCP and RXLEV codes, again to the lower edges.
             list.name.startsWith("measResultListUTRA") -> cells.map { item ->
-                item.child("physCellId")?.children?.firstOrNull().let { code -> Neighbour("PSC ${code?.value ?: "?"}", Rat.WCDMA, code?.takeIf { it.name == "fdd" }?.value) }
+                val code = item.child("physCellId")?.children?.firstOrNull()
+                val result = item.child("measResult")
+                val reading = Reading(result?.number("utra-RSCP")?.let { it - 116 }, result?.number("utra-EcN0")?.let { it - 49 })
+                Neighbour("PSC ${code?.value ?: "?"}", Rat.WCDMA, code?.takeIf { it.name == "fdd" }?.value, reading)
             }
             list.name.startsWith("measResultListGERAN") -> cells.map { item ->
                 val arfcn = item.child("carrierFreq")?.child("arfcn")?.value
-                Neighbour("ARFCN ${arfcn ?: "?"}", Rat.GSM, item.child("physCellId")?.let(::stationCode)?.toString(), channel = arfcn?.toIntOrNull())
+                val reading = Reading(item.child("measResult")?.number("rssi")?.let { it - 111 })
+                Neighbour("ARFCN ${arfcn ?: "?"}", Rat.GSM, item.child("physCellId")?.let(::stationCode)?.toString(), reading, arfcn?.toIntOrNull())
             }
             else -> cells.map { Neighbour("", Rat.LTE, null) }
         }
@@ -603,71 +779,82 @@ class MessageFacts {
             val pci = cell.child("physCellId")?.value
             globalCell(global)?.let { MessageFact(FactKind.MEAS_IDENTITY, "PCI $pci = $it", cells = listOfNotNull(globalNamed(global, pci = pci?.toIntOrNull()))) }
         }
-        reported(lteMeasurements[message.sim], results.child("measId")?.value?.toIntOrNull(), level, quality, message.arfcn?.let(::lteLabel), neighbours, identity, out)
+        reported(lteMeasurements[message.sim], results.number("measId-v1250") ?: results.number("measId"), serving, message.arfcn?.let(::lteLabel), neighbours, identity, out)
     }
 
     /** An NR measurement report (SA, or the NSA leg's carried over LTE). */
     private fun nrReport(sim: Int, results: AsnNode, out: MutableList<MessageFact>) {
-        fun level(cell: AsnNode?, field: String) = cell?.child("measResult")?.child("cellResults")?.children?.firstOrNull()?.child(field)?.value?.toIntOrNull()
-        val serving = results.child("measResultServingMOList")?.children?.firstOrNull()?.child("measResultServingCell")
+        fun nr(cell: AsnNode?): Reading {
+            val values = cell?.child("measResult")?.child("cellResults")?.children?.firstOrNull()
+            return Reading(values?.number("rsrp")?.let(::nrDbm), values?.number("rsrq")?.let { it - 87 }, values?.number("sinr")?.let { it - 47 })
+        }
+        val serving = nr(results.child("measResultServingMOList")?.children?.firstOrNull()?.child("measResultServingCell"))
         val list = results.child("measResultNeighCells")?.children?.firstOrNull()
         val neighbours = when {
             list == null -> emptyList()
-            list.name.startsWith("measResultListNR") -> list.children.map { neighbour(Rat.NR, it.child("physCellId")?.value, level(it, "rsrp")?.let(::nrDbm)) }
-            list.name.startsWith("measResultListEUTRA") -> list.children.map { neighbour(Rat.LTE, it.child("eutra-PhysCellId")?.value, it.child("measResult")?.child("rsrp")?.value?.toIntOrNull()?.let(::lteDbm)) }
+            list.name.startsWith("measResultListNR") -> list.children.map { neighbour(Rat.NR, it.child("physCellId")?.value, nr(it)) }
+            list.name.startsWith("measResultListEUTRA") -> list.children.map { item ->
+                val result = item.child("measResult")
+                neighbour(
+                    Rat.LTE, item.child("eutra-PhysCellId")?.value,
+                    Reading(result?.number("rsrp")?.let(::lteDbm), result?.number("rsrq")?.let { it - 40 }, result?.number("sinr")?.let { it - 47 }),
+                )
+            }
             else -> list.children.map { Neighbour("", Rat.NR, null) }
         }
-        reported(nrMeasurements[sim], results.child("measId")?.value?.toIntOrNull(), level(serving, "rsrp")?.let(::nrRsrp), level(serving, "rsrq")?.let { decibels(it - 87) }, null, neighbours, null, out)
+        reported(nrMeasurements[sim], results.number("measId"), serving, null, neighbours, null, out)
     }
 
     /**
-     * A report as the event it answers, if its configuration was seen: the serving level for A1/A2, the cells found for
-     * A3–A6, B1, B2, on the measured carrier. [servingCarrier]: the carrier of the reported serving level, if known; a
-     * measurement on another carrier doesn't show it.
+     * A report as the event it answers, if its configuration was seen: the serving values for A1/A2, the cells found for
+     * A3–A6, B1, B2, on the measured carrier. [servingCarrier]: the carrier of the reported serving values, if known; a
+     * measurement on another carrier doesn't show them.
      */
     private fun reported(
-        state: Measurements?, id: Int?, level: String?, quality: String?, servingCarrier: String?, neighbours: List<Neighbour>, identity: MessageFact?,
-        out: MutableList<MessageFact>,
+        state: Measurements?, id: Int?, serving: Reading, servingCarrier: String?, neighbours: List<Neighbour>, identity: MessageFact?, out: MutableList<MessageFact>,
     ) {
         val entry = id?.let { state?.ids?.get(it) }
         val trigger = entry?.let { state?.triggers?.get(it.second) }
+        val event = trigger?.event
         val carrier = entry?.let { state?.carriers?.get(it.first) }
-        val named = neighbours.map { it.text }.filter { it.isNotEmpty() }
+        val named = neighbours.map { it.text(trigger?.neighbourBy ?: Measured.LEVEL) }.filter { it.isNotEmpty() }
         val listed = named.take(2).joinToString(", ") + if (neighbours.size > 2) " +${neighbours.size - 2}" else ""
-        val cells = neighbours.flatMap { cellAt(it.rat, it.channel ?: carrier?.channel, it.code, it.level) }
+        val cells = neighbours.flatMap { cellAt(it.rat, it.channel ?: carrier?.channel, it.code, it.reading.level) }
         val found = listOfNotNull(carrier?.label, listed.ifEmpty { null }).joinToString(" · ")
-        val here = listOfNotNull(level, quality).joinToString(" · ")
+        val sinr = serving.sinr?.takeIf { trigger?.servingBy == Measured.SINR }
+        val here = listOfNotNull(serving.level?.let(::dbm), serving.quality?.let(::decibels), sinr?.let { decibels(it) + " SINR" }).joinToString(" · ")
         val elsewhere = carrier != null && servingCarrier != null && carrier.label != servingCarrier
         val its = listOfNotNull(carrier?.label, here.takeIf { !elsewhere && it.isNotEmpty() }).joinToString(" · ")
-        val now = level ?: "?"
+        val now = serving.text(trigger?.servingBy ?: Measured.LEVEL) ?: "?"
         out += when {
             identity != null -> identity
-            trigger?.event == "A1" && its.isNotEmpty() -> MessageFact(FactKind.MEAS_A1, its)
-            trigger?.event == "A2" && its.isNotEmpty() -> MessageFact(FactKind.MEAS_A2, its)
-            named.isEmpty() -> MessageFact(FactKind.MEAS, listOfNotNull(trigger?.event, carrier?.label, here.ifEmpty { null }).joinToString(" · ").ifEmpty { return })
-            trigger?.event == "A3" -> MessageFact(FactKind.MEAS_A3, found, now, cells = cells)
-            trigger?.event == "A4" -> MessageFact(FactKind.MEAS_A4, found, cells = cells)
-            trigger?.event == "A5" -> MessageFact(FactKind.MEAS_A5, found, now, cells = cells)
-            trigger?.event == "A6" -> MessageFact(FactKind.MEAS_A6, found, cells = cells)
-            trigger?.event == "B1" -> MessageFact(if (carrier?.nr == true) FactKind.MEAS_B1_NR else FactKind.MEAS_B1, found, cells = cells)
-            trigger?.event == "B2" -> MessageFact(FactKind.MEAS_B2, found, now, cells = cells)
+            (event == "A1" || event == "A2") && its.isNotEmpty() ->
+                if (trigger.servingCounts) MessageFact(if (event == "A1") FactKind.MEAS_A1 else FactKind.MEAS_A2, trigger.here.toString(), its) else MessageFact(FactKind.MEAS_SERVING, event, its)
+            named.isEmpty() -> MessageFact(FactKind.MEAS, listOfNotNull(event, carrier?.label, here.ifEmpty { null }).joinToString(" · ").ifEmpty { return })
+            event == "A3" -> MessageFact(FactKind.MEAS_A3, found, now, cells = cells)
+            event == "A4" -> MessageFact(FactKind.MEAS_A4, found, cells = cells)
+            event == "A5" -> MessageFact(if (trigger.servingCounts) FactKind.MEAS_A5 else FactKind.MEAS_A5_ANY, found, now, cells = cells)
+            event == "A6" -> MessageFact(FactKind.MEAS_A6, found, cells = cells)
+            event == "B1" -> MessageFact(if (carrier?.nr == true) FactKind.MEAS_B1_NR else FactKind.MEAS_B1, found, cells = cells)
+            event == "B2" -> MessageFact(if (trigger.servingCounts) FactKind.MEAS_B2 else FactKind.MEAS_B2_ANY, found, now, cells = cells)
             // Periodic report regardless of levels: the carrier's strongest cells.
-            trigger != null && trigger.event == null -> MessageFact(FactKind.MEAS_STRONGEST, found, cells = cells)
-            else -> MessageFact(FactKind.MEAS, listOfNotNull(trigger?.event, here.ifEmpty { null }, found).joinToString(" · "), cells = cells)
+            trigger != null && event == null -> MessageFact(FactKind.MEAS_STRONGEST, found, cells = cells)
+            else -> MessageFact(FactKind.MEAS, listOfNotNull(event, here.ifEmpty { null }, found).joinToString(" · "), cells = cells)
         }
     }
 
     /**
-     * Applies a measConfig to [state] and reports what it adds, grouped by event with carriers ("A2 B3 · A3 B3 · A5
-     * B7/B20"), what it removes in the same form, and whether it turns gaps on or off. 36.331 and 38.331 use the same
-     * list names.
+     * Applies a measConfig to [state] and reports what it adds as [Trigger.listed] writes it, what it removes in the same
+     * form without conditions, and whether it turns gaps on or off. 36.331 and 38.331 ([nr]) use the same list names; LTE
+     * has further lists for more than 32 measurements or objects.
      */
-    private fun measuring(state: Measurements, config: AsnNode, skipLookingForNr: Boolean, out: MutableList<MessageFact>) {
-        fun numbers(list: String) = config.child(list)?.children.orEmpty().mapNotNull { it.value?.toIntOrNull() }
+    private fun measuring(state: Measurements, config: AsnNode, nr: Boolean, out: MutableList<MessageFact>) {
+        fun numbers(vararg lists: String) = lists.flatMap { list -> config.child(list)?.children.orEmpty() }.mapNotNull { it.value?.toIntOrNull() }
         // Removed measurements, named while still known: removed directly, or with their object or report
         // configuration. One set up before the log began has no name.
-        val gone = LinkedHashSet(numbers("measIdToRemoveList"))
-        val objectsGone = numbers("measObjectToRemoveList").toSet()
+        val measurementsGone = numbers("measIdToRemoveList", "measIdToRemoveListExt-r12")
+        val gone = LinkedHashSet(measurementsGone)
+        val objectsGone = numbers("measObjectToRemoveList", "measObjectToRemoveListExt-r13").toSet()
         val triggersGone = numbers("reportConfigToRemoveList").toSet()
         state.ids.forEach { (id, entry) -> if (entry.first in objectsGone || entry.second in triggersGone) gone += id }
         val stopped = LinkedHashSet<Pair<String, String?>>()
@@ -677,49 +864,53 @@ class MessageFacts {
             stopped += (trigger.event ?: if (trigger.identity) "CGI" else continue) to state.carriers[entry.first]?.label
         }
         val unnamed = stopped.isEmpty() && (gone.isNotEmpty() || objectsGone.isNotEmpty() || triggersGone.isNotEmpty())
-        numbers("measIdToRemoveList").forEach { state.ids.remove(it) }
+        measurementsGone.forEach { state.ids.remove(it) }
         // Removing an object or report configuration also removes its measurements.
-        numbers("measObjectToRemoveList").forEach { gone ->
+        objectsGone.forEach { gone ->
             state.carriers.remove(gone)
             state.ids.values.removeAll { it.first == gone }
         }
-        numbers("reportConfigToRemoveList").forEach { gone ->
+        triggersGone.forEach { gone ->
             state.triggers.remove(gone)
             state.ids.values.removeAll { it.second == gone }
         }
-        for (item in config.child("measObjectToAddModList")?.children.orEmpty()) {
-            val id = item.child("measObjectId")?.value?.toIntOrNull() ?: continue
-            val carrier = item.child("measObject")?.children?.firstOrNull()?.let(::measuredCarrier)
+        fun measures(id: Int?, kind: AsnNode?, far: AsnNode?) {
+            val carrier = kind?.children?.firstOrNull()?.let { measuredCarrier(it, far?.child("measObjectEUTRA-v9e0")?.number("carrierFreq-v9e0")) }
+            if (id == null) return
             if (carrier != null) state.carriers[id] = carrier else state.carriers.remove(id)
         }
-        for (item in config.child("reportConfigToAddModList")?.children.orEmpty()) {
-            val id = item.child("reportConfigId")?.value?.toIntOrNull() ?: continue
-            // "eventA3", "eventA6-r10", "eventB1-NR-r15": the trigger's chosen event.
-            val event = item.find("eventId")?.children?.firstOrNull()?.name?.removePrefix("event")?.substringBefore('-')
-            state.triggers[id] = Trigger(event, identity = item.find("purpose")?.value == "reportCGI" || item.find("reportCGI") != null)
+        config.child("measObjectToAddModList")?.children?.forEachIndexed { index, item ->
+            measures(item.number("measObjectId"), item.child("measObject"), config.entry("measObjectToAddModList-v9e0", index))
         }
-        val asked = LinkedHashSet<Pair<String, String?>>()
+        config.child("measObjectToAddModListExt-r13")?.children?.forEach { measures(it.number("measObjectId-r13"), it.child("measObject-r13"), null) }
+        for (item in config.child("reportConfigToAddModList")?.children.orEmpty()) {
+            state.triggers[item.number("reportConfigId") ?: continue] = Trigger.of(item, nr)
+        }
+        fun measurements(list: String, objects: String, id: String, carrier: String, trigger: String) = config.child(list)?.children.orEmpty().mapIndexedNotNull { index, item ->
+            Triple(
+                item.number(id) ?: return@mapIndexedNotNull null,
+                config.entry(objects, index)?.number("measObjectId-v1310") ?: item.number(carrier) ?: return@mapIndexedNotNull null,
+                item.number(trigger) ?: return@mapIndexedNotNull null,
+            )
+        }
+        val added = measurements("measIdToAddModList", "measIdToAddModList-v1310", "measId", "measObjectId", "reportConfigId") +
+            measurements("measIdToAddModListExt-r12", "measIdToAddModListExt-v1310", "measId-v1250", "measObjectId-r12", "reportConfigId-r12")
+        val asked = LinkedHashSet<Triple<String, String?, String>>()
         val again = HashSet<Pair<String, String?>>()
-        for (item in config.child("measIdToAddModList")?.children.orEmpty()) {
-            val id = item.child("measId")?.value?.toIntOrNull() ?: continue
-            val carrierId = item.child("measObjectId")?.value?.toIntOrNull() ?: continue
-            val triggerId = item.child("reportConfigId")?.value?.toIntOrNull() ?: continue
+        for ((id, carrierId, triggerId) in added) {
             state.ids[id] = carrierId to triggerId
             val trigger = state.triggers[triggerId] ?: continue
             val carrier = state.carriers[carrierId]
             val named = (trigger.event ?: if (trigger.identity) "CGI" else continue) to carrier?.label
             again += named
-            // An NR B1 is already reported as LOOK_FOR_NR; a periodic strongest-cells report is not an event.
-            if (skipLookingForNr && trigger.event == "B1" && carrier?.nr == true) continue
-            asked += named
+            // LTE's B1 on NR is a fact of its own ([lookingForNr]); a periodic strongest-cells report is not an event.
+            if (!nr && trigger.event == "B1" && carrier?.nr == true) continue
+            asked += Triple(named.first, named.second, trigger.condition)
         }
-        // Grouped by event with carriers: "A2 B3 · A3 B3 · A5 B7/B20".
-        fun listed(pairs: Collection<Pair<String, String?>>) = pairs.groupBy({ it.first }, { it.second }).entries.sortedBy { it.key }
-            .joinToString(" · ") { (event, carriers) -> carriers.filterNotNull().distinct().let { if (it.isEmpty()) event else "$event ${it.joinToString("/")}" } }
         // Removed and re-added in the same message is a renumbering, not a stop.
-        (stopped - again).takeIf { it.isNotEmpty() }?.let { out += MessageFact(FactKind.MEASURES_OFF, listed(it)) }
+        (stopped - again).takeIf { it.isNotEmpty() }?.let { gone -> out += MessageFact(FactKind.MEASURES_OFF, Trigger.listed(gone.map { Triple(it.first, it.second, "") })) }
         if (unnamed && again.isEmpty()) out += MessageFact(FactKind.MEASURES_OFF_ANY)
-        if (asked.isNotEmpty()) out += MessageFact(FactKind.MEASURES, listed(asked))
+        if (asked.isNotEmpty()) out += MessageFact(FactKind.MEASURES, Trigger.listed(asked))
         // Gaps: LTE has setup/release directly; NR has one per UE or one per frequency range.
         val gap = config.child("measGapConfig")?.children?.firstOrNull()?.let { if (it.name == "setup" || it.name == "release") it else it.children.firstOrNull() }
         when (gap?.name) {
@@ -739,9 +930,9 @@ class MessageFacts {
         }
     }
 
-    /** Carrier of a measurement object: LTE and NR by band, older RATs by name. */
-    private fun measuredCarrier(kind: AsnNode): Carrier? = when {
-        kind.name.startsWith("measObjectEUTRA") -> kind.child("carrierFreq")?.value?.toIntOrNull()?.let { Carrier(lteLabel(it), nr = false, it) }
+    /** Carrier of a measurement object: LTE and NR by band, older RATs by name. [far]: an EARFCN past 65535. */
+    private fun measuredCarrier(kind: AsnNode, far: Int? = null): Carrier? = when {
+        kind.name.startsWith("measObjectEUTRA") -> (far ?: kind.number("carrierFreq-r13") ?: kind.number("carrierFreq"))?.let { Carrier(lteLabel(it), nr = false, it) }
         kind.name.startsWith("measObjectNR") -> (kind.child("carrierFreq-r15") ?: kind.child("ssbFrequency") ?: kind.child("refFreqCSI-RS"))?.value?.toLongOrNull()
             ?.let {
                 // A CSI-RS reference is no SSB, which cells are known by.
@@ -770,6 +961,8 @@ class MessageFacts {
                 cells = global?.let { listOfNotNull(globalNamed(it)) } ?: cellAt(Rat.LTE, channel, pci),
             )
         }
+        (tree.find("rlf-Report-r9") ?: tree.find("connEstFailReport-r11"))?.let { bestNeighbour(it, out) }
+        tree.find("logMeasInfoList-r10")?.children?.size?.let { out += MessageFact(FactKind.REPORT_LOGGED, it.toString()) }
         tree.find("rach-Report-r9")?.let { report ->
             val sent = report.children.firstOrNull { it.name.startsWith("numberOfPreamblesSent") }?.value ?: return@let
             val contention = report.children.firstOrNull { it.name.startsWith("contentionDetected") }?.value == "true"
@@ -783,6 +976,18 @@ class MessageFacts {
                 cells = listOfNotNull(global?.let { globalNamed(it) }),
             )
         }
+    }
+
+    /** The strongest neighbour a failure report names: where the phone might have gone instead. */
+    private fun bestNeighbour(report: AsnNode, out: MutableList<MessageFact>) {
+        val lists = report.find("measResultListEUTRA-r9") ?: report.find("measResultListEUTRA-r11") ?: return
+        val best = lists.children.flatMapIndexed { index, item ->
+            val channel = report.entry("measResultListEUTRA-v9e0", index)?.number("carrierFreq-v9e0") ?: item.number("carrierFreq-r9") ?: return@flatMapIndexed emptyList()
+            item.child("measResultList-r9")?.children.orEmpty().mapNotNull { cell ->
+                NamedCell(Rat.LTE, channel, cell.number("physCellId") ?: return@mapNotNull null, level = cell.child("measResult")?.number("rsrpResult")?.let(::lteDbm) ?: return@mapNotNull null)
+            }
+        }.maxByOrNull { it.level!! } ?: return
+        out += MessageFact(FactKind.REPORT_NEIGHBOUR, "${lteLabel(best.channel)} · PCI ${best.code} ${dbm(best.level!!)}", cells = listOf(best))
     }
 
     /** An LTE paging: SI change, public warning, and whether a record is for this phone. */
@@ -872,7 +1077,7 @@ class MessageFacts {
 
     /**
      * One-line summary of UE Capability Information per RAT: LTE with DL/UL category (highest across release fields),
-     * NR with its release and high-power bands (power class 2, 1.5), EN-DC by name; "↓1024QAM" after LTE or NR where
+     * NR with its release, VoNR and high-power bands (power class 2, 1.5), EN-DC by name; "↓1024QAM" after LTE or NR where
      * some band has it (LTE dl-1024QAM-r15, NR pdsch-1024QAM-FR1-r17 or its two-layer form).
      */
     private fun capabilitySent(tree: AsnNode, out: MutableList<MessageFact>) {
@@ -891,6 +1096,7 @@ class MessageFacts {
                     val bands = body?.find("supportedBandListNR")?.children.orEmpty()
                     val qam = if (bands.any { it.child("pdsch-1024QAM-FR1-r17") != null || it.child("pdsch-1024QAM-2MIMO-FR1-r17") != null }) " ↓1024QAM" else ""
                     parts += "5G" + (body?.find("accessStratumRelease")?.value?.removePrefix("rel")?.toIntOrNull()?.let { " Rel-$it" } ?: "") + qam
+                    if (body?.find("voiceOverNR")?.value == "supported") parts += "VoNR"
                     fun powered(field: String, value: String) = bands.filter { it.child(field)?.value == value }.mapNotNull { it.child("bandNR")?.value }.distinct()
                     powered("ue-PowerClass", "pc2").takeIf { it.isNotEmpty() }?.let { list -> parts += "PC2 " + list.joinToString("/") { "n$it" } }
                     powered("ue-PowerClass-v1610", "pc1dot5").takeIf { it.isNotEmpty() }?.let { list -> parts += "PC1.5 " + list.joinToString("/") { "n$it" } }
@@ -917,13 +1123,16 @@ class MessageFacts {
 
     /**
      * Stored reports the phone announces when completing a setup or reconfiguration: RLF, connection failure, or
-     * logged measurements.
+     * logged measurements. Networks that never ask for them get them announced with every answer: said once a connection
+     * ([starts] one).
      */
-    private fun kept(tree: AsnNode, out: MutableList<MessageFact>) {
+    private fun kept(tree: AsnNode, starts: Boolean, out: MutableList<MessageFact>) {
         fun has(vararg fields: String) = fields.any { tree.find(it)?.value == "true" }
-        if (has("rlf-InfoAvailable-r10", "rlf-InfoAvailable-r9", "rlf-InfoAvailable-r13", "rlf-InfoAvailable-r16")) out += MessageFact(FactKind.REPORT_WAITING_DROP)
-        if (has("connEstFailInfoAvailable-r11", "connEstFailInfoAvailable-r13", "connEstFailInfoAvailable-r16")) out += MessageFact(FactKind.REPORT_WAITING_CONNECT)
-        if (has("logMeasAvailable-r10", "logMeasAvailable-r13", "logMeasAvailable-r16")) out += MessageFact(FactKind.REPORT_WAITING_LOGGED)
+        val told = announced.getOrPut(nowSim) { HashSet() }
+        if (starts) told.clear()
+        if (has("rlf-InfoAvailable-r10", "rlf-InfoAvailable-r9", "rlf-InfoAvailable-r13", "rlf-InfoAvailable-r16") && told.add(FactKind.REPORT_WAITING_DROP)) out += MessageFact(FactKind.REPORT_WAITING_DROP)
+        if (has("connEstFailInfoAvailable-r11", "connEstFailInfoAvailable-r13", "connEstFailInfoAvailable-r16") && told.add(FactKind.REPORT_WAITING_CONNECT)) out += MessageFact(FactKind.REPORT_WAITING_CONNECT)
+        if (has("logMeasAvailable-r10", "logMeasAvailable-r13", "logMeasAvailable-r16") && told.add(FactKind.REPORT_WAITING_LOGGED)) out += MessageFact(FactKind.REPORT_WAITING_LOGGED)
     }
 
     /** Uplink leg of a split bearer (38.323 primaryPath), and the data threshold above which both legs are used. */
@@ -967,11 +1176,14 @@ class MessageFacts {
             // cellBarred in the MIB blocks camping (SA), but EN-DC can still add the cell: an NSA-only cell.
             "MIB" -> if (tree.find("cellBarred")?.value == "barred") out += MessageFact(FactKind.SA_BARRED)
             "SIB1" -> nrSib1(message, tree, out)
-            "System Information", "SIB2", "SIB4", "SIB5" -> {
+            "System Information", "SIB2", "SIB4", "SIB5", "SIB6", "SIB7", "SIB8" -> {
                 // Qualcomm also logs each SIB of a System Information separately; the tree is then the SIB itself.
                 fun sib(number: Int) = tree.find("sib$number") ?: tree.takeIf { message.name == "SIB$number" }
                 sib(2)?.child("cellReselectionServingFreqInfo")?.let { serving ->
-                    priority(serving, "cellReselectionPriority")?.let { out += MessageFact(FactKind.OWN_PRIORITY, if (it % 1.0 == 0.0) it.toInt().toString() else it.toString()) }
+                    priority(serving, "cellReselectionPriority")?.let { out += MessageFact(FactKind.OWN_PRIORITY, MessageCarriers.number(it)) }
+                    idleLevels(
+                        message, serving.number("s-NonIntraSearchP"), serving.number("s-NonIntraSearchQ"), serving.number("threshServingLowP"), serving.number("threshServingLowQ"), out,
+                    )
                 }
                 // A channel in nested bands is listed under each (n77 and n78): every band at the carrier's priority.
                 sib(4)?.find("interFreqCarrierFreqList")?.children?.takeIf { it.isNotEmpty() }?.let { list ->
@@ -988,6 +1200,7 @@ class MessageFacts {
                         lteLabel(channel) to priority(item, "cellReselectionPriority")
                     }))
                 }
+                warned(message, sib(6), sib(7) ?: sib(8), out)
             }
             "RRC Setup Request" -> {
                 nrMeasurements[message.sim]?.clear()
@@ -999,31 +1212,42 @@ class MessageFacts {
                 tree.find("ng-5G-S-TMSI-Part1")?.value?.let(ReadableTree::bits)?.takeIf { it.second == 39 }?.let { nrIdentityPart[message.sim] = it.first }
                 tree.find("establishmentCause")?.value?.let { cause(it, out) }
             }
-            "Measurement Report" -> tree.find("measResults")?.let { nrReport(message.sim, it, out) }
+            "Measurement Report" -> tree.find("measResults")?.let {
+                nrReport(message.sim, it, out)
+                position(it.child("locationInfo-r16"), out)
+            }
             "Paging" -> nrPaging(message.sim, tree, out)
             "UE Capability Enquiry" -> capabilityAsked(tree, out)
             "UE Capability Information" -> capabilitySent(tree, out)
             "UE Information Request" -> informationAsked(tree, out)
-            "RRC Setup Complete", "RRC Reconfiguration Complete", "RRC Reconfiguration Complete (PDU)", "RRC Reestablishment Complete", "RRC Resume Complete" -> kept(tree, out)
+            "RRC Setup Complete", "RRC Reconfiguration Complete", "RRC Reconfiguration Complete (PDU)", "RRC Reestablishment Complete", "RRC Resume Complete" ->
+                kept(tree, message.name == "RRC Setup Complete", out)
             "Radio Bearer Config (PDU)" -> {
                 uplinkPath(tree, out)
                 userPlane(tree, out)
             }
-            "UE Information Response" -> nrInformation(tree, out)
+            "UE Information Response" -> {
+                announced.remove(message.sim)
+                nrInformation(tree, out)
+                position(tree, out)
+            }
             "UE Assistance Information" -> assistance(tree, out)
             "Failure Information" -> tree.find("failureType")?.value?.let { out += MessageFact(FactKind.LINK_LOST, failureToken(it)) }
             "RRC Resume Request", "RRC Resume Request 1" -> tree.find("resumeCause")?.value?.let { cause(it, out) }
             "RRC Reject" -> out += tree.find("waitTime")?.value?.let { MessageFact(FactKind.REJECTED_WAIT, it) } ?: MessageFact(FactKind.REJECTED)
-            "RRC Reestablishment Request" -> tree.find("reestablishmentCause")?.value?.let { drop(it, out) }
+            "RRC Reestablishment Request" -> drop(message.sim, tree, Rat.NR, out)
             "Security Mode Command" -> security(RRC, tree.find("cipheringAlgorithm")?.value, tree.find("integrityProtAlgorithm")?.value, out)
             "RRC Release" -> nrRelease(tree, out)
             // SA's initial cell configuration: the link as the connection starts.
             "RRC Setup" -> {
-                link(nr = true, tree.find("spCellConfigDedicated"), out)
+                link(FactKind.NR_LINK, nrSettings(tree.find("spCellConfigDedicated")), out)
                 nrServing(tree, message.sim, out)
             }
             "RRC Reconfiguration", "RRC Reconfiguration (PDU)" -> nrReconfiguration(tree, message.sim, out)
-            "SCG Failure Information" -> tree.find("failureType")?.value?.let { scgFailure(it, out) }
+            "SCG Failure Information" -> {
+                tree.find("failureType")?.value?.let { scgFailure(it, out) }
+                lostLevel(tree, out)
+            }
             "MCG Failure Information" -> tree.find("failureType")?.value?.let { out += MessageFact(FactKind.LINK_LOST, failureToken(it)) }
             "Mobility From NR Command" -> {
                 if (tree.find("voiceFallbackIndication-r16") != null) out += MessageFact(FactKind.EPS_FALLBACK)
@@ -1049,7 +1273,8 @@ class MessageFacts {
         val sib1 = tree.find("sib1") ?: tree
         val access = sib1.find("cellAccessRelatedInfo")
         val infos = access?.child("plmn-IdentityInfoList")?.children.orEmpty()
-        val networks = plmnList(infos.flatMap { it.child("plmn-IdentityList")?.children.orEmpty() }).distinct()
+        val listed = plmnList(infos.flatMap { it.child("plmn-IdentityList")?.children.orEmpty() })
+        val networks = listed.distinct()
         val first = infos.firstOrNull()
         val tac = first?.child("trackingAreaCode")?.value?.let(ReadableTree::bits)?.first
         val downlink = sib1.find("frequencyInfoDL-SIB") ?: sib1.find("frequencyInfoDL")
@@ -1064,17 +1289,94 @@ class MessageFacts {
             nci?.let { NamedCell(Rat.NR, message.arfcn ?: -1, message.pci ?: -1, it, tac?.toInt() ?: -1, networkOf(networks.firstOrNull()), band ?: -1, networks = networksOf(networks)) },
         )
         if (networks.size > 1) out += MessageFact(FactKind.SHARED_NETWORK, networks.joinToString(", "))
-        if (infos.any { it.child("cellReservedForOperatorUse")?.value == "reserved" }) out += MessageFact(FactKind.OPERATOR_ONLY)
+        operatorOnly(infos.map { it.child("cellReservedForOperatorUse")?.value to it.child("plmn-IdentityList")?.children.orEmpty() }, networks, out)
+        alsoBands(downlink?.child("frequencyBandList")?.children.orEmpty().mapNotNull(::bandOf), band, "n", out)
+        if (sib1.find("cellBarredNTN-r17") != null) out += MessageFact(FactKind.SATELLITE)
+        sib1.find("npn-IdentityInfoList-r16")?.let { privateNetworks(it, out) }
+        // Without a tracking area the cell serves only as a second leg, for the networks of that entry (38.331 trackingAreaCode).
+        val legs = infos.filter { it.child("trackingAreaCode") == null }
+        if (legs.isNotEmpty()) {
+            out += if (legs.size == infos.size) MessageFact(FactKind.NSA_ONLY)
+            else MessageFact(FactKind.NSA_ONLY_FOR, plmnList(legs.flatMap { it.child("plmn-IdentityList")?.children.orEmpty() }).distinct().joinToString(", "))
+        }
+        beams(sib1.find("ssb-PositionsInBurst"), out)
         tddPattern(sib1)?.let { out += MessageFact(FactKind.TDD_PATTERN, it) }
         sib1.find("ss-PBCH-BlockPower")?.value?.let { out += MessageFact(FactKind.REFERENCE_POWER, it) }
         if (sib1.find("redCap-ConfigCommon-r17") != null) out += MessageFact(FactKind.REDCAP)
         sharedWithLte(sib1)?.let { out += MessageFact(FactKind.NR_DSS, it) }
-        camping(sib1.find("cellSelectionInfo")?.child("q-RxLevMin")?.value, sib1.find("frequencyInfoUL")?.child("p-Max")?.value, out)
-        // Unified access control: the lowest pass rate of any access category.
-        sib1.find("uac-BarringInfo")?.find("uac-BarringInfoSetList")?.children
-            ?.mapNotNull { it.child("uac-BarringFactor")?.value?.removePrefix("p")?.toIntOrNull() }?.minOrNull()
-            ?.let { out += MessageFact(FactKind.BARRING_ACCESS, it.toString()) }
+        val selection = sib1.find("cellSelectionInfo")
+        val minimum = selection?.number("q-RxLevMin")
+        minimum?.let { minimums[cellKey(message)] = it * 2 to selection.number("q-QualMin") }
+        camping(minimum, sib1.find("frequencyInfoUL")?.child("p-Max")?.value, out)
+        sib1.find("uac-BarringInfo")?.let { accessBarring(it, listed, out) }
         imsEmergency(sib1, "ims-EmergencySupport", "eCallOverIMS-Support", out)
+    }
+
+    /** Non-public networks (23.501 5.30): one of its own by PLMN and NID, or a group (CAG) of cells in a public one. */
+    private fun privateNetworks(list: AsnNode, out: MutableList<MessageFact>) {
+        val names = LinkedHashSet<String>()
+        for (entry in list.children.flatMap { it.child("npn-IdentityList-r16")?.children.orEmpty() }) {
+            val network = plmnList(listOfNotNull(entry.find("plmn-Identity-r16"))).firstOrNull()
+            fun add(kind: String, value: String?, digits: Int) = value?.let(ReadableTree::bits)?.first?.let { names += listOfNotNull(network, "$kind %0${digits}X".format(it)).joinToString(" · ") }
+            entry.find("nid-List-r16")?.children?.forEach { add("NID", it.value, 11) }
+            entry.find("cag-IdentityList-r16")?.children?.forEach { add("CAG", it.find("cag-Identity-r16")?.value, 8) }
+        }
+        if (names.isNotEmpty()) out += MessageFact(FactKind.PRIVATE_NETWORK, names.joinToString(", "))
+    }
+
+    /**
+     * The SSBs a cell sends in turn (38.213 4.1), one a beam: the ones set in the bitmap, in SIB1 above 6 GHz one bitmap
+     * for eight groups of eight. A single one is not reported.
+     */
+    private fun beams(positions: AsnNode?, out: MutableList<MessageFact>) {
+        fun ones(field: String): Int? = positions?.child(field)?.value?.let { value ->
+            if (value.startsWith("'")) value.count { it == '1' } else value.substringBefore(' ').sumOf { Integer.bitCount(it.digitToIntOrNull(16) ?: 0) }
+        }
+        val count = ones("inOneGroup")?.let { it * (ones("groupPresence") ?: 1) } ?: ones("shortBitmap") ?: ones("mediumBitmap") ?: ones("longBitmap") ?: return
+        if (count > 1) out += MessageFact(FactKind.SSB_BEAMS, count.toString())
+    }
+
+    /**
+     * Unified access control (38.331 uac-BarringInfo): the share of attempts each access category lets through, by the
+     * set its entry points to; a set nothing points to, and an index past the last set, bar nothing. A network with an
+     * entry of its own uses that instead of the common one, even if it is empty (5.2.2.4.2).
+     */
+    private fun accessBarring(info: AsnNode, networks: List<String>, out: MutableList<MessageFact>) {
+        val sets = info.child("uac-BarringInfoSetList")?.children.orEmpty().map { it.child("uac-BarringFactor")?.value?.removePrefix("p")?.toIntOrNull() }
+        fun rate(index: AsnNode?): Int? = index?.value?.toIntOrNull()?.let { sets.getOrNull(it - 1) }
+        fun rates(list: AsnNode?): Map<Int, Int> = list?.children.orEmpty().mapNotNull { entry ->
+            val category = entry.child("accessCategory")?.value?.toIntOrNull() ?: return@mapNotNull null
+            rate(entry.child("uac-barringInfoSetIndex"))?.let { category to it }
+        }.toMap()
+        fun say(rates: Map<Int, Int>, network: String?) {
+            fun written(rate: Int) = if (network != null) "$network · $rate" else rate.toString()
+            if (rates.size > 3 && rates.values.distinct().size == 1) {
+                out += MessageFact(FactKind.BARRING_ACCESS, written(rates.values.first()))
+                return
+            }
+            for ((kind, values) in rates.entries.groupBy({ barringKind(it.key, it.value) }, { it.value })) {
+                out += if (kind == FactKind.BARRING_EMERGENCY) MessageFact(kind) else MessageFact(kind, written(values.min()))
+            }
+        }
+        val own = info.child("uac-BarringPerPLMN-List")?.children.orEmpty()
+        for (entry in own) {
+            val network = networks.getOrNull((entry.number("plmn-IdentityIndex") ?: continue) - 1) ?: continue
+            val choice = entry.child("uac-ACBarringListType")?.children?.firstOrNull()
+            // The implicit list has an index for each category in turn, from 1.
+            say(if (choice?.name == "uac-ImplicitACBarringList") choice.children.mapIndexedNotNull { index, item -> rate(item)?.let { index + 1 to it } }.toMap() else rates(choice), network)
+        }
+        if (own.isEmpty() || own.size < networks.size) say(rates(info.child("uac-BarringForCommon")), null)
+    }
+
+    /** An access category (TS 24.501 table 4.5.2.2) as a fact; delay-tolerant and operator-defined ones have none of their own. */
+    private fun barringKind(category: Int, rate: Int): FactKind = when (category) {
+        2 -> if (rate == 0) FactKind.BARRING_EMERGENCY else FactKind.BARRING_ACCESS
+        3, 8 -> FactKind.BARRING_SIGNALLING
+        4 -> FactKind.BARRING_VOICE
+        5 -> FactKind.BARRING_VIDEO
+        6 -> FactKind.BARRING_SMS
+        7 -> FactKind.BARRING_DATA
+        else -> FactKind.BARRING_ACCESS
     }
 
     private fun nrRelease(tree: AsnNode, out: MutableList<MessageFact>) {
@@ -1148,20 +1450,20 @@ class MessageFacts {
 
     /** An NR reconfiguration: SA (master cell group) or the NSA leg (secondary cell group). */
     private fun nrReconfiguration(tree: AsnNode, sim: Int, out: MutableList<MessageFact>) {
-        tree.find("masterCellGroup")?.find("reconfigurationWithSync")?.let { out += nrSync(FactKind.HANDOVER, it, sim) }
-        tree.find("secondaryCellGroup")?.find("reconfigurationWithSync")?.let { out += nrSync(FactKind.NR_CELL, it, sim) }
+        tree.find("masterCellGroup")?.find("reconfigurationWithSync")?.let { nrSync(FactKind.HANDOVER, it, sim, out) }
+        tree.find("secondaryCellGroup")?.find("reconfigurationWithSync")?.let { nrSync(FactKind.NR_CELL, it, sim, out) }
         tree.find("reconfigurationWithSync")?.let { pattern(sim, it, out) }
         conditional(tree, out)
-        link(nr = true, tree.find("spCellConfigDedicated"), out)
+        link(FactKind.NR_LINK, nrSettings(tree.find("spCellConfigDedicated")), out)
         // A bare CellGroupConfig (unnamed in the log) carries its sync at the top level.
         if (tree.find("masterCellGroup") == null && tree.find("secondaryCellGroup") == null) {
-            tree.find("reconfigurationWithSync")?.let { out += nrSync(FactKind.NR_CELL, it, sim) }
+            tree.find("reconfigurationWithSync")?.let { nrSync(FactKind.NR_CELL, it, sim, out) }
         }
         nrAggregation(tree, sim, out)
         nrServing(tree, sim, out)
         userPlane(tree.find("radioBearerConfig"), out)
         locationAsked(tree, out)
-        tree.find("measConfig")?.let { measuring(nrMeasurements.getOrPut(sim) { Measurements() }, it, skipLookingForNr = false, out) }
+        tree.find("measConfig")?.let { measuring(nrMeasurements.getOrPut(sim) { Measurements() }, it, nr = true, out) }
         val group = tree.find("masterCellGroup")
         drx(nrDrx, sim, group?.child("mac-CellGroupConfig")?.child("drx-Config"), out)
         changed(nrPower, sim, group?.child("physicalCellGroupConfig")?.child("p-NR-FR1")?.value)?.let { out += MessageFact(FactKind.POWER_NR, it) }
@@ -1177,6 +1479,8 @@ class MessageFacts {
         tree.find("connEstFailReport-r16")?.let { report ->
             out += MessageFact(FactKind.REPORT_CONNECT_FAILED, report.find("measResultFailedCell-r16")?.find("rsrp")?.value?.toIntOrNull()?.let(::nrRsrp) ?: "?")
         }
+        tree.find("logMeasInfoList-r16")?.children?.size?.let { out += MessageFact(FactKind.REPORT_LOGGED, it.toString()) }
+        tree.find("ra-ReportList-r16")?.children?.size?.let { out += MessageFact(FactKind.REPORT_RACHES, it.toString()) }
     }
 
     // ── LTE NAS ─────────────────────────────────────────────────────────
@@ -1233,7 +1537,10 @@ class MessageFacts {
                     out += MessageFact(FactKind.EQUIVALENT_NETWORKS, it.joinToString(", "))
                 }
                 emergencyNumbers(body.child("emergencyNumberList"))?.let { out += MessageFact(FactKind.EMERGENCY_NUMBERS, it) }
-                periodic(value("t3412Value"), out)
+                // Network policy (24.301 9.9.3.52): the phone must not follow a redirection to 2G sent before security is on.
+                if ((value("networkPolicy")?.toIntOrNull() ?: 0) and 1 == 1) out += MessageFact(FactKind.GSM_REDIRECT_FORBIDDEN)
+                // The extended value, where given, is the timer (24.301 5.5.1.2.4, 5.5.3.2.4).
+                periodic(value("t3412ExtendedValue") ?: value("t3412Value"), out)
             }
             "EMM Information" -> {
                 (value("fullNameForNetwork") ?: value("shortNameForNetwork"))?.trim()?.takeIf { it.isNotEmpty() }?.let { out += MessageFact(FactKind.NETWORK_NAME, it) }
@@ -1242,7 +1549,7 @@ class MessageFacts {
             "Activate Default EPS Bearer Context Request" -> defaultBearer(body, out)
             "Modify EPS Bearer Context Request" -> {
                 apnLimit(body, out)
-                body.child("newEpsQos")?.child("qci")?.value?.let { out += MessageFact(FactKind.BEARER_QCI, it) }
+                bearer(body.child("newEpsQos"), out)
             }
             "PDN Connectivity Request" -> {
                 if (code(value("requestType")) == 4) out += MessageFact(FactKind.CAUSE_EMERGENCY)
@@ -1251,13 +1558,7 @@ class MessageFacts {
             }
             // The APN the phone withholds until ciphering is active.
             "ESM Information Response" -> value("accessPointName")?.let { out += MessageFact(FactKind.APN, shortApn(it)) }
-            "Activate Dedicated EPS Bearer Context Request" -> body.child("epsQos")?.child("qci")?.value?.toIntOrNull()?.let { qci ->
-                out += when (qci) {
-                    1 -> MessageFact(FactKind.VOICE_BEARER)
-                    2 -> MessageFact(FactKind.VIDEO_BEARER)
-                    else -> MessageFact(FactKind.BEARER_QCI, qci.toString())
-                }
-            }
+            "Activate Dedicated EPS Bearer Context Request" -> bearer(body.child("epsQos"), out)
             "Extended Service Request" -> when (value("serviceType")?.substringBefore(' ')?.toIntOrNull()) {
                 0 -> out += MessageFact(FactKind.CSFB_OUT)
                 1 -> out += MessageFact(FactKind.CSFB_IN)
@@ -1265,8 +1566,13 @@ class MessageFacts {
             }
             "CS Service Notification" -> out += MessageFact(FactKind.CS_CALL_IN)
             "Identity Request" -> identityAsked(value("identityType"), out)
+            "Identity Response" -> identityGiven(body.child("mobileIdentity"), out)
             "Tracking Area Update Request" -> {
                 value("epsUpdateType")?.let { out += MessageFact(if (it.startsWith("periodic")) FactKind.TAU_PERIODIC else FactKind.TAU_NEW_AREA) }
+                // UE status (24.301 9.9.3.54), sent on the way between the cores: still registered on the other one.
+                if (body.child("ueStatus")?.child("n1Mode")?.value == "registered") out += MessageFact(FactKind.FROM_NR)
+                // The network must ask for the capabilities again: a band turned off, a SIM moved.
+                if (value("ueRadioCapabilityInformationUpdateNeeded") == "1") out += MessageFact(FactKind.CAPS_CHANGED)
                 usage(body, out)
                 nrOffered(body, out)
             }
@@ -1274,7 +1580,51 @@ class MessageFacts {
                 security(NAS, algorithms.child("ciphering")?.value?.lowercase(), algorithms.child("integrity")?.value?.lowercase(), out)
             }
             "Uplink NAS Transport", "Downlink NAS Transport" -> body.child("nasMessageContainer")?.let { nestedSms(it, uplink, out) }
+            "Uplink Generic NAS Transport", "Downlink Generic NAS Transport" -> body.child("genericMessageContainer")?.takeIf { it.children.isNotEmpty() }?.let { positioning(it, out) }
         }
+        if (uplink == false) retry(body, out)
+    }
+
+    /**
+     * How long the phone must wait before asking again: congestion control's T3346, or the back-off timer of a refused
+     * session (T3396 and its 5G kind), as the decoder formats it: "30 min". Deactivated, it lasts until switch-off.
+     */
+    private fun retry(body: AsnNode, out: MutableList<MessageFact>) {
+        val timer = body.children.firstOrNull { it.name == "t3346Value" || it.name == "t3396Value" || it.name == "backOffTimerValue" }?.value ?: return
+        val number = timer.substringBefore(' ').toIntOrNull()
+        when {
+            number == null -> if (timer.startsWith("deactivated")) out += MessageFact(FactKind.RETRY_OFF)
+            number == 0 -> Unit
+            timer.endsWith(" s") -> out += MessageFact(FactKind.RETRY_SECONDS, number.toString())
+            timer.endsWith(" min") -> out += MessageFact(FactKind.RETRY, number.toString())
+            timer.endsWith(" h") -> out += MessageFact(FactKind.RETRY_HOURS, number.toString())
+        }
+    }
+
+    /**
+     * PDU sessions the phone asked to resume and the network did not (24.501 9.11.3.42), with the reason where given: data
+     * on them stands still.
+     */
+    private fun notResumed(body: AsnNode, out: MutableList<MessageFact>) {
+        val failed = body.child("pduSessionReactivationResult")?.value?.takeIf { it.startsWith("failed: ") }?.removePrefix("failed: ")?.split(", ") ?: return
+        val causes = body.child("pduSessionReactivationResultErrorCause")?.children.orEmpty().associate { it.child("pduSessionIdentity")?.value to it.child("mmCause")?.value }
+        for (session in failed) out += causes[session]?.let { MessageFact(FactKind.SESSION_NOT_RESUMED_BECAUSE, session, words(it)) } ?: MessageFact(FactKind.SESSION_NOT_RESUMED, session)
+    }
+
+    /** A bearer by its QCI. */
+    private fun bearer(qos: AsnNode?, out: MutableList<MessageFact>) {
+        out += when (val qci = qos?.number("qci") ?: return) {
+            1 -> MessageFact(FactKind.VOICE_BEARER)
+            2 -> MessageFact(FactKind.VIDEO_BEARER)
+            5 -> MessageFact(FactKind.IMS_BEARER)
+            else -> MessageFact(FactKind.BEARER_QCI, qci.toString())
+        }
+        guaranteed(qos.child("gbrDownlink")?.value, qos.child("gbrUplink")?.value, out)
+    }
+
+    /** The rate a bearer or flow is guaranteed, as a voice call's is; "0 Kbps" is none. */
+    private fun guaranteed(down: String?, up: String?, out: MutableList<MessageFact>) {
+        if (down != null && up != null && !(down.startsWith("0 ") && up.startsWith("0 "))) out += MessageFact(FactKind.GUARANTEED, down, up)
     }
 
     /** An SMS carried by LTE or 5G NAS (over SGs, over NAS): the facts of its CP message, as on 2G/3G. */
@@ -1334,6 +1684,9 @@ class MessageFacts {
                     3 -> out += MessageFact(FactKind.TAU_PERIODIC)
                     4 -> out += MessageFact(FactKind.CAUSE_EMERGENCY)
                 }
+                // The other way round (24.501 9.11.3.56); an initial registration's status is of the past.
+                if (code(value("registrationType")) == 2 && body.child("ueStatus")?.child("s1Mode")?.value == "registered") out += MessageFact(FactKind.FROM_LTE)
+                if (body.child("updateType")?.child("ngRanRadioCapabilityUpdate")?.value == "needed") out += MessageFact(FactKind.CAPS_CHANGED)
                 if (body.child("mobileIdentity")?.child("protectionScheme")?.value == "null scheme") out += MessageFact(FactKind.SUCI_PLAIN)
                 slices(body.child("requestedNssai"), out)
                 usage(body, out)
@@ -1360,8 +1713,13 @@ class MessageFacts {
                 emergencyNumbers(body.child("emergencyNumberList"))?.let { out += MessageFact(FactKind.EMERGENCY_NUMBERS, it) }
                 ownIdentity(sim, body.child("guti"))
                 periodic(value("t3512Value"), out)
+                notResumed(body, out)
             }
-            0x44, 0x4D, 0x5F -> value("mmCause")?.let { out += MessageFact(FactKind.REJECTED_BECAUSE, words(it)) }
+            0x4E -> notResumed(body, out)
+            0x44, 0x4D, 0x5F -> {
+                value("mmCause")?.let { out += MessageFact(FactKind.REJECTED_BECAUSE, words(it)) }
+                retry(body, out)
+            }
             0x59 -> value("mmCause")?.let { out += MessageFact(FactKind.AUTH_FAILED, words(it)) }
             0x45 -> out += MessageFact(if ("switch off" in value("deregistrationType").orEmpty()) FactKind.SWITCH_OFF else FactKind.DEREGISTER)
             0x47 -> {
@@ -1392,16 +1750,24 @@ class MessageFacts {
             }
             0x58 -> out += MessageFact(FactKind.AUTH_REJECTED)
             0x5B -> identityAsked(value("identityType")?.replace("SUCI", "IMSI"), out)
+            0x5C -> identityGiven(body.child("mobileIdentity"), out)
             0x5D -> body.child("selectedNasSecurityAlgorithms")?.let { algorithms ->
                 cipherByNumber(algorithms.child("ciphering")?.value?.lastOrNull()?.digitToIntOrNull(), out)
                 if (algorithms.child("integrity")?.value?.endsWith("IA0") == true) out += MessageFact(FactKind.NO_INTEGRITY, NAS)
             }
             0x67, 0x68 -> {
+                // With a cause, the network returns the phone's own payload undelivered (24.501 5.4.5.3.1).
+                value("mmCause")?.takeIf { type == 0x68 }?.let {
+                    out += MessageFact(FactKind.REJECTED_BECAUSE, words(it))
+                    retry(body, out)
+                    return
+                }
                 // Nested session message: its facts, then the transport's DNN and slice.
                 body.child("payloadContainer")?.takeIf { it.children.isNotEmpty() && code(value("payloadContainerType")) == 1 }?.let { inner ->
                     inner.child("messageType")?.value?.removePrefix("0x")?.toIntOrNull(16)?.let { nrSession(it, inner, out) }
                 }
                 body.child("payloadContainer")?.takeIf { code(value("payloadContainerType")) == 2 }?.let { nestedSms(it, type == 0x67, out) }
+                body.child("payloadContainer")?.takeIf { code(value("payloadContainerType")) == 3 && it.children.isNotEmpty() }?.let { positioning(it, out) }
                 value("dnn")?.let { out += MessageFact(FactKind.DNN, shortApn(it)) }
                 value("sNssai")?.let { out += MessageFact(FactKind.SLICES, it) }
                 // URSP: rules mapping app traffic to slice and DNN.
@@ -1436,9 +1802,15 @@ class MessageFacts {
                 limit(body.child("sessionAmbr"), out)
                 fiveQi(body, out)
             }
-            0xC3, 0xCA, 0xD2 -> value("smCause")?.let { out += MessageFact(FactKind.REJECTED_BECAUSE, words(it)) }
+            0xC3, 0xCA, 0xD2 -> {
+                value("smCause")?.let { out += MessageFact(FactKind.REJECTED_BECAUSE, words(it)) }
+                retry(body, out)
+            }
             0xD1 -> out += MessageFact(FactKind.SESSION_CLOSING)
-            0xD3 -> value("smCause")?.let { out += MessageFact(FactKind.SESSION_RELEASED, words(it)) }
+            0xD3 -> {
+                value("smCause")?.let { out += MessageFact(FactKind.SESSION_RELEASED, words(it)) }
+                retry(body, out)
+            }
         }
     }
 
@@ -1459,6 +1831,40 @@ class MessageFacts {
         if (asked) out += MessageFact(FactKind.LOCATION_ASKED)
     }
 
+    /** A position the phone sends with [report] (its own fix, asked for by the network); a fix's time or speed alone says nothing. */
+    private fun position(report: AsnNode?, out: MutableList<MessageFact>) {
+        val place = report?.let(PlaceValues::first) ?: return
+        out += if (place.isEmpty()) MessageFact(FactKind.POSITION_SENT) else MessageFact(FactKind.POSITION_SENT_AT, place)
+    }
+
+    /** Positioning (LPP, alone, inside NAS or SUPL): the network's request, or the phone's place or measurements for it. */
+    private fun positioning(tree: AsnNode, out: MutableList<MessageFact>) {
+        if (tree.find("requestLocationInformation") != null) out += MessageFact(FactKind.LOCATION_ASKED)
+        val answer = tree.find("provideLocationInformation") ?: return
+        val before = out.size
+        position(answer, out)
+        if (out.size == before) out += MessageFact(FactKind.POSITION_MEASURED)
+    }
+
+    /** A place in a SUPL message of the phone (OMA ULP PositionEstimate): LPP's codes under names of its own. */
+    private fun suplPosition(tree: AsnNode, out: MutableList<MessageFact>) {
+        val estimate = tree.find("positionEstimate") ?: return
+        val latitude = estimate.number("latitude")?.let { it * 90.0 / (1 shl 23) } ?: return
+        val longitude = estimate.number("longitude")?.let { it * 360.0 / (1 shl 24) } ?: return
+        if (latitude == 0.0) return
+        out += MessageFact(FactKind.POSITION_SENT_AT, PlaceValues.written(if (estimate.child("latitudeSign")?.value == "south") -latitude else latitude, longitude))
+    }
+
+    /** An identity the phone gives when asked; a 5G one only if concealed by nothing. */
+    private fun identityGiven(identity: AsnNode?, out: MutableList<MessageFact>) {
+        val type = identity?.child("type")?.value ?: return
+        when {
+            type == "IMSI" -> out += MessageFact(FactKind.IMSI_GIVEN)
+            type.startsWith("IMEI") -> out += MessageFact(FactKind.IMEI_GIVEN)
+            identity.child("protectionScheme")?.value == "null scheme" -> out += MessageFact(FactKind.SUCI_PLAIN)
+        }
+    }
+
     /**
      * UE usage setting at registration (24.301 9.9.3.21, 24.501 9.11.3.55): voice or data centric (a voice-centric
      * phone leaves a network without voice) and, on LTE, its voice domain preference.
@@ -1476,11 +1882,11 @@ class MessageFacts {
         }
     }
 
-    /** Periodic update timer (T3412, T3512) as the decoder formats it: "54 min", "3 h". */
+    /** Periodic update timer (T3412, T3512, T3212, T3312) as the decoders format it: "54 min", "3 h"; 0 means never. */
     private fun periodic(timer: String?, out: MutableList<MessageFact>) {
-        val number = timer?.substringBefore(' ')?.toIntOrNull() ?: return
+        val number = timer?.substringBefore(' ')?.toIntOrNull()?.takeIf { it > 0 } ?: return
         when (timer.substringAfter(' ')) {
-            "min" -> out += MessageFact(FactKind.PERIODIC_UPDATE, number.toString())
+            "min" -> out += if (number % 60 == 0) MessageFact(FactKind.PERIODIC_UPDATE_HOURS, (number / 60).toString()) else MessageFact(FactKind.PERIODIC_UPDATE, number.toString())
             "h" -> out += MessageFact(FactKind.PERIODIC_UPDATE_HOURS, number.toString())
         }
     }
@@ -1508,13 +1914,13 @@ class MessageFacts {
     }
 
     private fun fiveQi(body: AsnNode, out: MutableList<MessageFact>) {
-        val values = body.child("qosFlowDescriptions")?.children.orEmpty().mapNotNull { it.child("fiveQi")?.value?.toIntOrNull() }.distinct()
-        for (value in values) {
-            out += when (value) {
+        for (flow in body.child("qosFlowDescriptions")?.children.orEmpty()) {
+            out += when (val value = flow.number("fiveQi") ?: continue) {
                 1 -> MessageFact(FactKind.VOICE_FLOW)
                 5 -> MessageFact(FactKind.IMS_FLOW)
                 else -> MessageFact(FactKind.BEARER_5QI, value.toString())
             }
+            guaranteed(flow.child("gfbrDownlink")?.value, flow.child("gfbrUplink")?.value, out)
         }
     }
 
@@ -1547,9 +1953,32 @@ class MessageFacts {
                 val lac = area?.substringAfter(" LAC ", "")?.toIntOrNull()
                 cell(parts, out, number?.let { NamedCell(Rat.GSM, nowChannel ?: -1, id = it, area = lac ?: -1, network = networkOf(area?.substringBefore(" LAC"))) })
                 if (value("cellBarAccess") == "barred") out += MessageFact(FactKind.CELL_BARRED)
+                gsmCamping(tree, out)
+                periodic(value("t3212"), out)
             }
-            "System Information Type 1", "System Information Type 2", "System Information Type 4" -> if (value("cellBarAccess") == "barred") out += MessageFact(FactKind.CELL_BARRED)
-            "System Information Type 13" -> if (value("egprs") == "supported") out += MessageFact(FactKind.EDGE)
+            "System Information Type 1", "System Information Type 2", "System Information Type 4" -> {
+                if (value("cellBarAccess") == "barred") out += MessageFact(FactKind.CELL_BARRED)
+                if (name == "System Information Type 4") gsmCamping(tree, out)
+                // The cell's own channels: the more, the more calls and data it carries.
+                if (name == "System Information Type 1") tree.find("cellChannelDescription")?.child("arfcns")?.value?.split(", ")?.takeIf { it.isNotEmpty() && it[0].isNotEmpty() }?.let { channels ->
+                    out += MessageFact(FactKind.CELL_CHANNELS, channels.take(8).joinToString(", ") + if (channels.size > 8) " +${channels.size - 8}" else "")
+                }
+            }
+            "System Information Type 13" -> when (value("egprs")) {
+                "supported" -> out += MessageFact(FactKind.EDGE)
+                "not supported" -> out += MessageFact(FactKind.GPRS_ONLY)
+            }
+            "System Information Type 2quater" -> {
+                tree.find("servingCellPriority")?.child("geranPriority")?.value?.let { out += MessageFact(FactKind.OWN_PRIORITY, it) }
+                // "1300, 3749" or, with the measurement bandwidth, "6400 (6 RB)": several channels at one priority.
+                tree.find("eutranParameters")?.children.orEmpty().filter { it.child("earfcns") != null }.flatMap { item ->
+                    val rank = item.child("eutranPriority")?.value?.toDoubleOrNull()
+                    item.child("earfcns")!!.value.orEmpty().split(", ").mapNotNull { it.substringBefore(' ').toIntOrNull() }.map { lteLabel(it) to rank }
+                }.takeIf { it.isNotEmpty() }?.let { out += MessageFact(FactKind.LTE_CARRIERS, ordered(it)) }
+                tree.find("utranFdd")?.children.orEmpty().mapNotNull { it.child("uarfcn")?.value?.toIntOrNull() }.map { (wcdmaBandForUarfcn(it)?.let { band -> "B$band" } ?: it.toString()) to null }
+                    .takeIf { it.isNotEmpty() }?.let { out += MessageFact(FactKind.UMTS_CARRIERS, ordered(it)) }
+            }
+            "Measurement Report" -> gsmReport(tree, out)
             // Immediate assignment: for packet data, direction and coding; and the distance from the timing advance.
             "Immediate Assignment" -> {
                 val up = tree.find("egprsPacketUplinkAssignment") ?: tree.find("packetUplinkAssignment")
@@ -1611,6 +2040,39 @@ class MessageFacts {
         }
     }
 
+    /**
+     * The level a 2G cell needs and the power it allows on its control channel (45.008 6.4; 45.005 4.1.1: steps of 2 dB
+     * from 43 dBm on 850 and 900, from 30 dBm on 1800 and 1900).
+     */
+    private fun gsmCamping(tree: AsnNode, out: MutableList<MessageFact>) {
+        tree.find("rxlevAccessMin")?.value?.removeSuffix(" dBm")?.let { out += MessageFact(FactKind.CAMP_LEVEL, it.replace('-', '−')) }
+        val step = tree.find("msTxpwrMaxCch")?.value?.toIntOrNull() ?: return
+        val high = when (nowChannel?.let(::gsmBandForArfcn) ?: if (nowChannel in 512..810) 1800 else return) {
+            850, 900 -> (43 - 2 * step).takeIf { step in 2..19 }
+            else -> (30 - 2 * step).takeIf { step in 0..15 }
+        }
+        high?.let { out += MessageFact(FactKind.CELL_UPLINK_POWER, it.toString()) }
+    }
+
+    /** A 2G measurement report (44.018 10.5.2.20), twice a second in a call: the serving cell and the strongest neighbours by BSIC. */
+    private fun gsmReport(tree: AsnNode, out: MutableList<MessageFact>) {
+        val results = tree.find("measurementResults") ?: return
+        val cells = results.children.filter { it.name.startsWith("neighbour") && it.children.isNotEmpty() }.mapNotNull { neighbour ->
+            val code = neighbour.child("bsic")?.value ?: return@mapNotNull null
+            val level = neighbour.child("rxlev")?.value?.removeSuffix(" dBm")?.toIntOrNull()
+            // Written as its two colour codes, NCC and BCC.
+            val station = code.toIntOrNull(8)
+            Triple(listOfNotNull("BSIC $code", level?.let(::dbm)).joinToString(" "), station, level)
+        }
+        val valid = results.child("measValid")?.value == "valid"
+        val here = listOfNotNull(
+            results.child("rxlevFullServingCell")?.value?.takeIf { valid }?.replace('-', '−'), results.child("rxqualFullServingCell")?.value?.takeIf { valid }?.let { "RxQual $it" },
+        )
+        val listed = cells.take(2).joinToString(", ") { it.first } + if (cells.size > 2) " +${cells.size - 2}" else ""
+        val text = (here + listed).filter { it.isNotEmpty() }.joinToString(" · ")
+        if (text.isNotEmpty()) out += MessageFact(FactKind.MEAS, text, cells = cells.flatMap { (_, station, level) -> cellAt(Rat.GSM, null, station?.toString(), level) })
+    }
+
     /** Speech codec of a channel mode (TS 44.018 §10.5.2.6): FR/HR, EFR, AMR, AMR-WB. */
     private fun gsmCodec(mode: String, out: MutableList<MessageFact>) {
         out += when (mode) {
@@ -1628,10 +2090,11 @@ class MessageFacts {
         out += MessageFact(FactKind.PACKET_CHANNEL, listOfNotNull("$way $technology", coding, slots?.takeIf { it > 0 }?.let { "$it TS" }).joinToString(" "))
     }
 
-    /** Timing advance in bit periods and as distance: 554 m per step (TS 45.010). */
+    /** Timing advance in bit periods and as distance: 554 m per step (TS 45.010); 0 is anywhere within the first step. */
     private fun timingAdvance(value: String?, out: MutableList<MessageFact>) {
         val steps = value?.toIntOrNull() ?: return
-        out += MessageFact(FactKind.TIMING_ADVANCE, steps.toString(), String.format(java.util.Locale.US, "%.1f", steps * 0.554))
+        out += if (steps == 0) MessageFact(FactKind.TIMING_ADVANCE_NEAR, "0", "0.6")
+        else MessageFact(FactKind.TIMING_ADVANCE, steps.toString(), String.format(java.util.Locale.US, "%.1f", steps * 0.554))
     }
 
     // ── 2G RLC/MAC (RlcMacTree) ─────────────────────────────────────────
@@ -1654,6 +2117,10 @@ class MessageFacts {
             "Packet Uplink Ack/Nack" -> changed(uplinkCoding, message.sim, coding)?.let { out += MessageFact(FactKind.UPLINK_CODING, it) }
             "Packet Access Reject" -> out += MessageFact(FactKind.REJECTED)
         }
+        // Broadcast messages sent to a phone busy with data, ending in this one (BroadcastJoiner).
+        tree.child("assembledSystemInformation")?.children?.filter { it.name == "BCCH" }?.forEach { block ->
+            block.child("messageType")?.value?.let { gsmRr(words(it), block, out) }
+        }
         if (message.name != "Packet Timeslot Reconfigure") timingAdvance(value("timingAdvanceValue"), out)
     }
 
@@ -1670,11 +2137,24 @@ class MessageFacts {
             }
             while (known.size > 6) known.remove(known.first())
         }
+        root.child("facility")?.value?.let { facility ->
+            Supplementary.ussd(facility)?.let { out += MessageFact(FactKind.USSD, it) }
+            Supplementary.callerName(facility)?.let { out += MessageFact(FactKind.CALLER_NAME, it) }
+        }
+        // First messages of a connection go before ciphering.
+        if (name in OPENS && root.child("mobileIdentity")?.child("type")?.value == "IMSI") out += MessageFact(FactKind.IMSI_SENT)
         when (name) {
             "Location Updating Request" -> when (code(value("locationUpdatingType"))) {
                 0 -> out += MessageFact(FactKind.TAU_NEW_AREA)
                 1 -> out += MessageFact(FactKind.TAU_PERIODIC)
                 2 -> out += MessageFact(FactKind.REGISTRATION)
+            }
+            "Location Updating Accept", "Attach Accept", "Routing Area Update Accept" -> {
+                // GMM: CS refused in a combined attach or update.
+                value("gmmCause")?.let { out += MessageFact(FactKind.CS_REFUSED, words(it)) }
+                root.child("equivalentPlmns")?.children?.mapNotNull { it.value }?.takeIf { it.isNotEmpty() }?.let { out += MessageFact(FactKind.EQUIVALENT_NETWORKS, it.joinToString(", ")) }
+                emergencyNumbers(root.child("emergencyNumberList"))?.let { out += MessageFact(FactKind.EMERGENCY_NUMBERS, it) }
+                periodic(value("periodicRaUpdateTimer"), out)
             }
             "Location Updating Reject", "CM Service Reject" -> value("rejectCause")?.let { out += MessageFact(FactKind.REJECTED_BECAUSE, words(it)) }
             "CM Service Request" -> when (code(value("cmServiceType"))) {
@@ -1684,6 +2164,7 @@ class MessageFacts {
                 8 -> out += MessageFact(FactKind.CAUSE_SS)
             }
             "Identity Request" -> identityAsked(value("identityType"), out)
+            "Identity Response" -> identityGiven(root.child("mobileIdentity"), out)
             "Authentication Reject", "Authentication and Ciphering Reject" -> out += MessageFact(FactKind.AUTH_REJECTED)
             "MM Information", "GMM Information" -> {
                 (value("fullNameForNetwork") ?: value("shortNameForNetwork"))?.trim()?.takeIf { it.isNotEmpty() }?.let { out += MessageFact(FactKind.NETWORK_NAME, it) }
@@ -1739,7 +2220,16 @@ class MessageFacts {
     private fun umtsRrc(name: String, tree: AsnNode, uplink: Boolean?, out: MutableList<MessageFact>) {
         fun value(field: String) = tree.find(field)?.value
         when (name) {
-            "RRC Connection Request" -> value("establishmentCause")?.let { umtsCause(it, out) }
+            "RRC Connection Request" -> {
+                umtsMeasurements.clear(nowSim)
+                value("establishmentCause")?.let { umtsCause(it, out) }
+            }
+            "Measurement Control" -> {
+                umtsMeasurements.order(nowSim, tree, out)
+                umtsMeasurements.gaps(nowSim, tree, out)
+            }
+            "Measurement Report" -> umtsMeasurements.report(nowSim, nowChannel, tree, out)
+            "RRC Connection Setup Complete", "UE Capability Information" -> umtsCapabilities(tree, out)
             "RRC Connection Reject" -> {
                 if (value("rejectionCause") == "congestion") out += MessageFact(FactKind.CONGESTION)
                 out += value("waitTime")?.takeIf { it != "0" }?.let { MessageFact(FactKind.REJECTED_WAIT, it) } ?: MessageFact(FactKind.REJECTED)
@@ -1804,28 +2294,75 @@ class MessageFacts {
                 val inner = nas.child("messageType")?.value?.substringAfter('(', "")?.substringBefore(')')
                 if (inner != null && inner in GSM_NAS) gsmNas(inner, nas, uplink, out)
             }
-            "MIB" -> tree.find("plmn-Identity")?.let { plmnList(listOf(it)).firstOrNull() }?.let { out += MessageFact(FactKind.CELL, it) }
-            "SysInfoType 3" -> umtsSib3(tree, out)
-            "SysInfoType 19" -> umtsSib19(tree, out)
+            "MIB" -> umtsBlock("MIB", tree, out)
             // An unnamed extension block: a 19 by its decoded type.
-            com.efira.app.modem.qc.L3.UMTS_EXTENSION_SIB -> if (tree.name == "SysInfoType19") umtsSib19(tree, out)
+            com.efira.app.modem.qc.L3.UMTS_EXTENSION_SIB -> umtsBlock(tree.name.removePrefix("SysInfoType"), tree, out)
+            // Whole blocks inside, and those that end here after several messages (BroadcastJoiner).
             "System Information-BCH" -> {
-                // Whole SI blocks inside: SIB3 and SIB19 are informative.
-                tree.find("completeSIB-List")?.children.orEmpty().forEach { item ->
-                    when (item.child("sib-Type")?.value) {
-                        "systemInformationBlockType3" -> item.child("sib-Data-variable")?.let { umtsSib3(it, out) }
-                        "systemInformationBlockType19" -> item.child("sib-Data-variable")?.let { umtsSib19(it, out) }
-                    }
+                tree.walk { node ->
+                    val data = node.child("sib-Data-variable") ?: node.child("sib-Data-fixed")
+                    if (data != null && data.children.isNotEmpty()) node.child("sib-Type")?.value?.let { umtsBlock(blockNumber(it), data, out) }
+                    data == null
                 }
+                tree.child("assembledSystemInformation")?.children?.forEach { umtsBlock(blockNumber(it.name), it, out) }
             }
             else -> {
                 // Bearers and the resulting RRC state, HSPA, CS (voice) bearer.
+                if (name.startsWith("SysInfoType ")) {
+                    umtsBlock(name.removePrefix("SysInfoType "), tree, out)
+                    return
+                }
                 umtsState(tree, out)
+                umtsMeasurements.gaps(nowSim, tree, out)
                 if (name == "Radio Bearer Setup" && tree.find("cn-DomainIdentity")?.value == "cs-domain") out += MessageFact(FactKind.CS_BEARER)
                 umtsHspa(tree, out)
             }
         }
-        if (name == "RRC Connection Setup" || name.startsWith("Cell Update Confirm")) umtsState(tree, out)
+    }
+
+    /** "systemInformationBlockType5" as "5", the master block as "MIB". */
+    private fun blockNumber(type: String): String = if (type == "masterInformationBlock") "MIB" else type.removePrefix("systemInformationBlockType")
+
+    /** A 3G system information block by its number. */
+    private fun umtsBlock(number: String, sib: AsnNode, out: MutableList<MessageFact>) {
+        when (number) {
+            "MIB" -> {
+                val own = sib.find("plmn-Identity")
+                val shared = sib.find("multiplePLMN-List")
+                // Shared networks may leave out the MCC, the master block's own then.
+                val networks = plmnList(listOfNotNull(own) + shared?.child("multiplePLMNs")?.children.orEmpty())
+                networks.firstOrNull()?.let { out += MessageFact(FactKind.CELL, it) }
+                val listed = (if (shared != null && shared.child("mibPLMN-Identity")?.value != "true") networks.drop(1) else networks).distinct()
+                if (listed.size > 1) out += MessageFact(FactKind.SHARED_NETWORK, listed.joinToString(", "))
+            }
+            "1" -> periodic(sib.find("t3212")?.value, out)
+            "3" -> umtsSib3(sib, out)
+            "5" -> {
+                sib.find("primaryCPICH-TX-Power")?.value?.let { out += MessageFact(FactKind.REFERENCE_POWER, it.replace('-', '−')) }
+                val fast = listOfNotNull("HSDPA".takeIf { sib.find("hsdpa-CellIndicator")?.value == "hsdpa-CapableCell" }, "HSUPA".takeIf { sib.find("edch-CellIndicator")?.value == "edch-CapableCell" })
+                if (fast.isNotEmpty()) out += MessageFact(FactKind.HSPA_CELL, fast.joinToString("/"))
+            }
+            // Total power the cell hears: the busier, the higher.
+            "7" -> sib.find("ul-Interference")?.value?.let { out += MessageFact(FactKind.UPLINK_NOISE, it.replace('-', '−')) }
+            "19" -> umtsSib19(sib, out)
+        }
+    }
+
+    /** 3G capabilities in a line: HSDPA and HSUPA by category (the highest of those given, one per release), LTE if it has it. */
+    private fun umtsCapabilities(tree: AsnNode, out: MutableList<MessageFact>) {
+        var down = 0
+        var up = 0
+        var lte = false
+        tree.walk { node ->
+            when {
+                node.name.startsWith("hsdsch-physical-layer-category") -> down = maxOf(down, node.value?.toIntOrNull() ?: 0)
+                node.name.startsWith("edch-PhysicalLayerCategory") -> up = maxOf(up, node.value?.toIntOrNull() ?: 0)
+                node.name == "supportOfEUTRAFDD" || node.name == "supportOfEUTRATDD" -> lte = true
+            }
+            true
+        }
+        val parts = listOfNotNull(if (down > 0) "HSDPA Cat $down" else null, if (up > 0) "HSUPA Cat $up" else null, "LTE".takeIf { lte })
+        if (parts.isNotEmpty()) out += MessageFact(FactKind.CAPS_SENT, parts.joinToString(" · "))
     }
 
     private fun umtsCause(value: String, out: MutableList<MessageFact>) {
@@ -1883,14 +2420,18 @@ class MessageFacts {
         }
         if (dual) out += MessageFact(FactKind.DC_HSDPA) else if (hsdpa) out += MessageFact(FactKind.HSDPA)
         if (hsupa) out += MessageFact(FactKind.HSUPA)
+        link(FactKind.UMTS_LINK, listOfNotNull("↓64QAM".takeIf { tree.find("dl-64QAM-Configured")?.value == "true" }, "↑16QAM".takeIf { tree.find("ul-16QAM-Settings") != null }), out)
     }
 
-    /** SIB3: cell ID (RNC and CID of its 28 bits) and barring. */
+    /** SIB3: cell ID (RNC and CID of its 28 bits), barring, the level to camp on and the power allowed. */
     private fun umtsSib3(sib: AsnNode, out: MutableList<MessageFact>) {
         sib.find("cellIdentity")?.value?.let(ReadableTree::bits)?.takeIf { it.second == 28 }?.first?.let { id ->
             out += MessageFact(FactKind.CELL, "RNC ${id ushr 16} · CID ${id and 0xFFFF}", cells = listOf(NamedCell(Rat.WCDMA, nowChannel ?: -1, id = id)))
         }
         if (sib.find("cellBarred")?.children?.firstOrNull()?.name == "barred") out += MessageFact(FactKind.CELL_BARRED)
+        // Qrxlevmin in 2 dBm steps from the odd values (25.304 5.2.6.1).
+        sib.find("q-RxlevMin")?.value?.toIntOrNull()?.let { out += MessageFact(FactKind.CAMP_LEVEL, (it * 2 + 1).toString().replace('-', '−')) }
+        sib.find("maxAllowedUL-TX-Power")?.value?.let { out += MessageFact(FactKind.CELL_UPLINK_POWER, it.replace('-', '−')) }
     }
 
     /** SIB19: LTE reselection carriers, highest priority first. */
@@ -1941,7 +2482,7 @@ class MessageFacts {
                             val seconds = Regex(";\\s*expires=(\\d+)", RegexOption.IGNORE_CASE).find(sip.header("Contact", "m").orEmpty())?.groupValues?.get(1)?.toIntOrNull()
                                 ?: sip.header("Expires")?.toIntOrNull()
                             out += if (seconds == 0) MessageFact(FactKind.IMS_SIGNED_OUT)
-                            else seconds?.let { MessageFact(FactKind.IMS_REGISTERED, ((it + 30) / 60).toString()) } ?: MessageFact(FactKind.IMS_REGISTERED, "?")
+                            else seconds?.let { MessageFact(FactKind.IMS_REGISTERED, ((it + 30) / 60).toString()) } ?: MessageFact(FactKind.IMS_REGISTERED_ANY)
                         }
                         // The usual first response: the network's challenge, answered by a new REGISTER.
                         status == 401 || status == 407 -> out += MessageFact(FactKind.IMS_CHALLENGE)
@@ -1971,7 +2512,7 @@ class MessageFacts {
                 codec(text)?.takeIf { message.uplink == false }?.let { out += it }
             }
             "BYE" -> out += reason(sip.header("Reason"))?.let { MessageFact(FactKind.CALL_END_REASON, it) } ?: MessageFact(FactKind.CALL_END)
-            "CANCEL" -> out += MessageFact(FactKind.CALL_CANCEL)
+            "CANCEL" -> out += reason(sip.header("Reason"))?.let { MessageFact(FactKind.CALL_CANCEL_REASON, it) } ?: MessageFact(FactKind.CALL_CANCEL)
             "REGISTER" -> {
                 out += MessageFact(if (sip.header("Expires")?.trim() == "0") FactKind.IMS_DEREGISTER else FactKind.IMS_REGISTER)
                 access(sip)?.let { out += it }
@@ -1993,6 +2534,12 @@ class MessageFacts {
                 if (method == "UPDATE" && Regex("(?m)^a=(sendonly|inactive)\\s*$").containsMatchIn(text)) out += MessageFact(FactKind.CALL_HOLD)
                 codec(text)?.let { out += it }
             }
+        }
+        // The phone's own position (PIDF-LO, RFC 6442), sent when registering and in emergency calls: a GML point,
+        // latitude first; 0 0 where it has none.
+        if (sip.method != null && message.uplink == true && "pos>" in text) GML_POINT.find(text)?.let { point ->
+            val (latitude, longitude) = point.destructured
+            if (latitude.toDouble() != 0.0 || longitude.toDouble() != 0.0) out += MessageFact(FactKind.POSITION_SENT_AT, PlaceValues.written(latitude.toDouble(), longitude.toDouble()))
         }
     }
 
@@ -2074,8 +2621,13 @@ class MessageFacts {
         val maps = lines.filter { it.startsWith("a=rtpmap:") }.associate { line ->
             line.removePrefix("a=rtpmap:").substringBefore(' ').toIntOrNull() to line.substringAfter(' ').substringBefore('/').trim()
         }
-        val name = types.firstNotNullOfOrNull { type -> maps[type]?.takeIf { !it.equals("telephone-event", ignoreCase = true) } } ?: return null
-        return if (name.equals("EVS", true) || name.equals("AMR-WB", true)) MessageFact(FactKind.CODEC_HD, name) else MessageFact(FactKind.CODEC, name)
+        val chosen = types.firstOrNull { type -> maps[type]?.equals("telephone-event", ignoreCase = true) == false } ?: return null
+        val name = maps.getValue(chosen)
+        if (name.equals("AMR-WB", true)) return MessageFact(FactKind.CODEC_HD, name)
+        if (!name.equals("EVS", true)) return MessageFact(FactKind.CODEC, name)
+        // EVS: the widest audio band agreed (26.445 A.3.3.1), "nb-swb" up to 16 kHz; without the parameter any may be used.
+        val band = lines.firstOrNull { it.startsWith("a=fmtp:$chosen ") }?.let { EVS_BAND.find(it) }?.groupValues?.get(1)?.substringAfterLast('-')?.uppercase()
+        return MessageFact(FactKind.CODEC_HD, listOfNotNull(name, band).joinToString(" "))
     }
 
     /** "+4915112345678" from "<sip:+4915112345678@ims…>" or "<tel:+49…>"; null if anonymous. */
@@ -2106,8 +2658,7 @@ class MessageFacts {
         return listOf(NamedCell(rat, channel ?: -1, number, band = band ?: -1, level = level))
     }
 
-    private fun neighbour(rat: Rat, pci: String?, level: Int?): Neighbour =
-        Neighbour(listOfNotNull(pci?.let { "PCI $it" }, level?.let(::dbm)).joinToString(" "), rat, pci, level)
+    private fun neighbour(rat: Rat, pci: String?, reading: Reading): Neighbour = Neighbour(pci?.let { "PCI $it" }.orEmpty(), rat, pci, reading)
 
     /** A BSIC as one number, NCC × 8 + BCC. */
     private fun stationCode(cell: AsnNode): Int? {
@@ -2142,11 +2693,6 @@ class MessageFacts {
 
     private fun nrRsrp(reported: Int): String = dbm(nrDbm(reported))
 
-    private fun dbm(level: Int): String = "$level dBm".replace('-', '−')
-
-    /** A quality in half dB: "−9 dB", "−13.5 dB". */
-    private fun decibels(halves: Int): String = ((if (halves % 2 == 0) (halves / 2).toString() else (halves / 2.0).toString()) + " dB").replace('-', '−')
-
     private fun cell(parts: List<String>, out: MutableList<MessageFact>, named: NamedCell? = null) {
         if (parts.isNotEmpty()) out += MessageFact(FactKind.CELL, parts.joinToString(" · "), cells = listOfNotNull(named))
     }
@@ -2168,14 +2714,19 @@ class MessageFacts {
         out += MessageFact(kind)
     }
 
-    private fun drop(value: String, out: MutableList<MessageFact>) {
+    /** A drop, in the new cell: why, and the cell lost, by its code; its carrier from the messages before, if they were its. */
+    private fun drop(sim: Int, tree: AsnNode, rat: Rat, out: MutableList<MessageFact>) {
         out += MessageFact(
-            when (value) {
+            when (tree.find("reestablishmentCause")?.value ?: return) {
                 "handoverFailure" -> FactKind.DROP_HANDOVER
                 "reconfigurationFailure" -> FactKind.DROP_RECONFIGURATION
                 else -> FactKind.DROP
             },
         )
+        val code = tree.find("ue-Identity")?.number("physCellId") ?: return
+        val cell = connected[sim]?.lastOrNull { it.rat == rat && it.code == code } ?: NamedCell(rat, code = code)
+        val carrier = cell.channel.takeIf { it >= 0 }?.let { if (rat == Rat.LTE) lteLabel(it) else nrLabel(it.toLong()) }
+        out += MessageFact(FactKind.LOST_CELL, listOfNotNull(carrier, "PCI $code").joinToString(" · "), cells = listOf(cell))
     }
 
     /**
@@ -2203,6 +2754,18 @@ class MessageFacts {
         }
     }
 
+    /** The 5G leg's own level when it failed (38.331 MeasResultSCG-Failure): weak, or lost for another reason. */
+    private fun lostLevel(tree: AsnNode, out: MutableList<MessageFact>) {
+        val item = tree.find("measResultPerMOList")?.children?.firstOrNull { it.child("measResultServingCell") != null } ?: return
+        val cell = item.child("measResultServingCell")
+        val values = cell?.child("measResult")?.child("cellResults")?.child("resultsSSB-Cell") ?: return
+        val channel = item.number("ssbFrequency")
+        val code = cell.number("physCellId")
+        val reading = Reading(values.number("rsrp")?.let(::nrDbm), values.number("rsrq")?.let { it - 87 })
+        val text = listOfNotNull(channel?.let { nrLabel(it.toLong()) }, code?.let { "PCI $it" }, reading.text(Measured.QUALITY)).joinToString(" · ")
+        if (reading.level != null) out += MessageFact(FactKind.LOST_LEVEL, text, cells = cellAt(Rat.NR, channel, code?.toString(), reading.level))
+    }
+
     /** A failure type as a short token: "T310", "RACH", "RLC", else the field's value. */
     private fun failureToken(value: String): String = when (value) {
         "t310-Expiry" -> "T310"
@@ -2212,9 +2775,11 @@ class MessageFacts {
         else -> value
     }
 
-    /** Target of a reconfigurationWithSync: "n78 · PCI 748 · 90 MHz"; without common config, the previous cell. */
-    private fun nrSync(kind: FactKind, sync: AsnNode, sim: Int): MessageFact =
-        synced(sync, sim).let { MessageFact(kind, it?.text ?: "NR", cells = listOfNotNull(it?.cell)) }
+    /** Target of a reconfigurationWithSync, "n78 · PCI 748 · 90 MHz" (without common config the previous cell), and its beams. */
+    private fun nrSync(kind: FactKind, sync: AsnNode, sim: Int, out: MutableList<MessageFact>) {
+        out += synced(sync, sim).let { MessageFact(kind, it?.text ?: "NR", cells = listOfNotNull(it?.cell)) }
+        beams(sync.child("spCellConfigCommon")?.child("ssb-PositionsInBurst"), out)
+    }
 
     private fun synced(sync: AsnNode, sim: Int): SyncedCell? {
         val common = sync.child("spCellConfigCommon") ?: return nrCells[sim]
@@ -2247,6 +2812,13 @@ class MessageFacts {
             "+" + label + if (more.isEmpty()) "" else " (${more.joinToString(", ")})"
         }
         aggregation(FactKind.NR_CA, FactKind.NR_CA_RELEASED, added, released, addedCells, out)
+        secondaryLinks(
+            tree.find("sCellToAddModList")?.children.orEmpty().map { item ->
+                val index = item.number("sCellIndex")
+                (cells[index] ?: "SCell ${index ?: "?"}") to nrSettings(item.child("sCellConfigDedicated"))
+            },
+            out,
+        )
     }
 
     /**
@@ -2258,52 +2830,71 @@ class MessageFacts {
     }
 
     /**
-     * Speed-limiting settings in a PCell's dedicated configuration (DL/UL 256QAM tables, DL layers, UL MIMO, NR UL
-     * waveform), reported on every message that sets them: a fact shown only once would look missing on later
-     * connections. Stateless: only what the message itself carries.
+     * Speed-limiting settings in a primary cell's dedicated configuration, reported on every message that sets them: a
+     * fact shown only once would look missing on later connections. Stateless: only what the message itself carries.
      */
-    private fun link(nr: Boolean, dedicated: AsnNode?, out: MutableList<MessageFact>) {
-        dedicated ?: return
-        val parts = ArrayList<String>(3)
-        if (nr) {
-            // Each BWP has its own PDSCH/PUSCH configuration (the initial one often lacks the table); read by fixed
-            // path, as the configuration is large and searching it per message is costly.
-            fun shared(holder: AsnNode?, initial: String, added: String, config: String): List<AsnNode> =
-                (listOfNotNull(holder?.child(initial)) + holder?.child(added)?.children.orEmpty().mapNotNull { it.child("bwp-Dedicated") })
-                    .mapNotNull { part -> part.child(config)?.let { it.child("setup") ?: it } }
-            val down = shared(dedicated, "initialDownlinkBWP", "downlinkBWP-ToAddModList", "pdsch-Config")
-            val up = shared(dedicated.child("uplinkConfig"), "initialUplinkBWP", "uplinkBWP-ToAddModList", "pusch-Config")
-            if (down.any { it.child("mcs-Table-r17")?.value == "qam1024" }) parts += "↓1024QAM"
-            else if (down.any { it.child("mcs-Table")?.value == "qam256" }) parts += "↓256QAM"
-            // Max DL MIMO layers where the cell gives them (Rel-16): "4×4", as for CA.
-            dedicated.child("pdsch-ServingCellConfig")?.let { it.child("setup") ?: it }?.child("maxMIMO-Layers")?.value?.toIntOrNull()
-                ?.takeIf { it > 1 }?.let { parts += "↓$it×$it" }
-            // The UL MCS table depends on the waveform: mcs-TableTransformPrecoder with the transform precoder on
-            // (DFT-s-OFDM), mcs-Table with it off; if unspecified, the RACH configuration's choice applies.
-            fun to256(config: AsnNode): Boolean {
-                val plain = config.child("mcs-Table")?.value == "qam256"
-                val precoded = config.child("mcs-TableTransformPrecoder")?.value == "qam256"
-                return when (config.child("transformPrecoder")?.value) {
-                    "enabled" -> precoded
-                    "disabled" -> plain
-                    else -> plain || precoded
-                }
+    private fun link(kind: FactKind, settings: List<String>, out: MutableList<MessageFact>) {
+        if (settings.isNotEmpty()) out += MessageFact(kind, settings.joinToString(" · "))
+    }
+
+    /** The same settings of secondary cells ([cells]: carrier and settings): each with the carriers that have it. */
+    private fun secondaryLinks(cells: List<Pair<String, List<String>>>, out: MutableList<MessageFact>) {
+        val carriers = LinkedHashMap<String, LinkedHashSet<String>>()
+        for ((carrier, settings) in cells) for (setting in settings) carriers.getOrPut(setting) { LinkedHashSet() } += carrier
+        link(FactKind.SCELL_LINK, carriers.entries.sortedBy { it.key.startsWith("↑") }.map { (setting, on) -> "$setting ${on.joinToString("/")}" }, out)
+    }
+
+    /**
+     * An NR cell's settings (38.331 ServingCellConfig): the DL and UL MCS tables, DL layers, UL MIMO and waveform. Each
+     * BWP has its own PDSCH and PUSCH configuration (the initial one often lacks the table); read by fixed path, as the
+     * configuration is large and searching it per message is costly.
+     */
+    private fun nrSettings(dedicated: AsnNode?): List<String> {
+        dedicated ?: return emptyList()
+        val parts = ArrayList<String>(4)
+        fun shared(holder: AsnNode?, initial: String, added: String, config: String): List<AsnNode> =
+            (listOfNotNull(holder?.child(initial)) + holder?.child(added)?.children.orEmpty().mapNotNull { it.child("bwp-Dedicated") })
+                .mapNotNull { part -> part.child(config)?.let { it.child("setup") ?: it } }
+        val down = shared(dedicated, "initialDownlinkBWP", "downlinkBWP-ToAddModList", "pdsch-Config")
+        val up = shared(dedicated.child("uplinkConfig"), "initialUplinkBWP", "uplinkBWP-ToAddModList", "pusch-Config")
+        if (down.any { it.child("mcs-Table-r17")?.value == "qam1024" }) parts += "↓1024QAM"
+        else if (down.any { it.child("mcs-Table")?.value == "qam256" }) parts += "↓256QAM"
+        // Max DL MIMO layers where the cell gives them: "4×4", as for CA.
+        dedicated.child("pdsch-ServingCellConfig")?.let { it.child("setup") ?: it }?.number("maxMIMO-Layers")?.takeIf { it > 1 }?.let { parts += "↓$it×$it" }
+        // The UL MCS table depends on the waveform: mcs-TableTransformPrecoder with the transform precoder on
+        // (DFT-s-OFDM), mcs-Table with it off; if unspecified, the RACH configuration's choice applies.
+        fun to256(config: AsnNode): Boolean {
+            val plain = config.child("mcs-Table")?.value == "qam256"
+            val precoded = config.child("mcs-TableTransformPrecoder")?.value == "qam256"
+            return when (config.child("transformPrecoder")?.value) {
+                "enabled" -> precoded
+                "disabled" -> plain
+                else -> plain || precoded
             }
-            if (up.any(::to256)) parts += "↑256QAM"
-            if (up.any { (it.child("maxRank")?.value?.toIntOrNull() ?: 1) > 1 }) parts += "↑MIMO"
-            // UL waveform: DFT-s-OFDM (transform precoder on) reaches further, CP-OFDM carries more. Networks switch
-            // with signal conditions, using a message that carries nothing else.
-            when (up.mapNotNull { it.child("transformPrecoder")?.value }.toSet()) {
-                setOf("enabled") -> parts += "↑DFT-s-OFDM"
-                setOf("disabled") -> parts += "↑CP-OFDM"
-            }
-        } else {
-            // LTE: DL 256QAM CQI table (Rel-12) or 1024QAM (Rel-15); UL 256QAM setup or release (Rel-14).
-            if (dedicated.find("altCQI-Table-1024QAM-r15") != null) parts += "↓1024QAM"
-            else if (dedicated.find("altCQI-Table-r12") != null) parts += "↓256QAM"
-            dedicated.find("enable256QAM-r14")?.children?.firstOrNull()?.let { parts += if (it.name == "setup") "↑256QAM" else "↑256QAM off" }
         }
-        if (parts.isNotEmpty()) out += MessageFact(if (nr) FactKind.NR_LINK else FactKind.LTE_LINK, parts.joinToString(" · "))
+        if (up.any(::to256)) parts += "↑256QAM"
+        if (up.any { (it.number("maxRank") ?: 1) > 1 }) parts += "↑MIMO"
+        // UL waveform: DFT-s-OFDM (transform precoder on) reaches further, CP-OFDM carries more. Networks switch with
+        // signal conditions, using a message that carries nothing else.
+        when (up.mapNotNull { it.child("transformPrecoder")?.value }.toSet()) {
+            setOf("enabled") -> parts += "↑DFT-s-OFDM"
+            setOf("disabled") -> parts += "↑CP-OFDM"
+        }
+        return parts
+    }
+
+    /**
+     * An LTE cell's settings (36.331 PhysicalConfigDedicated): the transmission mode of a primary cell (36.213 7.1), the
+     * DL 256QAM (Rel-12) or 1024QAM (Rel-15) CQI table, four layers ([antenna], the Rel-10 field for them beside the
+     * configuration), UL 256QAM set up or released (Rel-14).
+     */
+    private fun lteSettings(dedicated: AsnNode?, antenna: AsnNode?, primary: Boolean): List<String> {
+        val parts = ArrayList<String>(4)
+        if (primary) (dedicated?.find("transmissionMode-r10") ?: dedicated?.find("transmissionMode"))?.value?.let { parts += "TM" + it.removePrefix("tm").substringBefore('-') }
+        if (dedicated?.find("altCQI-Table-1024QAM-r15") != null) parts += "↓1024QAM" else if (dedicated?.find("altCQI-Table-r12") != null) parts += "↓256QAM"
+        if (antenna?.child("maxLayersMIMO-r10")?.value == "fourLayers") parts += "↓4×4"
+        dedicated?.find("enable256QAM-r14")?.children?.firstOrNull()?.let { parts += if (it.name == "setup") "↑256QAM" else "↑256QAM off" }
+        return parts
     }
 
     /**
@@ -2437,7 +3028,8 @@ class MessageFacts {
         return WIDTHS_MHZ.firstOrNull { nrMaxResourceBlocks(range, spacing, it) == blocks }
     }
 
-    private fun lteLabel(earfcn: Int): String = lteBandForEarfcn(earfcn)?.let { "B$it" } ?: "LTE $earfcn"
+    /** 65535 stands for a channel past it, given in a field of its own; without that field only the RAT is known. */
+    private fun lteLabel(earfcn: Int): String = lteBandForEarfcn(earfcn)?.let { "B$it" } ?: if (earfcn == MAX_EARFCN) "LTE" else "LTE $earfcn"
 
     private fun lteCarrier(earfcn: Int): String = lteBandForEarfcn(earfcn)?.let { "B$it · $earfcn" } ?: "LTE $earfcn"
 
@@ -2472,12 +3064,6 @@ class MessageFacts {
         else -> if (target.startsWith("cdma2000")) "CDMA" else null
     }
 
-    private fun priority(item: AsnNode, field: String): Double? {
-        val whole = item.child(field)?.value?.toIntOrNull() ?: return null
-        val tenths = item.children.firstOrNull { it.name.startsWith("cellReselectionSubPriority") }?.value?.removePrefix("oDot")?.toIntOrNull() ?: 0
-        return whole + tenths / 10.0
-    }
-
     /** "0.95" from p95: the pass rate in percent. */
     private fun pass(node: AsnNode, field: String): String = node.child(field)?.value?.removePrefix("p")?.toIntOrNull()?.toString() ?: "?"
 
@@ -2497,6 +3083,8 @@ class MessageFacts {
 
     private fun AsnNode.child(name: String): AsnNode? = children.firstOrNull { it.name == name }
 
+    private fun AsnNode.number(name: String): Int? = child(name)?.value?.toIntOrNull()
+
     companion object {
         private val LTE_RRC = setOf(
             "System Information Block Type 1", "System Information", "RRC Connection Request", "RRC Connection Resume Request", "RRC Connection Reject",
@@ -2507,7 +3095,7 @@ class MessageFacts {
             "RRC Connection Setup Complete", "RRC Connection Reconfiguration Complete", "RRC Connection Reestablishment Complete", "RRC Connection Resume Complete",
         )
         private val NR_RRC = setOf(
-            "MIB", "SIB1", "System Information", "SIB2", "SIB4", "SIB5", "RRC Setup Request", "RRC Setup", "RRC Resume Request", "RRC Resume Request 1", "RRC Reject",
+            "MIB", "SIB1", "System Information", "SIB2", "SIB4", "SIB5", "SIB6", "SIB7", "SIB8", "RRC Setup Request", "RRC Setup", "RRC Resume Request", "RRC Resume Request 1", "RRC Reject",
             "RRC Reestablishment Request", "Security Mode Command", "RRC Release", "RRC Reconfiguration", "RRC Reconfiguration (PDU)",
             "SCG Failure Information", "MCG Failure Information", "Mobility From NR Command", "Measurement Report", "Paging",
             "UE Capability Enquiry", "Radio Bearer Config (PDU)", "UE Information Response", "UE Assistance Information", "Failure Information",
@@ -2517,20 +3105,30 @@ class MessageFacts {
         private val LTE_NAS = setOf(
             "Attach Accept", "Tracking Area Update Accept", "EMM Information", "Activate Default EPS Bearer Context Request",
             "Activate Dedicated EPS Bearer Context Request", "Extended Service Request", "CS Service Notification", "Tracking Area Update Request",
-            "Security Mode Command", "Identity Request",
+            "Security Mode Command", "Identity Request", "Identity Response",
             "Attach Request", "Attach Reject", "Tracking Area Update Reject", "Service Reject", "Security Mode Reject", "Authentication Failure",
             "Detach Request", "PDN Connectivity Reject", "PDN Disconnect Reject", "Bearer Resource Allocation Reject",
             "Bearer Resource Modification Reject", "Activate Default EPS Bearer Context Reject", "Activate Dedicated EPS Bearer Context Reject",
             "Modify EPS Bearer Context Reject", "Deactivate EPS Bearer Context Request", "Modify EPS Bearer Context Request",
             "PDN Connectivity Request", "ESM Information Response", "Uplink NAS Transport", "Downlink NAS Transport",
+            "Uplink Generic NAS Transport", "Downlink Generic NAS Transport",
         )
         private val GSM_RR = setOf(
             "System Information Type 3", "System Information Type 6", "Channel Request", "EGPRS Packet Channel Request",
             "Immediate Assignment Reject", "Channel Release",
             "Ciphering Mode Command", "Assignment Command", "Channel Mode Modify", "Handover Command", "Inter System To Utran Handover Command",
-            "System Information Type 1", "System Information Type 2", "System Information Type 4", "System Information Type 13", "Immediate Assignment",
+            "System Information Type 1", "System Information Type 2", "System Information Type 4", "System Information Type 13", "System Information Type 2quater",
+            "Measurement Report", "Immediate Assignment",
             "Physical Information", "Paging Request Type 1", "Paging Request Type 2", "Paging Request Type 3", "Handover Failure", "Assignment Failure",
         )
+        private val EVS_BAND = Regex("[ ;]bw(?:-recv)?=([a-z-]+)", RegexOption.IGNORE_CASE)
+        private val GML_POINT = Regex("<(?:\\w+:)?pos>\\s*(-?\\d+(?:\\.\\d+)?)\\s+(-?\\d+(?:\\.\\d+)?)")
+
+        private val OWN_BARRING = listOf(
+            "ac-BarringForMO-Data-r12" to FactKind.BARRING_DATA, "ac-BarringForMO-Signalling-r12" to FactKind.BARRING_SIGNALLING,
+            "ssac-BarringForMMTEL-Voice-r12" to FactKind.BARRING_VOICE, "ssac-BarringForMMTEL-Video-r12" to FactKind.BARRING_VIDEO,
+        )
+
         /** The emergency service of an IMS emergency call: "urn:service:sos.ambulance" (RFC 5031, eCall per TS 24.229). */
         private val SOS_SERVICE = Regex("urn:service:sos\\.([a-z][a-z.-]*)", RegexOption.IGNORE_CASE)
 
@@ -2540,6 +3138,9 @@ class MessageFacts {
             "ecall.manual" to "manually initiated eCall", "ecall.automatic" to "automatically initiated eCall",
         )
 
+        /** 2G/3G NAS messages that open a connection, with the phone's identity. */
+        private val OPENS = setOf("Location Updating Request", "CM Service Request", "Attach Request", "Routing Area Update Request")
+
         /** 2G/3G NAS messages that assign a new temporary identity. */
         private val GIVES_TMSI = setOf("Location Updating Accept", "TMSI Reallocation Command", "Attach Accept", "Routing Area Update Accept", "P-TMSI Reallocation Command")
         private val GSM_RMAC = setOf(
@@ -2548,7 +3149,7 @@ class MessageFacts {
         )
         private val GSM_NAS = setOf(
             // MM
-            "Location Updating Request", "Location Updating Reject", "CM Service Request", "CM Service Reject", "Identity Request",
+            "Location Updating Request", "Location Updating Reject", "CM Service Request", "CM Service Reject", "Identity Request", "Identity Response",
             "Location Updating Accept", "TMSI Reallocation Command", "Attach Accept", "Routing Area Update Accept", "P-TMSI Reallocation Command", "Service Request",
             "Authentication Reject", "MM Information", "IMSI Detach Indication",
             // CC
@@ -2560,13 +3161,17 @@ class MessageFacts {
             "Activate PDP Context Request", "Activate PDP Context Accept", "Activate PDP Context Reject", "Deactivate PDP Context Request",
             // SMS
             "CP-Data",
+            // Supplementary services: USSD, a caller's name.
+            "Facility", "SS Register", "SS Facility", "SS Release Complete",
         )
         private val UMTS_RRC = setOf(
             "RRC Connection Request", "RRC Connection Reject", "RRC Connection Setup", "RRC Connection Release", "RRC Connection Release-CCCH",
             "Security Mode Command", "Cell Update", "Cell Update Confirm", "Cell Update Confirm-CCCH", "Radio Bearer Setup",
             "Radio Bearer Reconfiguration", "Radio Bearer Release", "Physical Channel Reconfiguration", "Transport Channel Reconfiguration",
             "Active Set Update", "Handover From UTRAN Command-GSM", "Handover From UTRAN Command-EUTRA", "Cell Change Order From UTRAN",
-            "Initial Direct Transfer", "Uplink Direct Transfer", "Downlink Direct Transfer", "MIB", "SysInfoType 3", "SysInfoType 19",
+            "Initial Direct Transfer", "Uplink Direct Transfer", "Downlink Direct Transfer", "MIB",
+            "SysInfoType 1", "SysInfoType 3", "SysInfoType 5", "SysInfoType 7", "SysInfoType 19",
+            "Measurement Control", "Measurement Report", "RRC Connection Setup Complete", "UE Capability Information",
             com.efira.app.modem.qc.L3.UMTS_EXTENSION_SIB,
             "System Information-BCH", "Handover From UTRAN Failure", "Cell Change Order From UTRAN Failure", "Radio Bearer Setup Failure",
             "Radio Bearer Reconfiguration Failure", "Radio Bearer Release Failure", "Physical Channel Reconfiguration Failure",
@@ -2588,6 +3193,9 @@ class MessageFacts {
 
         /** PDU session type names (24.501 §9.11.4.11). */
         private val SESSION_TYPES = mapOf(1 to "IPv4", 2 to "IPv6", 3 to "IPv4v6", 4 to "Unstructured", 5 to "Ethernet")
+
+        /** maxEARFCN: the last channel LTE's first releases can write. */
+        private const val MAX_EARFCN = 65535
 
         /** The 39 bits of a 5G-S-TMSI in an RRC setup request (its rightmost). */
         private const val PART_MASK = (1L shl 39) - 1

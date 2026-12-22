@@ -26,7 +26,7 @@ data class ModemDebug(
         upBuffer?.let { out.put("buf", it) }
         paMode?.let { out.put("pa", it) }
         rfTemperature?.let { out.put("rf", it) }
-        drx?.let { out.put("drx", json(it)) }
+        drx?.let { out.put("drx", it.toJson()) }
         ims?.let { out.put("ims", JSONObject().apply { it.state?.let { s -> put("state", s) }; it.leftSeconds?.let { s -> put("left", s) } }) }
         return out
     }
@@ -36,15 +36,7 @@ data class ModemDebug(
             carriers = o.optJSONArray("cc")?.let { list -> (0 until list.length()).mapNotNull { list.optJSONObject(it)?.let(::carrier) } }.orEmpty(),
             upBuffer = if (o.has("buf")) o.optLong("buf") else null,
             paMode = whole(o, "pa"), rfTemperature = whole(o, "rf"),
-            drx = o.optJSONObject("drx")?.let { d ->
-                val t = d.optJSONObject("t")
-                DebugDrx(
-                    active = if (d.has("active")) d.optBoolean("active") else null, awake = number(d, "awake"),
-                    onDurationMs = t?.let { number(it, "on") }, inactivityMs = t?.let { whole(it, "idle") }, longCycleMs = t?.let { whole(it, "long") },
-                    shortCycleMs = t?.let { whole(it, "short") }, shortCycles = t?.let { whole(it, "shorts") },
-                    retransmissionDown = t?.let { whole(it, "rtx_dl") }, retransmissionUp = t?.let { whole(it, "rtx_ul") },
-                )
-            },
+            drx = o.optJSONObject("drx")?.let(DebugDrx::parse),
             ims = o.optJSONObject("ims")?.let { i -> DebugIms(i.optString("state").ifEmpty { null }, if (i.has("left")) i.optLong("left") else null, i.optString("proxy").ifEmpty { null }) },
         )
 
@@ -58,7 +50,6 @@ data class ModemDebug(
 
         private fun whole(o: JSONObject, key: String): Int? = if (o.isNull(key)) null else o.optInt(key)
         private fun whole(list: JSONArray, at: Int): Int? = if (list.isNull(at)) null else list.optInt(at)
-        private fun number(o: JSONObject, key: String): Double? = if (o.isNull(key)) null else o.optDouble(key)
         private fun counts(o: JSONObject, key: String): List<Int>? = o.optJSONArray(key)?.let { list -> List(list.length()) { list.optInt(it) } }
         private fun wholes(o: JSONObject, key: String): List<Int?>? = o.optJSONArray(key)?.let { list -> List(list.length()) { whole(list, it) } }
 
@@ -71,20 +62,6 @@ data class ModemDebug(
             list("to", c.timingOffset)
             list("te", c.timingError)
             list("snr", c.snr)
-        }
-
-        private fun json(d: DebugDrx): JSONObject = JSONObject().apply {
-            d.active?.let { put("active", it) }
-            d.awake?.let { put("awake", it) }
-            val t = JSONObject()
-            d.onDurationMs?.let { t.put("on", it) }
-            d.inactivityMs?.let { t.put("idle", it) }
-            d.longCycleMs?.let { t.put("long", it) }
-            d.shortCycleMs?.let { t.put("short", it) }
-            d.shortCycles?.let { t.put("shorts", it) }
-            d.retransmissionDown?.let { t.put("rtx_dl", it) }
-            d.retransmissionUp?.let { t.put("rtx_ul", it) }
-            if (t.length() > 0) put("t", t)
         }
     }
 }
@@ -112,7 +89,35 @@ data class DebugDrx(
     /** The short cycle, and how many of them precede the long one. */
     val shortCycleMs: Int? = null, val shortCycles: Int? = null,
     val retransmissionDown: Int? = null, val retransmissionUp: Int? = null,
-)
+) {
+    internal fun toJson(): JSONObject = JSONObject().apply {
+        active?.let { put("active", it) }
+        awake?.let { put("awake", it) }
+        val t = JSONObject()
+        onDurationMs?.let { t.put("on", it) }
+        inactivityMs?.let { t.put("idle", it) }
+        longCycleMs?.let { t.put("long", it) }
+        shortCycleMs?.let { t.put("short", it) }
+        shortCycles?.let { t.put("shorts", it) }
+        retransmissionDown?.let { t.put("rtx_dl", it) }
+        retransmissionUp?.let { t.put("rtx_ul", it) }
+        if (t.length() > 0) put("t", t)
+    }
+
+    companion object {
+        fun parse(o: JSONObject): DebugDrx {
+            val t = o.optJSONObject("t") ?: JSONObject()
+            fun number(from: JSONObject, key: String): Double? = if (from.isNull(key)) null else from.optDouble(key)
+            fun whole(key: String): Int? = if (t.isNull(key)) null else t.optInt(key)
+            return DebugDrx(
+                active = if (o.has("active")) o.optBoolean("active") else null, awake = number(o, "awake"),
+                onDurationMs = number(t, "on"), inactivityMs = whole("idle"), longCycleMs = whole("long"),
+                shortCycleMs = whole("short"), shortCycles = whole("shorts"),
+                retransmissionDown = whole("rtx_dl"), retransmissionUp = whole("rtx_ul"),
+            )
+        }
+    }
+}
 
 /** IMS registration: state as text, time left (s), and the P-CSCF it goes through. */
 data class DebugIms(val state: String? = null, val leftSeconds: Long? = null, val proxy: String? = null)

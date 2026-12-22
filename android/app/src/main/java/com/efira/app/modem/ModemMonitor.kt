@@ -89,17 +89,35 @@ class ModemMonitor(
     /** Without root on Samsung (Android 10+, Shizuku): keeps `*#0011#` alive on an off-screen virtual display. */
     val samsungWindow = com.efira.app.modem.shizuku.ServiceModeWindow(
         context,
-        readSim = { settings.samsungServiceModeSim.value },
-        saveSim = { settings.samsungServiceModeSim.set(it) },
+        stored = object : com.efira.app.modem.shizuku.ServiceModeWindow.Stored {
+            override var on: Boolean
+                get() = settings.samsungServiceMode.value
+                set(value) = settings.samsungServiceMode.set(value)
+            override var sim: Int
+                get() = settings.samsungServiceModeSim.value
+                set(value) = settings.samsungServiceModeSim.set(value)
+        },
         reader = { shell.samsungReading() },
+        onOpened = { android.nudge() },
         scope = scope,
     )
+
+    /** The SIM [samsungWindow] is to read: 1, 2, or 0 for the one on the pages. */
+    val serviceModeSim: StateFlow<Int> get() = settings.samsungServiceModeSim.state
+
+    init {
+        shell.onSamsung = { reads -> if (reads) samsungWindow.wake() else samsungWindow.rest() }
+        shell.samsungSlot = { samsungWindow.openOn }
+    }
 
     /** Status line of shell-user reading; null if never tried (root reading is on). */
     val shellStatus: String? get() = listOfNotNull(shell.status, shell.mtkStatus, shell.samsungStatus, samsungWindow.status, shell.oplusStatus, shell.unisocStatus, shell.rilNrStatus).joinToString("; ").ifEmpty { null }
 
-    /** True when L1 carrier figures are read without root (MediaTek RIL, Samsung service mode or UNISOC AT). */
-    val shellL1: Boolean get() = shell.mtkOn || shell.samsungOn || shell.unisocOn
+    /**
+     * True when L1 carrier figures are read without root for every SIM (MediaTek RIL, UNISOC AT). Samsung's service mode
+     * reads one SIM ([samsungWindow]).
+     */
+    val shellL1: Boolean get() = shell.mtkOn || shell.unisocOn
 
     /** Bands seen in readings; without root, the only hint of the modem's bands. */
     private val seenBands = SeenBands(context)
@@ -398,6 +416,51 @@ class ModemMonitor(
         if (logs.isNotEmpty()) session.addSignals(logs)
     }
 
+    /** Data connections last written to [linksNotedIn], by slot, as Android gives them to any app. */
+    private val linksNoted = java.util.concurrent.ConcurrentHashMap<Int, List<DataLink>>()
+    private var linksNotedIn: ModemSession? = null
+    private var linksCheckedAt = 0L
+
+    /**
+     * Logs a SIM's data connections ([com.efira.app.modem.qc.ShellLinks]) while it is on 5G SA and NAS has named no PDU
+     * session: the modem logs no 5G NAS, or the SIM registered before the app listened. Only for the root sources that
+     * read nothing from Android. Android hides the DNN from apps, so each change is looked up once in telephony's
+     * registry with root.
+     */
+    private fun noteLinks(session: ModemSession, at: Long, snapshot: RadioSnapshot) {
+        if (snapshot.source != SourceKind.QUALCOMM && snapshot.source != SourceKind.SHANNON) return
+        if (session === linksNotedIn && at - linksCheckedAt < LINKS_CHECK_MS) return
+        linksCheckedAt = at
+        if (session !== linksNotedIn) {
+            linksNoted.clear()
+            linksNotedIn = session
+        }
+        val sims = snapshot.sims.filter { it.slot >= 0 && it.primary?.rat == Rat.NR && processor.sessionsOf(it.slot)?.pduSessions.isNullOrEmpty() }
+        if (sims.isEmpty()) return
+        val all = android.extras.connections()
+        val changed = sims.mapNotNull { sim ->
+            val now = all[sim.subscriptionId].orEmpty()
+            if (linksNoted.put(sim.slot, now) == now) null else sim.slot to now
+        }
+        if (changed.isEmpty()) return
+        fun log(links: List<Pair<Int, List<DataLink>>>, time: Long) =
+            session.addSignals(links.map { (slot, list) -> com.efira.app.modem.qc.ShellLogs.links(dataNumbers.incrementAndGet(), time, slot + 1, list) })
+        log(changed, at)
+        val unnamed = changed.filter { (_, links) -> links.isNotEmpty() }
+        if (unnamed.isEmpty() || rootAccess.value != com.efira.app.modem.qc.RootAccess.GRANTED) return
+        scope.launch(Dispatchers.IO) {
+            val text = com.efira.app.modem.qc.RootShell.run(com.efira.app.modem.shizuku.RegistryDump.COMMAND, REGISTRY_WAIT_MS)?.takeIf { it.code == 0 }?.out ?: return@launch
+            val phones = runCatching { com.efira.app.modem.shizuku.RegistryDump.parse(text) }.getOrNull() ?: return@launch
+            // Connections that changed meanwhile are looked up on their own.
+            val named = unnamed.mapNotNull { (slot, links) ->
+                links.namedBy(phones[slot]?.links.orEmpty()).takeIf { it != links && linksNoted[slot] == links }?.let { slot to it }
+            }
+            if (named.isEmpty()) return@launch
+            log(named, System.currentTimeMillis())
+            changes.update { it + 1 }
+        }
+    }
+
     /** Logs [reading] and returns it as the session shows it. */
     private fun record(reading: Reading): Reading {
         var shown = reading
@@ -411,6 +474,7 @@ class ModemMonitor(
                 shown = session.addReading(reading)
                 noteDataSim(session, at)
                 noteImsVoice(session, at, reading.snapshot.sims)
+                noteLinks(session, at, reading.snapshot)
                 if (reading.raw != null && session.sampleDue(at)) scope.launch(Dispatchers.IO) { sampleRaws(session) }
             }
             // A stop is noted only in a running session; it never starts one.
@@ -652,14 +716,59 @@ class ModemMonitor(
     /** PLMN locks the app set; the Qualcomm reading restores one the modem forgets. */
     private val plmnLocks = com.efira.app.modem.qc.PlmnLockMemory(context)
 
-    /** Reads what a SIM is forced to, after applying [command] if given; changes survive a reboot. */
-    suspend fun force(slot: Int, command: ForcingCommand? = null): ForcingResult = kotlinx.coroutines.withContext(Dispatchers.IO) {
+    /**
+     * The modem restart that [force] with hold left for the end of a series (Shannon's locks). True when the modem was
+     * restarted.
+     */
+    suspend fun settleForcing(slot: Int): Boolean = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val restarted = try {
+            shannonForcing.settle(slot)
+        } catch (failure: java.io.IOException) {
+            ModemJournal.add("Forcing: the modem was not restarted for its locks — ${failure.message}", slot)
+            false
+        }
+        if (restarted) held.update { all -> all[slot]?.let { all + (slot to it.copy(lockPending = false)) } ?: all }
+        restarted
+    }
+
+    /**
+     * Reads what a SIM is forced to, after applying [command] if given; changes survive a reboot. [hold]: more follow, and
+     * [settleForcing] after them.
+     */
+    suspend fun force(slot: Int, command: ForcingCommand? = null, hold: Boolean = false): ForcingResult {
+        // Locks that hold only on their technology: a Qualcomm modem's own items, and channels in Android's radio interface.
+        val typesAround = (command is ForcingCommand.LockCellOf || command is ForcingCommand.ReleaseCellOf) && kotlinx.coroutines.withContext(Dispatchers.IO) {
+            if (forcingViaShizuku || rootShellForcing(menulessNow(), false) { familyNow() }) (held.value[slot] ?: carry(slot, null).state)?.older?.narrows == true
+            else familyNow() == SourceKind.QUALCOMM
+        }
+        val memory by lazy(LazyThreadSafetyMode.NONE) { com.efira.app.modem.qc.OlderTypeMemory(context, slot) }
+        if (!typesAround) {
+            // A choice of the user's own is not undone by a later release.
+            if (command is ForcingCommand.Technologies || command is ForcingCommand.ClearAll) memory.set(null)
+            return carry(slot, command, hold)
+        }
+        val steps = com.efira.app.modem.qc.OlderLockSteps(memory, settle = { simBack(slot) }) { carry(slot, it) }
+        return if (command is ForcingCommand.LockCellOf) steps.lock(command, held.value[slot]) else steps.release(command as ForcingCommand.ReleaseCellOf)
+    }
+
+    /**
+     * Waits after a modem restart until Android has the SIM again, and a little more for the network types its system may
+     * set then: chosen earlier, technologies would go past Android and be replaced.
+     */
+    private suspend fun simBack(slot: Int) = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val until = System.currentTimeMillis() + SIM_BACK_MS
+        while (!androidTypes.present(slot) && System.currentTimeMillis() < until) kotlinx.coroutines.delay(500)
+        kotlinx.coroutines.delay(SIM_TYPES_MS)
+    }
+
+    /** [force] for one command. */
+    private suspend fun carry(slot: Int, command: ForcingCommand?, hold: Boolean = false): ForcingResult = kotlinx.coroutines.withContext(Dispatchers.IO) {
         asked(slot, command)
         if (forcingViaShizuku || rootShellForcing(menulessNow(), false) { familyNow() }) return@withContext forceWithoutRoot(slot, command)
         try {
             val family = familyNow()
             val (state, failure) = if (family == SourceKind.SHANNON) {
-                val answer = shannonForcing.control(slot, command)
+                val answer = shannonForcing.control(slot, command, hold)
                 // No menu here: Android's radio interface from now on. Never on a Pixel, whatever its helper says.
                 if (answer.first == null && com.efira.app.modem.sec.saysNoMenu(answer.second) && !com.efira.app.modem.sec.ShannonNv.pixel) {
                     ModemJournal.add("Forcing: this phone's modem has no engineering menu — through Android's radio interface, as the shell user root lends", slot)
@@ -674,7 +783,8 @@ class ModemMonitor(
                 // Whole-channel LTE lock (no PCI): SIM 1's via DIAG, SIM 2's only in its NV item copy, read at modem
                 // start. Cell and channel locks replace each other.
                 val channels = slot <= 1
-                val heldChannels = if (channels) runCatching { qualcomm.lteChannels(slot) }.getOrDefault(emptyList()) else emptyList()
+                // Not read: the lock last shown still counts, or its release would be left out unsaid.
+                val heldChannels = if (channels) lteChannels(slot) ?: held.value[slot]?.lteCells.orEmpty().filter { it.pci < 0 }.map { it.earfcn } else emptyList()
                 val toChannel = channels && command is ForcingCommand.LockCells && command.pcis.isEmpty()
                 val dropChannel = channels && heldChannels.isNotEmpty() &&
                     (command is ForcingCommand.LockCells && command.pcis.isNotEmpty() || command == ForcingCommand.ReleaseCells || command is ForcingCommand.ClearAll)
@@ -683,6 +793,8 @@ class ModemMonitor(
                 // 240 kHz).
                 val carriers = state.value.sims.firstOrNull { it.sim.slot == slot }?.sim?.diag?.nr.orEmpty()
                 val told = (command as? ForcingCommand.LockNrCell)?.let { synchronized(sessionLock) { live.value }?.framesNow()?.get(slot)?.ssbCarriers }.orEmpty()
+                // Before the technologies: a GSM lock is let go without a modem restart only while the SIM is on GSM.
+                val olderError = qualcommOlder(slot, command)
                 // Technologies go through Android first, since the phone keeps reapplying its choice ([AndroidTypes]);
                 // the modem gets the rest.
                 val types = when (command) {
@@ -729,7 +841,9 @@ class ModemMonitor(
                     dropChannel -> qualcomm.lteChannelLock(emptyList())
                     else -> null
                 }
-                val now = if (channels) runCatching { qualcomm.lteChannels(slot) }.getOrDefault(heldChannels) else emptyList()
+                val read = if (channels) lteChannels(slot) else emptyList()
+                val now = read ?: heldChannels
+                val unread = "the channel lock could not be read back".takeIf { read == null && (toChannel || dropChannel) && channelError == null }
                 // NSA counts as forced only when the app set it: a phone may hold a SIM to NSA by itself.
                 nrModes.reported(slot, answer.selection?.nrMode)
                 val state = answer.forcing(nrModes.get(slot))?.let { read ->
@@ -739,8 +853,13 @@ class ModemMonitor(
                         channelRestart = slot != 0,
                         lockPending = read.lockPending || slot in channelPending,
                     )
+                }?.let { read ->
+                    // Without the modem's files its GSM and 3G locks are not known, so none is offered.
+                    val older = runCatching { qualcomm.olderHeld(slot) }.getOrNull()
+                    (if (older == null) read else com.efira.app.modem.qc.OlderLocks.shown(read, older).copy(lockPending = read.lockPending || slot in channelPending))
+                        .copy(gsmBlocked = qualcomm.gsmBlocked(slot).takeIf { Rat.GSM in read.available }, lteBlocked = qualcomm.lteBlocked(slot))
                 }?.let { read -> if (typesPutBack(slot, read)) read.copy(technologiesNote = context.getString(com.efira.app.R.string.modem_forcing_types_put_back)) else read }
-                state to listOfNotNull(refused, channelError).joinToString("; ").ifEmpty { null }
+                state to listOfNotNull(refused, channelError, unread, olderError).joinToString("; ").ifEmpty { null }
             }
             val shown = state?.let { ownDoing(slot, it, rooted = true) }
             if (shown != null) held.update { it + (slot to shown) }
@@ -757,6 +876,15 @@ class ModemMonitor(
             if (failure !is kotlinx.coroutines.CancellationException) ModemJournal.add("Forcing ${if (command == null) "read" else "change"} failed: $logged", slot)
             ForcingResult(null, said)
         }
+    }
+
+    /** A Qualcomm SIM's whole-channel LTE lock; null when the modem's file can't be read, tried again as it may fail once. */
+    private suspend fun lteChannels(slot: Int): List<Int>? {
+        for (attempt in 1..CHANNEL_READS) {
+            runCatching { qualcomm.lteChannels(slot) }.onSuccess { return it }
+            if (attempt < CHANNEL_READS) kotlinx.coroutines.delay(CHANNEL_READ_MS)
+        }
+        return null
     }
 
     /**
@@ -839,6 +967,11 @@ class ModemMonitor(
         when (command) {
             is ForcingCommand.Mode -> nrModes.asked(slot, command.mode)
             is ForcingCommand.Technologies -> nrModes.askedTechnologies(slot, command.technologies)
+            is ForcingCommand.Choice -> {
+                nrModes.askedTechnologies(slot, command.technologies)
+                command.mode?.let { nrModes.asked(slot, it) }
+                command.network?.let { plmnLocks.set(slot, PlmnLock(true, it.mcc, it.mnc, it.mncDigits)) }
+            }
             is ForcingCommand.LockPlmn -> plmnLocks.set(slot, PlmnLock(true, command.mcc, command.mnc, command.mncDigits))
             ForcingCommand.ReleasePlmn -> plmnLocks.set(slot, null)
             is ForcingCommand.Usage -> usages.asked(slot, command.usage, held.value[slot]?.usage)
@@ -1561,8 +1694,50 @@ class ModemMonitor(
      * SIM 2's whole-channel LTE lock ([channels]; empty releases): NV item, then a modem restart (about a minute
      * without service on both SIMs) shown in [restart]. Null on success, else the error.
      */
-    private suspend fun lteChannelOnRestart(slot: Int, channels: List<Int>): String? {
-        qualcomm.lteChannelItem(slot, channels)?.let { return it }
+    private suspend fun lteChannelOnRestart(slot: Int, channels: List<Int>): String? =
+        qualcomm.lteChannelItem(slot, channels) ?: modemStartFor(slot, "the channel lock")
+
+    /**
+     * The GSM and 3G locks, blocked GSM cells and blocked LTE channels of a Qualcomm modem, which are no QMI preference:
+     * what [command] asks of them, null when done or nothing is, else the error. A 3G lock and a change of the LTE
+     * channels take a modem restart, and so does a GSM lock while the SIM is not on GSM.
+     */
+    private suspend fun qualcommOlder(slot: Int, command: ForcingCommand?): String? {
+        suspend fun wcdma(channel: Int?, stay: Boolean): String? {
+            val now = runCatching { qualcomm.olderHeld(slot) }.getOrNull()
+            if (now != null && now.wcdma == channel && (now.stay == true) == stay) return null
+            return qualcomm.wcdmaItem(slot, channel, stay) ?: modemStartFor(slot, "the 3G lock")
+        }
+        suspend fun lte(channels: List<Int>): String? = when (qualcomm.lteBlocked(slot)?.toSet()) {
+            null -> "this modem has no list of LTE channels to avoid"
+            channels.toSet() -> null
+            else -> qualcomm.lteBlockItem(slot, channels) ?: modemStartFor(slot, "the list of LTE channels")
+        }
+        suspend fun gsm(channels: List<Int>): String? {
+            val done = qualcomm.gsmLock(slot, channels)
+            return done.error ?: if (done.read) null else modemStartFor(slot, "the GSM lock")
+        }
+        return when (command) {
+            is ForcingCommand.LockCellOf -> when (command.rat) {
+                Rat.GSM -> gsm(command.channels)
+                Rat.WCDMA -> wcdma(command.channel, command.stay)
+                else -> "this modem has no ${command.rat.label} lock of this kind"
+            }
+            is ForcingCommand.ReleaseCellOf -> if (command.rat == Rat.GSM) gsm(emptyList()) else wcdma(null, false)
+            is ForcingCommand.BlockGsm -> qualcomm.blockGsm(slot, command.cells)
+            is ForcingCommand.BlockLte -> lte(command.channels)
+            is ForcingCommand.ClearAll -> listOfNotNull(
+                if (command.state.lteBlocked.isNullOrEmpty()) null else lte(emptyList()),
+                if (command.state.gsmBlocked.isNullOrEmpty()) null else qualcomm.blockGsm(slot, emptyList()),
+                if (command.state.gsmCells.isNullOrEmpty()) null else gsm(emptyList()),
+                if (command.state.wcdmaCells.isNullOrEmpty() && command.state.wcdmaStay != true) null else wcdma(null, false),
+            ).joinToString("; ").ifEmpty { null }
+            else -> null
+        }
+    }
+
+    /** Restarts the modem so that it reads what was just written ([what]); null on success, else the error. */
+    private suspend fun modemStartFor(slot: Int, what: String): String? {
         channelPending += slot
         // Where the modem can't be restarted alone the lock waits for the phone's restart, as the page says.
         if (restartRefusal() != null) return null
@@ -1570,7 +1745,7 @@ class ModemMonitor(
         restartState.value = RestartStatus(true, started)
         val failure = restartModem(slot) { stage -> restartState.value = RestartStatus(true, started, stage = stage) }
         restartState.value = RestartStatus(false, started, ((System.currentTimeMillis() - started) / 1000).toInt(), failure)
-        return failure?.let { "the channel lock is written, but the modem reads it only when it starts and restarting it failed: $it" }
+        return failure?.let { "$what is written, but the modem reads it only when it starts and restarting it failed: $it" }
     }
 
     /** A modem restart: running since [startedAt] (at [stage] when known), or how it ended. */
@@ -1923,9 +2098,20 @@ class ModemMonitor(
         /** A root action of another modem family. */
         const val NOT_ON_THIS_MODEM = "not available on this modem"
 
+        /**
+         * [simBack]: the longest wait for the SIM, and the time its system gets to set its network types (MIUI on an X52
+         * phone does as the SIM loads, some 10 s after the restart).
+         */
+        const val SIM_BACK_MS = 30_000L
+        const val SIM_TYPES_MS = 3_000L
+
         /** Reads, and the gap between them, when checking that the modem follows Android ([typesByAndroid]). */
-        const val FOLLOW_READS = 6
-        const val FOLLOW_GAP_MS = 400L
+        const val FOLLOW_READS = 21
+        const val FOLLOW_GAP_MS = 100L
+
+        /** Tries, and the gap between them, to read the file of the whole-channel LTE lock ([lteChannels]). */
+        const val CHANNEL_READS = 4
+        const val CHANNEL_READ_MS = 150L
 
         /** A reading this old says nothing of the cells the phone is on now. */
         const val HEARD_MS = 30_000L
@@ -1947,6 +2133,10 @@ class ModemMonitor(
 
         /** Gap between IMS voice checks; the registration changes only on a move between Wi-Fi, LTE and NR. */
         const val IMS_CHECK_MS = 1_000L
+
+        /** Gap between checks of the data connections ([noteLinks]); and how long the registry may take to answer. */
+        const val LINKS_CHECK_MS = 2_000L
+        const val REGISTRY_WAIT_MS = 5_000L
 
         /** Shortest log a heap split ([heapShort]) applies to; and how often the heap is checked. */
         const val SHORTEST_SPLIT_MS = 3_600_000L

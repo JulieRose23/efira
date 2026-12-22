@@ -8,6 +8,7 @@
 #                                       piece the field is in (the log, a record of it, a block of a record)
 #                             name=     a plain number: a size or offset in bytes, or as the notes say
 #                             name[4]   four of them in one cell, joined by commas
+#                             name?     (the last columns only) a row may leave it out: "-", or 0 for a number
 #     cols = <code>         the same columns as that log's
 #     fits <size>: <field> ...   a guarantee the decoders rely on, checked by the script: the fields end within
 #                             <size> bytes (a number, or a column of the row); "name+1": and the bit after it
@@ -31,18 +32,25 @@
 #          mu: numerology; bw_mhz: MHz by bandwidth code, 0 = no such code; state: RRC state, state_old: 1 where
 #          its codes are the 0.x ones (7 connected, 4 idle …), else 2 connected, 4 idle …; scg: from 3.0 the count
 #          of NR-DC secondary cell group cells, which follow the master group's in the same layout
-#          ("NR5G NRDC SCG Serving Cell Info")
+#          ("NR5G NRDC SCG Serving Cell Info"). 0.2 and 0.3 (X50) keep eight places for cells, whether filled or not,
+#          without a carrier number, and their width codes leave out 70 MHz (273 blocks at 30 kHz: code 11)
 #   B8D8   trs: 1 when measured on the tracking reference signal; length: the only length allowed, 0 any
 #   B96A   parents …: the outer list of older versions, each entry counting its groups
 #   B8A7   head: a record's header size; size 0: reports of no fixed size, only the first is read
 #   B883   channels: which blocks follow a carrier's header (1 PUSCH, 2 PUCCH, 4 SRS, 8 PRACH, 16 one that cannot
 #          be walked); pucch, srs: the block's fixed part, pucch_item, srs_item: one counted entry of it;
-#          top28: bit i set = MCS table i has indices up to 28, else up to 27; retx: the tx_type of a repeat
+#          top28: bit i set = MCS table i has indices up to 28, else up to 27; retx: the tx_type of a repeat;
+#          prach_item: a PRACH block is counted entries of this size after `prach`, 0: it is `prach` alone; mod_bits: 1
+#          where mod is the bits per symbol less one. In 1.4 and 1.5 (X50) channel 4 is a second PUCCH and 8 the SRS;
+#          1.4 has no modulation (the place 1.5 has it in is always 7)
 #   B887   head: a record's header size; fr2: 1 on mmWave; layers: the layer count minus one; widths: 1 where the
 #          bandwidth code walks TS 38.101's whole list of FR1 widths (5 … 30, 35, 40, 45, 50, 60 … 100), 0 where it
 #          leaves out 35 and 45 MHz. vodafone.de's n78 carrier (217 RBs at 30 kHz, 80 MHz) is code 10 in 3.14 and 12
 #          in 5.0; Telekom.de's (245 RBs, 90 MHz) 13 in 5.0. bwp: the downlink bandwidth part the block came on: 0
-#          initial, 1-4 added by RRC, 7 on a block at the moment of a switch; versions before 3.11 have no such field
+#          initial, 1-4 added by RRC, 7 on a block at the moment of a switch; versions before 3.11 have no such field.
+#          layer_count: 1 where layers is the count itself. 1.11 and 1.17 (X50): a block names its cell by PCI alone, and
+#          its bandwidth code is always 0; layers and mod checked by the block size (144 resource elements a block of 12
+#          symbols, exactly, by the layers, MCS and modulation table)
 #   B97F   layer_size, cell_size: the headers a layer's cells and a cell's beams follow; serving_cell: 255 on a
 #          carrier that serves nothing; rx23, rx01: the serving cell's RSRP on receivers 2, 3 (in the layer) and
 #          0, 1 (in a beam); beam_l2_*: used when the beam's filtered RSRP is 0. From 3.2 a layer's header holds a
@@ -51,16 +59,34 @@
 #          header's first 12 bytes. In 3.3 an entry is a serving-cell receiver: block_rsrp, block_snr (1/128 dB;
 #          0 and 0x8000 below zero: none) and its antenna ("Serving RX[i]", checked on an SM8975);
 #          cell_snr: the cell's SNR next to its RSRP and RSRQ ("Cell Quality SNR"). 3.2–4.0: cells and beams as
-#          in 3.1, 4.0 as 2.9; the block's entries there are unknown, so rx23 is not read
+#          in 3.1, 4.0 as 2.9; the block's entries there are unknown, so rx23 is not read.
+#          1.1 and 1.2 (X50): serving_cell is the place in the layer's list of the cell it serves on, 255: none; cell_ssb:
+#          a cell's serving SSB, 255: none (its beam's RSRP is B975's within 0.4 dB in four logs of five; it is not always
+#          among the beams). A cell has no level of its own there. beam_snr, beam_snr_rx: linear, 65536 = 0 dB (agrees
+#          with the beam's RSRQ within 0.5 dB in the median, five logs)
+#   B891   the CSI report of the X50, which writes no B8A7: records of one size, columns as there
 #   B139   carrier: the uplink carrier's index (0 the PCell, 1 the first SCell with an uplink); dl_carrier, from 122:
 #          the same carrier as the other logs number it (B16D, B16E, B184). They differ when the SCell with an
 #          uplink is not the modem's first: on an X85 (Telekom.de B3 PCell, B32 and B3 SCells, the uplink on the B3)
 #          a PUSCH was carrier 1 here and 2 in B16D and B16E, subframe by subframe
+#   B067   granted, used: bytes the uplink grants of the record's time gave, and those filled with data. Bits count
+#          from the subpacket's body
 #   B16D   ca, ca_size: the flag of a longer record, and by how much (everything after the flag moves as far);
 #          pucch_carrier "-": the first carrier. 53 (X105) is laid out as 52: every log
 #          ends on its last 48-byte record (60 longer), and its PUSCH records give the same RBs, repeat and block
 #          size as the B139 of the same carrier and subframe
+#   B885   DCIs in records of one slot, `first` bytes in; head: a record's header, dcis: how many follow. kinds: where
+#          the record counts by kind start (eight of them: uplink, the phone's downlink, then broadcast and others not
+#          read); 0: one list of `records`, where the DCI format tells the direction. up_raw, down_raw: a flag that the
+#          DCI's raw words (raw_size bytes) stand in it too. The aggregation level is a power of two: its CCE offsets
+#          divide by it in all 229 000 DCIs of two logs (3.20, 3.23). Seen: 2.5, 2.6, 2.12, 2.13, 3.6, 3.9, 3.13, 3.16,
+#          3.20, 3.23, 1.10 and 1.12 (X50: the raw words are always there, counted in up_size and down_size). Other
+#          versions up to 2.4, 2.7 and 2.9 are left out: seen in no log. up_bwp: the uplink part an uplink DCI is for, where
+#          the X50's B883 is no source: on one network it goes between 0 and 1 from grant to grant, with RRC and every DCI at 1
+#   B890   config: the DRX settings, laid out alike in every version (b890 in diag_nr.h); before, state: a record's
+#          DRX state before and after it; ticks: its time, 1/8 ms. Seen: 2.2, 3.4, 3.5, 3.7, 3.10–3.12
 #   B168, B179, B88A, B975   length: the minimum log length
+#   B975   snr: linear, 65536 = 0 dB, the top bit alone: none; in 1.3 and 1.5 (X50), the number its B97F gives for the beam
 #   Versions not yet seen from a modem: B825 3.12 is read as 3.11; B887 5.1, 5.2 as 5.0; B883 5.0, 5.1 and 5.3
 #   as 5.2 (5.3's SRS entry differs inside, same size), 5.4 with a PUSCH block four bytes longer and the
 #   modulation further on; B88A 1.1–2.6, 2.8, 2.10, 3.0–3.4, 3.6, 3.7, 3.9, 3.11, 3.13, 3.15–3.17, 4.0, 4.1 and
@@ -68,7 +94,9 @@
 #   log ends four bytes sooner, 3.0 and 3.1 keep the head eight bytes earlier than 2.x. Likewise B168 1 (no carrier, the frame first), B179 2 and 3 (16-bit EARFCN; 2
 #   without the RRC index: PCell only), B197 1 (16-bit EARFCN) and 3, B823 3.4 (a byte added before the
 #   PCI), B884 3.0 and 3.2 (eight more bytes before the record count), 3.1, 3.4, 4.0, B975 1.1–1.5, B8D8 5.0 (six
-#   receivers), B8DD 0.6 and 2.6 (four 32-bit SNRs, then the ARFCN).
+#   receivers), B8DD 0.6 and 2.6 (four 32-bit SNRs, then the ARFCN). And B126 21 (as 22), 24–28 (as 23, with the
+#   carrier; Cat-M1 repetition fields after it), 101, 102, 121 and 141–143: these single-record versions differ in
+#   the receive antennas' width and in the fields after the carrier.
 
 log B173  LTE PDSCH Stat Indication
   cols records first= size= tb_first= tb_size= layers blocks carrier pass rnti bytes mcs rbs mod ce_mode rep_total nb_idx
@@ -131,19 +159,38 @@ log B139  LTE LL1 PUSCH Tx Report
   162  17:5  8  100  16:2  64:16  369:1  47:7  290:3  54:3
   163  17:5  8  100  16:2  64:16  369:1  47:7  290:3  54:3
 
+log B067  LTE MAC UL Tx Statistics, subpacket 0x0B by its own version
+  cols granted used
+  2   48:32   80:32
+  3   80:32   112:32
+  4   80:32   112:32
+  5   112:32  144:32
+
 log B126  LTE PDSCH Demapper Configuration
   cols carrier records first= size= rnti tx rx rank scheme
   fits size: carrier rnti tx rx rank scheme
   fits 8: records
   1    -      -     0  52  48:4   56:2  58:1  62:2  59:3
   2    -      -     0  56  48:4   56:2  58:1  62:2  59:3
+  21   -      -     0  52  48:4   56:2  58:1  62:2  59:3
   22   -      -     0  52  48:4   56:2  58:1  62:2  59:3
   23   -      -     0  52  48:4   56:2  58:1  62:2  328:4
+  24   409:4  -     0  56  48:4   56:2  58:1  62:2  328:4
+  25 = 24
+  26 = 24
+  27 = 24
+  28 = 24
+  101  409:4  -     0  52  48:4   56:2  58:2  62:2  328:4
+  102  409:4  -     0  56  48:4   56:2  58:1  62:2  328:4
   103  409:4  -     0  56  48:4   56:2  58:2  62:2  328:4
   104 = 103
+  121  406:4  -     0  56  48:4   54:2  56:2  60:2  326:4
   122  406:4  -     0  60  48:4   54:2  56:2  60:2  326:4
   123  406:4  -     0  60  48:4   54:2  56:2  60:2  326:4
   124  406:4  -     0  60  48:4   54:2  56:2  60:2  326:4
+  141 = 124
+  142 = 124
+  143 = 124
   144  8:4  12:8  8  56  23:4   27:2  29:2  50:2  60:4
   161  8:4  12:8  8  52  23:4   27:2  29:2  48:2  58:4
   162  8:4  12:8  8  44  14:4   18:2  20:2  32:2  42:4
@@ -265,6 +312,8 @@ log B825  NR5G RRC Configuration Info
   3.10  72  536:8,544:8  4,4  552:8  29  0:8  8:16  24:32  88:32  120:16  144:8  160:8  168:8  5,10,15,20,25,30,35,40,45,50,60,70,80,90,100,200,400,0  96:8  0  560:8
   3.11  72  536:8,544:8  4,4  552:8  30  0:8  8:16  24:32  88:32  120:16  144:8  160:8  168:8  5,10,15,20,25,30,35,40,45,50,60,70,80,90,100,200,400,0  96:8  0  560:8
   3.12 = 3.11
+  0.3   33  -,-          0,0  256:8  15  -    0:16  16:32  -      80:16   104:8  -      -      5,10,15,20,25,30,40,50,60,80,90,100,200,400,0,0,0,0  32:8  1  -
+  0.2 = 0.3
 
 log B823  NR5G RRC Serving Cell Info
   cols pci dl_arfcn band       mhz
@@ -279,14 +328,96 @@ log B823  NR5G RRC Serving Cell Info
   3.4  64:16  144:32  384:16   -
 
 log B975  NR5G ML1 Serving Cell Beam Management
-  cols length= pci carrier rsrp rsrq
-  fits length: pci carrier rsrp rsrq
+  cols length= pci carrier rsrp rsrq snr?
+  fits length: pci carrier rsrp rsrq snr
   1.2  28  32:10  42:3  160:32  192:32
   2.1  24  32:10  42:3  96:32  128:32
   2.3  24  46:10  56:3  96:32  160:32
   1.1 = 2.1
-  1.3 = 2.1
-  1.5 = 2.1
+  1.3  28  32:10  42:3  96:32  128:32  192:32
+  1.5 = 1.3
+
+log B885  NR5G MAC DCI Info
+  cols records first= kinds= head= dcis carrier rnti up_format up_level up_raw up_size= down_format down_level down_raw down_size= raw_size= up_bwp?
+  fits head: dcis
+  fits up_size: carrier rnti up_format up_level up_raw up_bwp
+  fits down_size: carrier rnti down_format down_level down_raw
+  2.5   120:8  16  0  8  32:8  0:3  3:4  7:3  10:3  13:1  20  7:3  10:3  13:1  12  12
+  2.6 = 2.5
+  2.12  120:8  16  0  8  32:8  0:3  3:4  7:3  10:3  13:1  20  7:3  10:3  13:1  16  12
+  2.8 = 2.12
+  2.10 = 2.12
+  2.11 = 2.12
+  2.13 = 2.12
+  2.14 = 2.12
+  3.2   -      16  8  4  26:6  0:4  4:4  8:3  11:3  14:1  20  8:3  11:3  -     24  16
+  3.3   -      16  8  4  26:6  0:4  4:4  8:3  11:3  14:1  20  8:3  11:3  -     28  16
+  3.6   -      16  8  4  26:6  0:4  4:4  8:3  11:3  14:1  20  8:4  12:3  -     28  16
+  3.4 = 3.6
+  3.5 = 3.6
+  3.7 = 3.6
+  3.8 = 3.6
+  3.9 = 3.6
+  3.10 = 3.6
+  3.11 = 3.6
+  3.12 = 3.6
+  3.13 = 3.6
+  3.14 = 3.6
+  3.15 = 3.6
+  3.16 = 3.6
+  4.0 = 3.6
+  3.20  -      16  8  4  26:6  0:4  4:4  8:3  11:3  14:1  24  8:4  12:3  -     32  20
+  3.17 = 3.20
+  3.18 = 3.20
+  3.19 = 3.20
+  3.21 = 3.20
+  3.22 = 3.20
+  3.23 = 3.20
+  4.1   -      16  8  4  26:6  0:4  4:4  8:4  12:3  15:1  20  8:4  12:3  -     28  16
+  6.0 = 4.1
+  6.1 = 4.1
+  1.10  120:8  16  0  8  32:8  104:3  110:3  107:3  114:3  -  36  107:3  114:3  -  36  0  166:2
+  1.12  120:8  24  0  8  32:8  104:3  110:3  107:3  114:3  -  36  107:3  114:3  -  36  0  166:2
+  4.2   -      16  8  4  26:6  0:4  4:4  8:4  12:3  15:1  24  8:4  12:3  -     28  16
+  4.3 = 4.2
+  4.4 = 4.2
+  4.5 = 4.2
+  4.6   -      16  8  4  26:6  0:4  4:4  8:4  12:3  15:1  24  8:4  12:3  -     32  20
+  4.7 = 4.6
+  5.0 = 4.6
+  5.1 = 4.6
+  5.2 = 4.6
+  5.3 = 4.6
+  5.4 = 4.6
+  5.5 = 4.6
+  5.6 = 4.6
+  5.7 = 4.6
+  5.8 = 4.6
+  6.3 = 4.6
+  6.2   -      16  8  4  26:6  0:4  4:4  8:4  12:3  15:1  24  8:4  12:3  -     32  16
+
+log B890  NR5G MAC CDRX Events Info
+  cols records config= first= size= before state ticks
+  fits size: before state ticks
+  2.2   120:8  16  40  24  20:3  23:3  32:32
+  2.1 = 2.2
+  3.0   56:8   8   32  24  20:3  23:3  32:32
+  3.1   56:8   8   36  24  20:3  23:3  32:32
+  3.2 = 3.1
+  3.3 = 3.1
+  3.4   56:8   8   36  28  20:4  24:4  64:32
+  3.5 = 3.4
+  3.6 = 3.4
+  3.7 = 3.4
+  3.8 = 3.4
+  3.9 = 3.4
+  3.10 = 3.4
+  3.11 = 3.4
+  3.12 = 3.4
+  4.0 = 3.4
+  4.1 = 3.4
+  5.0 = 3.4
+  6.0 = 3.4
 
 log B8D8  NR5G LL1 FW Serving SNR
   cols carrier trs snr[6] pci arfcn length=
@@ -319,6 +450,12 @@ log B96A  NR5G ML1 beam measurements of the X65
   2.14  141:10  -      0   0   -      48  8  0:32  36:4  36  -      64:16,80:16  96:16,112:16
   2.15  141:10  -      0   0   -      48  8  0:32  36:4  36  -      64:16,80:16  96:16,112:16
 
+log B891  NR5G MAC CSF Report
+  cols records first= size= carrier quantity ri cqi
+  fits size: carrier quantity ri cqi
+  1.1   120:8  16  52  32:3  97:8  128:2  160:4
+  1.3 = 1.1
+
 log B8A7  NR5G MAC CSF Report
   cols records first= reports head= size= carrier quantity ri cqi
   2.0  120:8  16  32:32  8   40  4:4  16:8  67:2  69:4
@@ -341,7 +478,7 @@ log B8A7  NR5G MAC CSF Report
   5.3 = 3.7
 
 log B883  NR5G MAC UL Physical Channel Schedule Report
-  cols records first= carriers head= carrier_head= carrier channels pusch= pucch= pucch_item= srs= srs_item= prach= bytes mcs mcs_table top28= tx_mode rbs mod ports[2] tx_type retx= bwp
+  cols records first= carriers head= carrier_head= carrier channels pusch= pucch= pucch_item= srs= srs_item= prach= bytes mcs mcs_table top28= tx_mode rbs mod ports[2] tx_type retx= bwp prach_item=? mod_bits=?
   fits head: carriers
   fits carrier_head: carrier channels
   fits pusch: mcs mcs_table tx_mode rbs mod ports tx_type bwp
@@ -398,9 +535,11 @@ log B883  NR5G MAC UL Physical Channel Schedule Report
   5.0 = 5.2
   5.1 = 5.2
   5.3 = 5.2
+  1.4   120:8  16  32:8  8  8   0:6  6:5   20  4  12  4  12  4  0:32   100:5  -     1   146:2  137:9  -     64:8,72:8    118:2  1   -      16  0
+  1.5   120:8  16  32:8  8  8   0:6  6:5   20  4  12  4  12  4  0:32   100:5  -     1   146:2  137:9  97:3  64:8,72:8    118:2  1   -      16  1
 
 log B887  NR5G MAC PDSCH Status
-  cols records first= blocks head= size= pci arfcn scell bw fr2 mu rnti pass bytes mcs new_tx rbs layers mod rx bwp widths=
+  cols records first= blocks head= size= pci arfcn scell bw fr2 mu rnti pass bytes mcs new_tx rbs layers mod rx bwp widths= layer_count=?
   fits head: blocks
   fits size: pci arfcn scell bw fr2 mu rnti pass bytes mcs new_tx rbs layers mod rx bwp
   2.0   120:8  16  32:8  8  20  32:10  42:18  4:4  25:4  63:1  60:3  87:4   128:1  69:18  91:5  129:1  96:9  125:2  -      -      -      0
@@ -434,13 +573,15 @@ log B887  NR5G MAC PDSCH Status
   4.3 = 3.10
   5.1 = 5.0
   5.2 = 5.0
+  1.11  120:8  16  32:8  8  64  54:10  -      2:4  -     32:1  64:4  24:4   116:3  35:19  87:5  124:1  212:12  113:3  33:2  -     -     0  1
+  1.17  120:8  24  32:8  8  68  54:10  -      2:4  -     32:1  64:4  24:4   116:3  35:19  87:5  124:1  212:12  113:3  33:2  -     -     0  1
 
 log B97F  NR5G ML1 Searcher Measurement Database Update Ext
-  cols layers first= layer_size= cell_size= beam_size= arfcn cc cells serving_pci serving_cell serving_ssb rx23[2] pci beams rsrp rsrq beam_ssb rx01[2] beam_rsrp beam_rsrq beam_l2_rsrp beam_l2_rsrq block block_size= cell_snr block_rsrp block_snr
+  cols layers first= layer_size= cell_size= beam_size= arfcn cc cells serving_pci serving_cell serving_ssb rx23[2] pci beams rsrp rsrq beam_ssb rx01[2] beam_rsrp beam_rsrq beam_l2_rsrp beam_l2_rsrq block block_size= cell_snr block_rsrp block_snr cell_ssb? beam_snr? beam_snr_rx[2]?
   fits first: layers
   fits layer_size: arfcn cc cells serving_pci serving_cell serving_ssb rx23 block
-  fits cell_size: pci beams rsrp rsrq cell_snr
-  fits beam_size: beam_ssb rx01 beam_rsrp beam_rsrq beam_l2_rsrp beam_l2_rsrq
+  fits cell_size: pci beams rsrp rsrq cell_snr cell_ssb
+  fits beam_size: beam_ssb rx01 beam_rsrp beam_rsrq beam_l2_rsrp beam_l2_rsrq beam_snr beam_snr_rx
   fits block_size: block_rsrp block_snr
   2.3   32:8  8   20  16  52  -     -     32:8  48:16  -     -     -,-           0:16  32:8  64:32  96:32  -     -,-            -       -       -       -       -     0  -       -     -
   2.4   32:8  8   28  16  52  -     -     32:8  48:16  -     -     -,-           0:16  32:8  64:32  96:32  -     -,-            -       -       -       -       -     0  -       -     -
@@ -455,6 +596,8 @@ log B97F  NR5G ML1 Searcher Measurement Database Update Ext
   3.2   64:8  20  24  20  84  0:32  32:8  40:8  48:16  64:8  72:8  -,-           0:16  32:8  64:32  96:32  0:16  160:32,192:32  544:32  576:32  608:32  640:32  80:4  8  -       -     -
   3.3   64:8  20  24  20  84  0:32  32:8  40:8  48:16  64:8  72:8  -,-           0:16  32:8  64:32  96:32  0:16  160:32,192:32  544:32  576:32  608:32  640:32  80:4  12  128:32  0:32  32:32
   4.0 = 2.9
+  1.1   32:8  8   8   8   48  0:32  -     32:8  -      40:8  -     -,-           0:16  32:8  -      -      0:16  192:32,224:32  96:32   128:32  -       -       -     0  -       -     -  40:8  160:32  320:32,352:32
+  1.2   32:8  8   8   8   56  0:32  -     32:8  -      40:8  -     -,-           0:16  32:8  -      -      0:16  256:32,288:32  160:32  192:32  -       -       -     0  -       -     -  40:8  224:32  384:32,416:32
 
 log B16E  LTE PUSCH Power Control
   cols records first= size= carrier power

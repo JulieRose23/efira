@@ -64,4 +64,23 @@ class MtkStacksTest {
         // Records numbered from 0: the messages are taken as they are.
         assertEquals(listOf(2), stacks.sims(1, fromZero = true))
     }
+
+    /** Records of stack 0 are no SIM's on modems that count from 1: only a serving cell there means counting from 0. */
+    @Test
+    fun recordsOfNoSim() {
+        val stacks = MtkStacks()
+        stacks.measured(0, MtkIcdLayouts.NR_TPC)
+        stacks.measured(1, MtkIcdLayouts.LTE_SERVING)
+        assertFalse(stacks.recordsFromZero)
+        stacks.measured(0, MtkIcdLayouts.LTE_SERVING)
+        assertTrue(stacks.recordsFromZero)
+        // Kept while nothing speaks against it.
+        stacks.measured(1, MtkIcdLayouts.LTE_SERVING)
+        assertTrue(stacks.recordsFromZero)
+        // A stack 2 does, for good.
+        stacks.measured(2, MtkIcdLayouts.LTE_SERVING)
+        assertFalse(stacks.recordsFromZero)
+        stacks.measured(0, MtkNrLayouts.SERVING)
+        assertFalse(stacks.recordsFromZero)
+    }
 }

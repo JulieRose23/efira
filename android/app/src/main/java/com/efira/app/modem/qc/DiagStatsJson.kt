@@ -41,12 +41,14 @@ internal fun DiagStats.toJson(code: (Rat, Int) -> Int = { _, pci -> pci }): JSON
     callLink?.let { link ->
         link.roundTripMs?.let { out.put("rtt", it) }
         com.efira.app.modem.CallLink.ratOf(link.access)?.let { out.put("rtp_rat", it) }
+        link.outgoing?.let { out.put("call_out", if (it) 1 else 0) }
         if (link.rohcDown != null || link.rohcUp != null) out.put("rohc", JSONArray().put(link.rohcDown?.let(::round) ?: JSONObject.NULL).put(link.rohcUp?.let(::round) ?: JSONObject.NULL))
     }
     out.text("nr_rrc", nrRrcState)
     out.text("lte_rrc", lteRrcState)
     nrPrachPower?.let { out.put("nr_prach", round(it)) }
     debug?.let { out.put("dbg", it.toJson()) }
+    drx?.let { out.put("drx", it.toJson()) }
     gprs?.let { out.put("gprs", json(it)) }
     gsm?.let { out.put("gsm", json(it)) }
     wcdma?.let { out.put("wcdma", json(it, code)) }
@@ -56,7 +58,9 @@ internal fun DiagStats.toJson(code: (Rat, Int) -> Int = { _, pci -> pci }): JSON
     if (nrRatesByCarrier) out.put("nr_by_cc", true)
     if (nrDownByCarrier) out.put("nr_down_by_cc", true)
     if (nrUpByCarrier) out.put("nr_up_by_cc", true)
+    if (lteUpPartial) out.put("lte_ul_part", true)
     if (!ratesMeasured) out.put("no_rates", 1)
+    totals?.orNone()?.let { t -> out.put("totals", numbers(listOf(t.lteDown, t.lteUp, t.nrDown, t.nrUp, t.lteTxPower, t.nrTxPower))) }
     subscriptions?.let { subs ->
         out.put("subs", JSONArray(subs.counts))
         if (subs.logs.isNotEmpty()) out.put("sub_logs", JSONArray().also { list -> for (l in subs.logs) list.put(JSONArray().put(l.subscription).put(l.code).put(l.count)) })
@@ -65,7 +69,7 @@ internal fun DiagStats.toJson(code: (Rat, Int) -> Int = { _, pci -> pci }): JSON
         out.put("rtp_loss", JSONObject().put("lost", l.lost).int("codec", l.codec).int("type", l.type).long("frames", l.frames).long("total_lost", l.totalLost).long("total_pkts", l.totalPkts))
     }
     vocoder?.let { v ->
-        out.put("vocoder", JSONObject().put("frames", v.frames).put("drops", v.drops).int("dir", v.dir).long("net_id", v.netId).long("media_id", v.mediaId).int("drop_cnt", v.dropCnt).int("frame_hdr", v.frameHdr).long("umts_frames", v.umtsFrames).long("umts_bfi", v.umtsBfi).int("rate", v.rate))
+        out.put("vocoder", JSONObject().put("frames", v.frames).long("media_id", v.mediaId).int("frame_hdr", v.frameHdr).long("umts_frames", v.umtsFrames).long("umts_bfi", v.umtsBfi).int("rate", v.rate))
     }
     nas?.let { n ->
         out.put("nas", JSONObject().int("emm", n.emm).int("emm_sub", n.emmSub).int("cm_srv", n.cmSrv).int("cm_dom", n.cmDom))
@@ -110,6 +114,7 @@ private fun json(c: DiagNrCarrier, code: (Rat, Int) -> Int): JSONObject = JSONOb
     .counts("mods", c.mods).counts("ul_mods", c.ulMods).long("ul_arfcn", c.ulArfcn).number("ul_srs", c.ulSrs)
     .apply { c.ulConfigured?.let { put("ul_conf", it) } }
     .number("dl_gr", c.dlGrants).number("ul_gr", c.ulGrants).int("ssb", c.ssb).number("csi_rsrp", c.csiRsrp)
+    .counts("al", c.dciLevels?.map(Int::toLong)).counts("dci", c.dciFormats?.map(Int::toLong))
     .number("ul_mac", c.ulMacMbps).number("ul_phy", c.ulPhyMbps).number("dl_phy", c.dlPhyMbps).number("mbps", c.dlMacMbps).number("ul_phr", c.ulHeadroom)
     .apply { if (c.scg) put("scg", true); if (c.pscell) put("pscell", true) }
 

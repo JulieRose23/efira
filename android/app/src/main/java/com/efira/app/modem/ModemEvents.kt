@@ -273,7 +273,7 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
             is RachMsg4 -> add("LTE_RACH_Msg4", if (log.passed == false) "contention lost" else null)
             is RachAttemptEnd -> when (val result = RachResult.of(log.result)) {
                 null -> Unit
-                RachResult.SUCCESS -> add("LTE_RACH_Attempt_OK", log.counter?.takeIf { it > 1 }?.let { "try $it" })
+                RachResult.SUCCESS -> if (log.early) add("LTE_RACH_Msg2", log.timingAdvance?.let { "TA $it" }) else add("LTE_RACH_Attempt_OK", log.counter?.takeIf { it > 1 }?.let { "try $it" })
                 else -> add("LTE_RACH_Attempt_Failure", join(result.label, log.counter?.let { "try $it" }))
             }
             // Qualcomm NR MAC random access as events; Shannon's NR RACH records (the other kinds) are not events.
@@ -1105,6 +1105,9 @@ object ModemEvents {
         val was = before.primary
         val isNow = now.primary
         val lteReported = reported && isNow?.rat == Rat.LTE
+        // A source of carriers that came or went between the two (a text screen: opened, closed, turned to the other SIM)
+        // makes the carriers known or unknown, it does not add or remove any.
+        val sourceTurned = (before.diag == null) != (now.diag == null) && (before.diag ?: now.diag)?.ratesMeasured == false
         when {
             was != null && isNow == null -> add("No_Service_Mode", describe(was))
             was == null && isNow != null -> if (!lteReported && !named(isNow)) add("${family(isNow.rat)}_Cell_Selection", describe(isNow))
@@ -1117,7 +1120,7 @@ object ModemEvents {
                 else -> add("${family(isNow.rat)}_Cell_Change", "${describe(was)} → ${describe(isNow)}")
             }
         }
-        if (was != null && isNow != null && was.rat == isNow.rat && before.mode != now.mode) {
+        if (was != null && isNow != null && was.rat == isNow.rat && before.mode != now.mode && !sourceTurned) {
             when {
                 now.mode == NetworkMode.NR_NSA -> if (!signalled) add("NR_SCG_Addition_Success", now.secondary.firstOrNull { it.rat == Rat.NR }?.let(::describe))
                 before.mode == NetworkMode.NR_NSA -> if (!signalled) add("NR_SCG_Removal_Success", null)
@@ -1128,7 +1131,7 @@ object ModemEvents {
         // SCells of the serving RAT: LTE's (unless signalling names them: LTE_CA_Init), or NR's in SA (the EN-DC leg is
         // the SCG, handled above).
         val rat = isNow?.rat ?: was?.rat ?: Rat.LTE
-        if (!(signalled && rat == Rat.LTE)) {
+        if (!(signalled && rat == Rat.LTE) && !sourceTurned) {
             val scells = now.secondary.filter { it.rat == rat }
             val carriers = scells.size - before.secondary.count { it.rat == rat }
             if (carriers > 0) add("${family(rat)}_SCell_Added", scells.joinToString("; ") { describe(it) })

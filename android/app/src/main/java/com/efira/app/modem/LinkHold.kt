@@ -91,6 +91,15 @@ private class Seen(val carrier: HeldCarrier, val figures: Figures, val primary: 
 private val DOWN_AMOUNTS = setOf(HeldFigure.DL_BLER, HeldFigure.DL_RBS, HeldFigure.DL_MODS, HeldFigure.DL_RANKS)
 private val UP_AMOUNTS = setOf(HeldFigure.UL_BLER, HeldFigure.UL_RBS, HeldFigure.UL_MODS)
 
+/** All of the uplink's figures. */
+private val UP_FIGURES = UP_AMOUNTS + setOf(
+    HeldFigure.UL_POWER, HeldFigure.UL_PUCCH, HeldFigure.UL_SRS, HeldFigure.UL_MCS, HeldFigure.UL_MODULATION, HeldFigure.UL_LAYERS,
+    HeldFigure.UL_TX_MODE, HeldFigure.UL_HEADROOM, HeldFigure.UL_TP_PRB,
+)
+
+/** Figures of the uplink's blocks: unknown where it was counted without them ([com.efira.app.modem.qc.DiagStats.lteUpPartial]). */
+private val OF_UP_BLOCKS = UP_AMOUNTS + setOf(HeldFigure.UL_MCS, HeldFigure.UL_MODULATION)
+
 /** LTE amounts the source says its modem counts ([com.efira.app.modem.qc.DiagStats.lteDownCounted] …), each as 0. */
 private fun lteCounted(diag: com.efira.app.modem.qc.DiagStats): Figures = buildMap {
     if (diag.lteDownCounted) { put(HeldFigure.DL_BLER, 0.0); put(HeldFigure.DL_RBS, 0.0) }
@@ -110,6 +119,13 @@ private fun lteCounted(diag: com.efira.app.modem.qc.DiagStats): Figures = buildM
  * leaves its SCells nothing of their own); uplink zeros only to the primary cell (an SCell has uplink only when the
  * network configures it, and then it has figures of its own).
  *
+ * An NR PCell that becomes an SCell (the network swaps the two carriers) drops its uplink figures: they were the PCell's,
+ * and as an SCell it may have no uplink, yet an SCell with figures is listed as one that sends
+ * ([com.efira.app.modem.qc.DiagNrCarrier.goesUp]). The figures of the window it changes in are the PCell's too.
+ *
+ * A source that counts no carrier by itself ([com.efira.app.modem.qc.DiagStats.ratesMeasured] false) gives amounts for
+ * some carriers only, so a carrier it never gave one for has none here either, and no rate is ever 0 for want of it.
+ *
  * Where the source says its scheduler was read ([com.efira.app.modem.qc.DiagStats.lteDownCounted] …, Shannon LTE), an
  * LTE carrier with nothing reported reads 0 from the session's first second, so a connection that starts quiet does
  * not wait for a first grant. Uplink zeros go to the primary cell and SCells with uplink.
@@ -119,6 +135,8 @@ class LinkHold internal constructor(private val pool: ValuePool) {
 
     /** Each SIM's carriers as they last were. */
     private val last = HashMap<Int, HashMap<HeldCarrier, Figures>>()
+    /** Each SIM's NR PCell as last named: the modem doesn't name one in every reading. */
+    private val primary = HashMap<Int, HeldCarrier>()
     /** Per SIM and technology (NR = true): the amounts any of its carriers last had, i.e. what the modem counts. */
     private val counted = HashMap<Int, HashMap<Boolean, Figures>>()
     private var told = LinkHeld.NONE
@@ -145,21 +163,29 @@ class LinkHold internal constructor(private val pool: ValuePool) {
                 val what = seen.figures.filterKeys { it in DOWN_AMOUNTS || it in UP_AMOUNTS }
                 if (what.isNotEmpty()) amounts[seen.carrier.nr] = amounts[seen.carrier.nr].orEmpty() + what
             }
+            val named = now.firstOrNull { it.carrier.nr && it.primary }?.carrier
+            // The PCell until now, listed on as an SCell.
+            val demoted = if (named == null) null else primary.put(sim.slot, named)?.takeIf { it != named }
             val sourceCounts = lteCounted(diag)
             val lacking = HashMap<HeldCarrier, Figures>()
             for (seen in now) {
                 val (carrier, figures) = seen.carrier to seen.figures
-                val before = held[carrier]
-                val kept = if (before == null) figures else before + figures
-                if (kept.isNotEmpty()) held[carrier] = kept
+                // Something was sent, but not known how: neither 0 nor the last value, which is out of date from now on.
+                val unknown = if (!carrier.nr && diag.lteUpPartial) OF_UP_BLOCKS else emptySet()
+                val before = held[carrier]?.let { was ->
+                    if (carrier == demoted) was - UP_FIGURES else if (unknown.isEmpty()) was else was.filterKeys { it !in unknown || it.zero }
+                }
+                val own = if (carrier == demoted) figures - UP_FIGURES else figures
+                val kept = if (before == null) own else before + own
+                if (kept.isNotEmpty()) held[carrier] = kept else held.remove(carrier)
                 // Zero amounts for a carrier that has had none, where the SIM's modem counts them.
                 val modem = amounts[carrier.nr].orEmpty()
                 val apart = if (carrier.nr) diag.nrDownByCarrier else true
-                val zero = (if (seen.quietDown && (seen.primary || apart)) modem.filterKeys { it in DOWN_AMOUNTS } else emptyMap()) +
+                val zero: Figures = if (!diag.ratesMeasured) emptyMap() else (if (seen.quietDown && (seen.primary || apart)) modem.filterKeys { it in DOWN_AMOUNTS } else emptyMap()) +
                     (if (seen.quietUp && seen.primary) modem.filterKeys { it in UP_AMOUNTS } else emptyMap()) +
                     // Per the source: amounts its modem's report lacks were 0 in the window.
                     (if (carrier.nr) emptyMap() else sourceCounts.filterKeys { it in DOWN_AMOUNTS || seen.up })
-                val lack = zero.filterKeys { it !in figures } + before?.filterKeys { it !in figures }.orEmpty()
+                val lack = (zero + before.orEmpty()).filterKeys { it !in figures && it !in unknown }
                 if (lack.isNotEmpty()) lacking[carrier] = lack
             }
             if (lacking.isNotEmpty()) missing[sim.slot] = lacking
@@ -195,8 +221,8 @@ class LinkHold internal constructor(private val pool: ValuePool) {
 fun ResolvedSim.withHeld(held: LinkHeld?): ResolvedSim {
     val diag = sim.diag ?: return this
     val fills = held?.bySim?.get(sim.slot)?.takeIf { it.isNotEmpty() } ?: return this
-    val nr = diag.nr.map { c -> fills[HeldCarrier.of(c)]?.let { c.filledWith(it) } ?: c }
-    val lte = diag.carriers.map { c -> fills[HeldCarrier.of(c)]?.let { c.filledWith(it) } ?: c }
+    val nr = diag.nr.map { c -> fills[HeldCarrier.of(c)]?.let { c.filledWith(it, diag.ratesMeasured) } ?: c }
+    val lte = diag.carriers.map { c -> fills[HeldCarrier.of(c)]?.let { c.filledWith(it, diag.ratesMeasured) } ?: c }
     val layers = fills[HeldCarrier.NR_LAYERS]?.let { diag.nrLayers.filledWith(it) } ?: diag.nrLayers
     if (nr.indices.all { nr[it] === diag.nr[it] } && lte.indices.all { lte[it] === diag.carriers[it] } && layers === diag.nrLayers) return this
     return ResolvedSim(sim.copy(diag = diag.copy(nr = nr, carriers = lte, nrLayers = layers)), operator, primary, secondary, neighbours)
@@ -214,10 +240,11 @@ private inline fun <reified T> Figures.held(figure: HeldFigure): T? {
     } as? T
 }
 
-private fun DiagNrCarrier.filledWith(f: Figures): DiagNrCarrier {
-    // Sent or received before, nothing now: rates and grants are 0 (SRS alone does not count as sending).
-    val sent = HeldFigure.UL_RBS in f || HeldFigure.UL_POWER in f
-    val got = HeldFigure.DL_RBS in f
+private fun DiagNrCarrier.filledWith(f: Figures, rates: Boolean): DiagNrCarrier {
+    // Sent or received before, nothing now: rates and grants are 0 (SRS alone does not count as sending), where the
+    // source counts them ([rates]).
+    val sent = rates && (HeldFigure.UL_RBS in f || HeldFigure.UL_POWER in f)
+    val got = rates && HeldFigure.DL_RBS in f
     return copy(
         ulPower = ulPower ?: f.held(HeldFigure.UL_POWER), ulPucch = ulPucch ?: f.held(HeldFigure.UL_PUCCH), ulSrs = ulSrs ?: f.held(HeldFigure.UL_SRS),
         ulMcs = ulMcs ?: f.held(HeldFigure.UL_MCS), ulModulation = ulModulation ?: f.held(HeldFigure.UL_MODULATION),
@@ -234,9 +261,9 @@ private fun DiagNrCarrier.filledWith(f: Figures): DiagNrCarrier {
     )
 }
 
-private fun DiagCarrier.filledWith(f: Figures): DiagCarrier {
-    val sent = HeldFigure.UL_RBS in f || HeldFigure.UL_POWER in f
-    val got = HeldFigure.DL_RBS in f
+private fun DiagCarrier.filledWith(f: Figures, rates: Boolean): DiagCarrier {
+    val sent = rates && (HeldFigure.UL_RBS in f || HeldFigure.UL_POWER in f)
+    val got = rates && HeldFigure.DL_RBS in f
     return copy(
         ulPower = ulPower ?: f.held(HeldFigure.UL_POWER), ulPucch = ulPucch ?: f.held(HeldFigure.UL_PUCCH), ulMcs = ulMcs ?: f.held(HeldFigure.UL_MCS),
         ulModulation = ulModulation ?: f.held(HeldFigure.UL_MODULATION), ulAntennas = ulAntennas ?: f.held(HeldFigure.UL_ANTENNAS),

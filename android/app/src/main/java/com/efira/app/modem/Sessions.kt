@@ -3,6 +3,7 @@ package com.efira.app.modem
 import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.asn1.Nas
 import com.efira.app.modem.asn1.NasLte
+import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 
@@ -60,6 +61,19 @@ data class DataLink(
     val flows: List<QosFlow> = emptyList(),
 )
 
+/**
+ * These connections, as Android gives them to any app, with what telephony's [registry] adds to each: the APN, the
+ * default QoS and whatever an app is not given. Matched by interface; a connection only the registry lists is not added.
+ */
+internal fun List<DataLink>.namedBy(registry: List<DataLink>): List<DataLink> = map { link ->
+    val known = registry.firstOrNull { it.iface != null && it.iface == link.iface && it.state == "CONNECTED" } ?: return@map link
+    link.copy(
+        apn = link.apn ?: known.apn, name = link.name ?: known.name, types = link.types.ifEmpty { known.types }, network = link.network ?: known.network,
+        pcscf = link.pcscf.ifEmpty { known.pcscf }, mtu = link.mtu ?: known.mtu, qci = link.qci ?: known.qci,
+        nrQos = if (link.qci != null) link.nrQos else known.nrQos, flows = link.flows.ifEmpty { known.flows },
+    )
+}
+
 /** A dedicated bearer (QoS flow in 5G) as the radio interface reports it: class and rates in kbit/s. */
 data class QosFlow(
     val id: Int,
@@ -81,17 +95,26 @@ class SimSessions(
     val pduSessions: List<PduSession> = emptyList(),
     /** 2G/3G: PDP contexts in transaction order. */
     val pdp: List<PdpContext> = emptyList(),
-    /** Without root: data connections as held by Android's telephony. */
+    /**
+     * Data connections as held by Android's telephony: without root, and on 5G SA with root while NAS has named no PDU
+     * session.
+     */
     val links: List<DataLink> = emptyList(),
+    /** 5G: the PDU sessions as RRC configures them, and the 5G-GUTI the phone last named itself by in RRC. */
+    val radioSessions: List<NrRadioSession> = emptyList(),
+    val sentGuti: NrGuti? = null,
+    /** The modem encrypts its 5G NAS logs (Snapdragon X75): [pduSessions] and [nrGuti] will stay empty. */
+    val nasSilent: Boolean = false,
 )
 
 /**
  * Bearers and sessions built from NAS messages as they pass (root). LTE: attach and TAU give the GUTI, ESM messages set
  * up, modify and release bearers. 5G: registration and configuration updates give the 5G-GUTI, 5GSM does the rest,
  * per-flow QoS descriptions included. Anything agreed before the app started listening stays unknown until the phone
- * registers again (e.g. airplane mode on and off).
+ * registers again (e.g. airplane mode on and off). A modem that logs no 5G NAS leaves what RRC tells ([decode] reads
+ * it): session identities, bearers and flows ([NrRadioSessions]).
  */
-class SessionTracker {
+class SessionTracker(private val decode: (L3Message) -> AsnNode? = { null }) {
     private class State {
         var guti: Guti? = null
         val bearers = LinkedHashMap<Int, Bearer>()
@@ -99,12 +122,27 @@ class SessionTracker {
         val pdu = java.util.TreeMap<Int, PduSession>()
         val pdp = java.util.TreeMap<Int, PdpContext>()
         var links: List<DataLink> = emptyList()
+        val radio = NrRadioSessions()
+        var sentGuti: NrGuti? = null
+        /** RRC messages with 5G NAS inside, and when the first came (Qualcomm). */
+        var carried = 0
+        var carriedSince = 0L
+        /** They went by without a NAS log. */
+        var unlogged = false
     }
 
     private val sims = HashMap<Int, State>()
 
+    /** The modem logs 5G NAS: it did so once, for any SIM. */
+    private var nasLogged = false
+
     @Synchronized
-    fun of(slot: Int): SimSessions? = sims[slot]?.let { SimSessions(it.guti, it.bearers.values.toList(), it.nrGuti, it.pdu.values.toList(), it.pdp.values.toList(), it.links) }
+    fun of(slot: Int): SimSessions? = sims[slot]?.let {
+        SimSessions(
+            it.guti, it.bearers.values.toList(), it.nrGuti, it.pdu.values.toList(), it.pdp.values.toList(), it.links,
+            it.radio.list(), it.sentGuti, nasSilent = it.unlogged && !nasLogged,
+        )
+    }
 
     /** Updates the SIM's data connections from Android's telephony (no root); true if they changed. */
     @Synchronized
@@ -118,8 +156,11 @@ class SessionTracker {
     /** True if the message changed anything. */
     @Synchronized
     fun on(message: L3Message): Boolean {
+        if (message.layer == L3Layer.NR_RRC) return radio(message)
         if (message.layer == L3Layer.NR_MM || message.layer == L3Layer.NR_SM) {
-            return nr(sims.getOrPut(message.sim - 1) { State() }, message.pdu)
+            val unsilenced = !nasLogged && sims.values.any { it.unlogged }
+            nasLogged = true
+            return nr(sims.getOrPut(message.sim - 1) { State() }, message.pdu) || unsilenced
         }
         if (message.layer == L3Layer.GSM_SM) return GprsSm.on(sims.getOrPut(message.sim - 1) { State() }.pdp, message.pdu)
         if (message.layer == L3Layer.GMM) {
@@ -132,6 +173,25 @@ class SessionTracker {
         val tree = Nas.lte(message.pdu, message.uplink) ?: return false
         val state = sims.getOrPut(message.sim - 1) { State() }
         return if (tree.name == "ESM") session(state, tree) else mobility(state, tree)
+    }
+
+    /** NR RRC: the bearers it configures, and the NAS message inside as far as it is readable. */
+    private fun radio(message: L3Message): Boolean {
+        val state = sims.getOrPut(message.sim - 1) { State() }
+        val silenced = !nasLogged && !state.unlogged && state.carried >= SILENT_MESSAGES && message.at - state.carriedSince >= SILENT_MS
+        if (silenced) state.unlogged = true
+        if (message.name !in NrRadioSessions.MESSAGES) return silenced
+        val tree = decode(message) ?: return silenced
+        val before = state.radio.list()
+        val guti = state.sentGuti
+        val nas = tree.find("dedicatedNAS-Message")
+        if (nas != null) {
+            if (NrRadioSessions.registersAnew(nas)) state.radio.clear()
+            state.sentGuti = NrRadioSessions.sentGuti(nas, guti)
+        }
+        if (message.log == L3.NR_RRC && (nas ?: tree.find("dedicatedNAS-MessageList")) != null && state.carried++ == 0) state.carriedSince = message.at
+        state.radio.on(message.name, tree)
+        return silenced || guti != state.sentGuti || before != state.radio.list()
     }
 
     /** Plain 5G NAS: 5GMM gives the GUTI and clears sessions on (de)registration; 5GSM sets them up. */
@@ -239,5 +299,14 @@ class SessionTracker {
             else -> return false
         }
         return true
+    }
+
+    private companion object {
+        /**
+         * RRC messages with 5G NAS, and the time since the first, after which no NAS log means a Qualcomm modem encrypts
+         * them: it logs every such message, at the latest 10 s after the RRC (X85). Shannon leaves Service Requests out.
+         */
+        const val SILENT_MESSAGES = 2
+        const val SILENT_MS = 12_000L
     }
 }

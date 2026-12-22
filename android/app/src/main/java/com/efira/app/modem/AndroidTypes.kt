@@ -68,6 +68,9 @@ internal class AndroidTypes(
         return Outcome.Held(plan.mask, now, told = plan.mask != now)
     }
 
+    /** Whether Android has the SIM in [slot]: not for some seconds after a modem restart. */
+    fun present(slot: Int): Boolean = subscription(slot) != null
+
     private fun ours(sub: Int) = "ours.$sub"
 
     private fun before(sub: Int) = "before.$sub"

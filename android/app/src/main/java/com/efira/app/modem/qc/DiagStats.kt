@@ -180,6 +180,11 @@ data class DiagNrCarrier(
     /** SSB index of the serving beam (Qualcomm B97F). */
     val ssb: Int? = null,
     /**
+     * The phone's own DCIs on the carrier in the window, by aggregation level (1, 2, 4, 8, 16) and by format (0_0, 0_1,
+     * 1_0, 1_1): Qualcomm 0xB885, all zeros in a window without any. MediaTek's are [DebugCarrier]'s.
+     */
+    val dciLevels: List<Int>? = null, val dciFormats: List<Int>? = null,
+    /**
      * CSI-RSRP, dBm. MediaTek: measured, the mean over receive antennas on the tracking signal. Qualcomm and Shannon
      * report none, so it is derived: Qualcomm the newest SSB RSRP minus 3 dB (the serving beam's where the modem writes
      * B975, else the cell's; its SS-RSRP is a mean, so the two are not exactly 3 dB apart); Shannon the mean of the
@@ -640,6 +645,20 @@ data class DiagNbiot(
     val rach: NbiotRach? = null,
 )
 
+/**
+ * A technology's figures from a source that counts no carrier by itself ([DiagStats.ratesMeasured] false): the rate of
+ * all its carriers, Mbit/s, and the phone's transmit power, dBm, where the source names no channel for it. Null: not
+ * given.
+ */
+data class SourceTotals(
+    val lteDown: Double? = null, val lteUp: Double? = null,
+    val nrDown: Double? = null, val nrUp: Double? = null,
+    val lteTxPower: Double? = null, val nrTxPower: Double? = null,
+)
+
+/** Null for totals that say nothing. */
+internal fun SourceTotals.orNone(): SourceTotals? = takeIf { it != SourceTotals() }
+
 /** One pilot in a CDMA2000 1xRTT or 1xEV-DO pilot set (0 active, 1 candidate, 2 neighbor). */
 data class CdmaPilot(
     val pn: Int,
@@ -698,14 +717,14 @@ data class DiagRtpLoss(
     val totalPkts: Long? = null,
 )
 
-/** Voice service / UMTS vocoder header metrics (Qualcomm 0x1914/0x1915, 0x7143/0x7144; speech bytes and VSID are stripped). */
+/**
+ * Counters of the vocoder's frames (Qualcomm 0x1914/0x1915, 0x7143/0x7144): [frames] both ways in the window, the codec's
+ * [mediaId] and the last [frameHdr]. No speech, no VSID. The call's codec and streams come as [DiagStats.speech],
+ * [DiagStats.rtpDown] and [DiagStats.rtpUp].
+ */
 data class DiagVocoder(
     val frames: Long,
-    val drops: Long,
-    val dir: Int? = null,
-    val netId: Long? = null,
     val mediaId: Long? = null,
-    val dropCnt: Int? = null,
     val frameHdr: Int? = null,
     val umtsFrames: Long? = null,
     val umtsBfi: Long? = null,
@@ -761,6 +780,8 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
     val callLink: com.efira.app.modem.CallLink? = null,
     /** Current NR RRC state as text (IDLE, CONNECTING, CONNECTED), where the modem reports it (Shannon in SA). */
     val nrRrcState: String? = null,
+    /** Whether NR comes from a modem of its own beside the chip's (a Snapdragon 855 with an X50; modemd/diag_second.h). */
+    val nrModem: Boolean = false,
     /** Current LTE RRC state as text (Idle, Idle Not Camped, Idle Camped, Connecting, Connected, Suspended), where the modem reports it (Shannon 0x02:0x51). */
     val lteRrcState: String? = null,
     /**
@@ -770,6 +791,8 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
     val nrPrachPower: Double? = null,
     /** Modem details beyond the standard statistics. */
     val debug: ModemDebug? = null,
+    /** NR's connected-mode DRX while it is configured (Qualcomm 0xB890; MediaTek's is in [debug]). */
+    val drx: DebugDrx? = null,
     /** GPRS / EDGE while the SIM is on GSM (Qualcomm). */
     val gprs: DiagGprs? = null,
     /** GSM C/I and dedicated channel (Qualcomm). */
@@ -817,6 +840,11 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
     /** UL modulations are counted too (Shannon: helper's sum of 0x13, v35): QPSK … 256QAM are 0 where none was sent. */
     val lteUpModsCounted: Boolean = false,
     /**
+     * LTE's uplink was counted without its blocks (a raw Qualcomm log with too few PUSCH reports in the window, its rate
+     * from the MAC's own count): RBs, MCS, modulations and BLER are unknown, though something was sent.
+     */
+    val lteUpPartial: Boolean = false,
+    /**
      * How the DIAG helper's logs arrived since it started (efira-70): by the subscription in their header (none, first,
      * second, other), and which came under a non-SIM subscription or, for NR, under the second. Shows where NR-DC SCG
      * logs go: on an SM8850 (one SIM) under 17 (0x10 + SIM 1), which the helper (efira-72 on) reads as SIM 1's SCG
@@ -832,9 +860,12 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
     val esmBearer: DiagEsmBearer? = null,
     /**
      * The modem counted transport blocks for the window, so its rates are measured, 0 included. False where the
-     * figures come from a text screen that shows none (Samsung's service mode): rates are then unknown, not 0.
+     * figures come from a text screen that shows none by carrier (Samsung's service mode): a carrier's rate is then
+     * unknown, not 0, and [totals] has what the screen gives.
      */
-    val ratesMeasured: Boolean = true) {
+    val ratesMeasured: Boolean = true,
+    /** What such a source gives for a technology as a whole; null from one that counts by carrier. */
+    val totals: SourceTotals? = null) {
     /**
      * NR cell group DL PHY rate, Mbit/s: every carrier's transport blocks (the PHY rate in the layer figures where the
      * modem counts it that way).
@@ -851,11 +882,13 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
     val nrPhyUp: Double?
         get() = (if (nrRatesByCarrier) nr.mapNotNull { it.ulMbps } else nr.mapNotNull { it.ulPhyMbps }).takeIf { it.isNotEmpty() }?.sum()
 
-    /** DL of all carriers together, LTE and NR, Mbit/s. */
-    val totalMbps: Double get() = (carriers.map { it.mbps } + nr.map { it.mbps }).sum()
+    /** DL of all carriers together, LTE and NR, Mbit/s; 0 where unknown ([downMbps]). */
+    val totalMbps: Double
+        get() = if (ratesMeasured) (carriers.map { it.mbps } + nr.map { it.mbps }).sum() else (totals?.lteDown ?: 0.0) + (totals?.nrDown ?: 0.0)
 
-    /** UL of all carriers together, Mbit/s. */
-    val totalUlMbps: Double get() = (carriers.mapNotNull { it.ulMbps } + nr.mapNotNull { it.ulMbps }).sum()
+    /** UL of all carriers together, Mbit/s; 0 where unknown ([upMbps]). */
+    val totalUlMbps: Double
+        get() = if (ratesMeasured) (carriers.mapNotNull { it.ulMbps } + nr.mapNotNull { it.ulMbps }).sum() else (totals?.lteUp ?: 0.0) + (totals?.nrUp ?: 0.0)
 
     /**
      * CA as the modem lists it: the PCell and the configured SCells, in the modem's order. Empty until the modem has
@@ -905,9 +938,9 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 nrLayers = nrLayers, lteLayers = line.layers("lte"),
                 rtpDown = o.optJSONArray("rtp_down")?.let(::rtp), rtpUp = o.optJSONArray("rtp_up")?.let(::rtp),
                 speech = o.optJSONArray("speech")?.let { com.efira.app.modem.SpeechCodecs(if (it.isNull(0)) null else it.optString(0), if (it.isNull(1)) null else it.optString(1)) },
-                callLink = callLink(line.whole("rtt"), o.optJSONArray("rohc"), line.whole("rtp_rat")),
-                nrRrcState = line.text("nr_rrc"), lteRrcState = line.text("lte_rrc"), nrPrachPower = line.number("nr_prach"),
-                debug = line.json.optJSONObject("dbg")?.let(ModemDebug::parse),
+                callLink = callLink(line.whole("rtt"), o.optJSONArray("rohc"), line.whole("rtp_rat"), line.whole("call_out")),
+                nrModem = o.has("nr_modem"), nrRrcState = line.text("nr_rrc"), lteRrcState = line.text("lte_rrc"), nrPrachPower = line.number("nr_prach"),
+                debug = line.json.optJSONObject("dbg")?.let(ModemDebug::parse), drx = o.optJSONObject("drx")?.let(DebugDrx::parse),
                 gprs = o.optJSONObject("gprs")?.let(::gprs),
                 gsm = o.optJSONObject("gsm")?.let(::gsm),
                 wcdma = o.optJSONObject("wcdma")?.let(::wcdma),
@@ -917,7 +950,9 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 // The helper's line always has per-carrier NR rates; a log's line says how its modem counted them.
                 nrRatesByCarrier = !line.exact || o.optBoolean("nr_by_cc"), nrDownByCarrier = !line.exact || o.optBoolean("nr_down_by_cc"),
                 nrUpByCarrier = !line.exact || o.optBoolean("nr_up_by_cc"),
+                lteUpPartial = o.optBoolean("lte_ul_part"),
                 ratesMeasured = o.optInt("no_rates") != 1,
+                totals = line.levels("totals")?.takeIf { it.size == 6 }?.let { SourceTotals(it[0], it[1], it[2], it[3], it[4], it[5]) },
                 subscriptions = o.optJSONArray("subs")?.let { counts ->
                     DiagSubscriptions(
                         (0 until counts.length()).map { counts.optLong(it) },
@@ -1032,6 +1067,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 dlGrants = c.number("dl_gr") ?: if (exact) null else c.aSecond("tb", line),
                 ulGrants = c.number("ul_gr") ?: if (exact) null else c.aSecond("ul_tb", line),
                 ssb = c.whole("ssb"), csiRsrp = c.csiRsrp(),
+                dciLevels = c.counts("al")?.map(Long::toInt), dciFormats = c.counts("dci")?.map(Long::toInt),
                 // "ul_bler" is the retransmitted share of bytes sent; MAC is the rest, as in the helper's own UL MAC.
                 ulMacMbps = if (exact) c.number("ul_mac") else up?.let { it * (1 - (c.number("ul_bler") ?: 0.0) / 100) },
                 ulPhyMbps = if (exact) c.number("ul_phy") else up,
@@ -1044,12 +1080,12 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
 
         /**
          * "rtt" (ms), "rohc" ([received, sent] %, null for none) and "rtp_rat" (1 LTE, 2 WLAN, 3 NR5G) as the helper
-         * and [toJson] write them; null without any.
+         * and [toJson] write them, "call_out" (1 the phone called, 0 it was called) as [toJson] does; null without any.
          */
-        private fun callLink(rtt: Int?, rohc: JSONArray?, rat: Int?): com.efira.app.modem.CallLink? {
+        private fun callLink(rtt: Int?, rohc: JSONArray?, rat: Int?, outgoing: Int?): com.efira.app.modem.CallLink? {
             fun rate(at: Int) = rohc?.takeIf { it.length() > at && !it.isNull(at) }?.getDouble(at)
-            return com.efira.app.modem.CallLink(rtt?.takeIf { it > 0 }, rate(0), rate(1), com.efira.app.modem.CallLink.accessOf(rat))
-                .takeIf { it.roundTripMs != null || it.rohcDown != null || it.rohcUp != null || it.access != null }
+            return com.efira.app.modem.CallLink(rtt?.takeIf { it > 0 }, rate(0), rate(1), com.efira.app.modem.CallLink.accessOf(rat), outgoing?.let { it == 1 })
+                .takeIf { it.roundTripMs != null || it.rohcDown != null || it.rohcUp != null || it.access != null || it.outgoing != null }
         }
 
         /** A call's RTP as [toJson] writes it (without SSRC), or a MediaTek one as MtkCall writes it (with SSRC). */
@@ -1197,9 +1233,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
             fun int(k: String) = if (o.has(k) && !o.isNull(k)) o.optInt(k) else null
             fun long(k: String) = if (o.has(k) && !o.isNull(k)) o.optLong(k) else null
             return DiagVocoder(
-                frames = o.optLong("frames"), drops = o.optLong("drops"),
-                dir = int("dir"), netId = long("net_id"), mediaId = long("media_id"),
-                dropCnt = int("drop_cnt"), frameHdr = int("frame_hdr"),
+                frames = o.optLong("frames"), mediaId = long("media_id"), frameHdr = int("frame_hdr"),
                 umtsFrames = long("umts_frames"), umtsBfi = long("umts_bfi"), rate = int("rate"),
             )
         }
@@ -1365,6 +1399,37 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
             )
         }
     }
+}
+
+// Rates by technology and together, Mbit/s: counted by the modem ([DiagStats.ratesMeasured]), else as the source gives
+// them for the technology ([DiagStats.totals]). Null where unknown. Extensions: the viewers dump the class's getters.
+
+internal val DiagStats.lteDownMbps: Double? get() = if (ratesMeasured) carriers.sumOf { it.mbps } else totals?.lteDown
+internal val DiagStats.lteUpMbps: Double? get() = if (ratesMeasured) carriers.sumOf { it.ulMbps ?: 0.0 } else totals?.lteUp
+internal val DiagStats.nrDownMbps: Double? get() = if (ratesMeasured) nr.sumOf { it.mbps } else totals?.nrDown
+internal val DiagStats.nrUpMbps: Double? get() = if (ratesMeasured) nr.sumOf { it.ulMbps ?: 0.0 } else totals?.nrUp
+
+/** [DiagStats.totalMbps], null where the source gives no rate. */
+internal val DiagStats.downMbps: Double? get() = totalMbps.takeIf { ratesMeasured || totals?.lteDown != null || totals?.nrDown != null }
+
+/** [DiagStats.totalUlMbps], likewise. */
+internal val DiagStats.upMbps: Double? get() = totalUlMbps.takeIf { ratesMeasured || totals?.lteUp != null || totals?.nrUp != null }
+
+/**
+ * An LTE carrier's own rate: counted, or the technology's where no other carrier can have a part in it. Null where
+ * unknown.
+ */
+internal fun DiagStats.downMbpsOf(carrier: DiagCarrier): Double? = when {
+    ratesMeasured -> carrier.mbps
+    carrier.slot == 0 && carriers.none { it.slot != 0 && it.state == 2 } -> totals?.lteDown
+    else -> null
+}
+
+/** The same for UL: an SCell counts only with an uplink. */
+internal fun DiagStats.upMbpsOf(carrier: DiagCarrier): Double? = when {
+    ratesMeasured -> carrier.ulMbps ?: 0.0
+    carrier.slot == 0 && carriers.none { it.slot != 0 && it.state == 2 && it.ulConfigured != false } -> totals?.lteUp
+    else -> null
 }
 
 /** A JSON list element as a number; null where the element is null. */

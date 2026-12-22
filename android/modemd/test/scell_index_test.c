@@ -295,11 +295,17 @@ static void x85_pusch_carrier(void) {
 
 /* Single-record B126 v122 (MSM8998): carrier index at bit 406 puts rank/antennas on slot 1 (not PCell) and, after
  * two distinct subframes matching B179's PCI, pairs RRC index 2 (101/180) with carrier 1 where B173 carries its data. */
+static int demapper_version = 122;   /* 121 and 141-143 keep the fields read at the same bits */
+static void feed_demapper(const char *hex) {
+    char log[256];
+    snprintf(log, sizeof log, "%02x%s", demapper_version, hex + 2);
+    feed(0xB126, log);
+}
 static void b126_v122_pairs(void) {
     feed(0xB179, OP5_B179_PCELL);
     feed(0xB179, OP5_B179_SCELL2);
-    feed(0xB126, OP5_B126_CC1_A);
-    feed(0xB126, OP5_B126_CC1_B);
+    feed_demapper(OP5_B126_CC1_A);
+    feed_demapper(OP5_B126_CC1_B);
     feed(0xB179, OP5_B179_SCELL2);
     feed(0xB173, OP5_B173_CC1);
     stats();
@@ -354,6 +360,14 @@ int main(void) {
     run("the X85's B184 v50", x85_v50);
     run("the X85's PUSCH on its uplink SCell", x85_pusch_carrier);
     run("B126 v122 carrier index and SCell pairing", b126_v122_pairs);
+    static const int siblings[] = { 121, 141, 142, 143 };
+    for (unsigned i = 0; i < sizeof siblings / sizeof *siblings; i++) {
+        char name[48];
+        snprintf(name, sizeof name, "B126 v%d carrier index and SCell pairing", siblings[i]);
+        demapper_version = siblings[i];
+        run(name, b126_v122_pairs);
+    }
+    demapper_version = 122;
     run("B126 v122 SCell swap and DSP race debounce", b126_v122_swap_and_race);
     return failed;
 }

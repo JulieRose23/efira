@@ -72,8 +72,63 @@ class RfFrontEndTest {
         val list = RfFrontEnds.fromScan(hexToBytes(resource("mi10tlite_rffe_scan.hex")))!!
         assertFalse(list.fromModem)
         assertEquals(627, list.card)
-        // The file has no QLink record: the same 19 chips without the transceiver, in the same order.
-        assertEquals(shown, list.devices.map { Row(it.maker, it.chip, it.revision!!, it.bus, it.usid!!) })
+        // The transceiver first, known by its device type, then the same 19 chips in the same order.
+        assertTrue(list.devices.first().qlink)
+        assertEquals(listOf("SDR735"), list.transceivers)
+        assertEquals(shown, list.devices.drop(1).map { Row(it.maker, it.chip, it.revision!!, it.bus, it.usid!!) })
+    }
+
+    /** An X105's scan file (RF card 503); this modem refuses the command and writes no report. */
+    @Test
+    fun anX105sScanFileNamesItsTransceiver() {
+        val list = RfFrontEnds.fromScan(hexToBytes(resource("x105_rffe_scan.hex")))!!
+        assertEquals(503, list.card)
+        assertEquals(listOf("SDR885"), list.transceivers)
+        val qlink = list.devices.first()
+        assertTrue(qlink.qlink)
+        assertEquals(listOf("Qualcomm", "SDR885"), listOf(qlink.makerName, qlink.chip))
+        assertNull(qlink.usid)
+        assertEquals(1, list.devices.count { it.qlink })
+        assertEquals(22, list.devices.size)
+        // Three of the five have 0x80000000 as revision: the register's 8 bits are 0, as on the other bus.
+        assertEquals(
+            listOf(Row(0x217, "QAT5625", 0, 1, 2), Row(0x217, "QAT5625", 0, 1, 1), Row(0x217, "QAT5625", 0, 0, 2), Row(0x217, "QAT5655", 0, 1, 9), Row(0x217, "QAT5655", 0, 0, 9)),
+            list.devices.subList(1, 6).map { Row(it.maker, it.chip, it.revision!!, it.bus, it.usid!!) },
+        )
+        assertEquals(listOf(0x50, 0x01, 0x3D, 0xCC, 0xD0), listOf(8, 9, 12, 13, 16).map { list.devices[it].revision })
+        assertEquals(Row(0x34E, null, 0, 0x21, 0xF), list.devices[19].let { Row(it.maker, it.chip, it.revision!!, it.bus, it.usid!!) })
+    }
+
+    @Test
+    fun aTransceiverTypeCountsOnlyInItsOwnNumbering() {
+        // The X105's first type changed to the X52's SDR735: another modem's number, so no name; the device stays.
+        val bytes = hexToBytes(resource("x105_rffe_scan.hex")).also { it[28] = 0x24 }
+        val list = RfFrontEnds.fromScan(bytes)!!
+        assertTrue(list.devices.first().qlink)
+        assertEquals(emptyList<String>(), list.transceivers)
+        // The GNSS log names it then, on the device too; a name already known stays.
+        val named = RfFrontEnds.withGnss(list, "SDR885")
+        assertEquals(listOf("SDR885"), named.transceivers)
+        assertEquals("SDR885", named.devices.first().chip)
+        assertEquals(22, named.devices.size)
+        assertEquals(listOf("SDR885"), RfFrontEnds.withGnss(named, "SDR735").transceivers)
+        // A list without a transceiver of its own (or empty) still gets the name.
+        val bare = RfFrontEnd(503, null, null, emptyList(), fromModem = true)
+        assertEquals(listOf("SDR885"), RfFrontEnds.withGnss(bare, "SDR885").transceivers)
+        // A first record of the generic type is an empty slot, not a transceiver.
+        assertTrue(RfFrontEnds.fromScan(bytes.also { it[28] = 0x61 })!!.devices.none { it.qlink })
+    }
+
+    @Test
+    fun aGnssLogNamesTheTransceiver() {
+        // The first 64 bytes of an X105's 0x147E, version 8.
+        val log = "0831302e3031302e30303930000000003139000000000000000000000000000000000000de0000005344523838350000000000004c3145473000000000000a00"
+        assertEquals("SDR885", RfFrontEnds.fromGnss(hexToBytes(log)))
+        // An X52's, version 5: the transceiver its report names too.
+        val older = "05392e3531302e30313030000000000034000000000000000000000000000000000000009e7002005344523733350000000000004c352d450000000000000400"
+        assertEquals("SDR735", RfFrontEnds.fromGnss(hexToBytes(older)))
+        assertNull(RfFrontEnds.fromGnss(hexToBytes(log.replace("534452383835", "000000000000"))))
+        assertNull(RfFrontEnds.fromGnss(ByteArray(0)))
     }
 
     @Test
@@ -149,6 +204,9 @@ class RfFrontEndTest {
         val list = RfFrontEnds.withReport(RfFrontEnds.fromModem(hexToBytes(resource("mi10tlite_ftm_1005.hex"))), RfFrontEnds.report(report()))!!
         assertEquals("SDR735", list.devices.first().chip)
         assertEquals(627, list.report?.card)
+        // The report's name stands before the scan file's type and the GNSS log.
+        assertEquals(listOf("SDR735"), RfFrontEnds.withGnss(list, "SDR885").transceivers)
+        assertEquals(listOf("SDR735"), alone.transceivers)
     }
 
     @Test

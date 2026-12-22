@@ -146,7 +146,7 @@ internal fun rememberMatrixNames(labels: List<String>): MatrixNames {
     }
 }
 
-/** Vertical padding of a page row ([MatrixLine], [MatrixPairs], [MatrixStack]): a bar row is 30 dp in total. */
+/** Vertical padding of a page row ([MatrixLine], [MatrixPairs]): a bar row is 30 dp in total. */
 internal val ROW_AIR = 4.dp
 
 /** The same for dense rows: 24 dp per row, 2 dp between two bars; bars keep the serving panel's height. */
@@ -351,25 +351,6 @@ internal fun Chip(text: String, tint: Color) {
     }
 }
 
-/**
- * A name, one value in the first column, and in the second a stacked value for each of [count] items (Dual
- * Connectivity: the LTE anchor beside every NR SCG carrier). A single item stands alone.
- */
-@Composable
-internal fun MatrixStack(label: String, count: Int, first: @Composable () -> Unit, item: @Composable (Int) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().height(IntrinsicSize.Min).rowAir(LocalRowAir.current).padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        MatrixName(label, appColors.mutedForeground, 2)
-        Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) { first() }
-        Column(
-            Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
-        ) { repeat(count) { item(it) } }
-    }
-}
-
 @Composable
 internal fun Section(text: String) {
     Text(text, style = AppType.px11.copy(fontWeight = FontWeight(700)), color = appColors.foreground.copy(alpha = 0.7f), modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 2.dp))
@@ -401,14 +382,17 @@ internal fun Share(percent: Double?) {
     AmountBar(percent, 100.0, percent?.let { "${trim(it)} %" })
 }
 
-/** A throughput figure; a dash where nothing was measured ([mbps] null), with the unit kept in place. */
+/**
+ * A throughput figure; a dash where nothing was measured ([mbps] null), with the unit kept in place. [whole]: the source
+ * gives whole Mbit/s only.
+ */
 @Composable
-internal fun Total(label: String, mbps: Double?, modifier: Modifier = Modifier) {
+internal fun Total(label: String, mbps: Double?, modifier: Modifier = Modifier, whole: Boolean = false) {
     val colors = appColors
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Text(label, style = AppType.px11, color = colors.mutedForeground)
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(mbps?.let(::rate) ?: "–", style = AppType.xl.copy(fontFeatureSettings = "tnum", fontWeight = FontWeight(600)), color = ModemInk.value)
+            Text(mbps?.let { if (whole) trim(it) else rate(it) } ?: "–", style = AppType.xl.copy(fontFeatureSettings = "tnum", fontWeight = FontWeight(600)), color = ModemInk.value)
             Text("Mbps", style = AppType.px11, color = colors.mutedForeground, modifier = Modifier.padding(bottom = 4.dp))
         }
     }

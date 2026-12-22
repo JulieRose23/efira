@@ -2,9 +2,9 @@ package com.efira.app.modem.asn1
 
 /**
  * Makes a decoded message human-readable: broadcast identities as numbers instead of schema bits (TAC and cell ID in
- * decimal with hex, LTE's split into eNB and cell; MCC and MNC as digits; the frame an LTE MIB was sent in), and
- * measured levels and network thresholds with their dBm or dB. Display only: code that reads the tree (gNB ID length,
- * carriers, summaries) uses it as decoded.
+ * decimal with hex, LTE's split into eNB and cell; MCC and MNC as digits; the frame an LTE MIB was sent in), dates, and
+ * measured levels and network thresholds with their dBm or dB; places and speeds in degrees, metres and km/h
+ * ([PlaceValues]). Display only: code that reads the tree (gNB ID length, carriers, summaries) uses it as decoded.
  */
 object ReadableTree {
     fun of(node: AsnNode): AsnNode = of(node, null)
@@ -12,13 +12,14 @@ object ReadableTree {
     private fun of(node: AsnNode, parent: String?): AsnNode {
         if (node.children.isEmpty()) {
             val value = node.value ?: return node
-            return (readable(node.name, value) ?: level(node.name, parent, value))?.let { AsnNode(node.name, it, emptyList()) } ?: node
+            return (readable(node.name, value) ?: level(node.name, parent, value) ?: PlaceValues.fix(node.name, value))?.let { AsnNode(node.name, it, emptyList()) } ?: node
         }
         digits(node)?.let { return AsnNode(node.name, it, emptyList()) }
         // LTE sidelink events (V1, V2) give hysteresis in hundredths, not half dB (36.331 Hysteresis).
         val sidelink = node.name == "event" && node.children.firstOrNull { it.name == "eventId" }?.children?.firstOrNull()?.name?.startsWith("eventV") == true
         val context = if (sidelink) null else node.name
-        return AsnNode(node.name, node.value, node.children.map { of(it, context) })
+        val place = PlaceValues.of(node)
+        return AsnNode(node.name, node.value, node.children.map { child -> place?.meaning(child)?.let { AsnNode(child.name, "${child.value} ($it)", emptyList()) } ?: of(child, context) })
     }
 
     /**
@@ -214,8 +215,17 @@ object ReadableTree {
             name == "cellIdentity" && bits == 36 -> "$number (${hex(number, bits)})"
             // The LTE MIB carries the SFN's top 8 bits: it was sent in the 4 frames starting here.
             name == "systemFrameNumber" && bits == 8 -> "$value · SFN ${number shl 2}"
+            // AbsoluteTimeInfo (logged measurements): YYMMDDhhmmss, a decimal digit in each four bits.
+            name.startsWith("absoluteTime") && bits == 48 -> date(number)
             else -> null
         }
+    }
+
+    /** "2026-06-09 16:47:40" of AbsoluteTimeInfo's digits; null if they are no date. */
+    private fun date(digits: Long): String? {
+        val pairs = "%012x".format(digits).chunked(2).map { it.toIntOrNull() ?: return null }
+        if (pairs[1] !in 1..12 || pairs[2] !in 1..31 || pairs[3] > 23 || pairs[4] > 59 || pairs[5] > 60) return null
+        return "20%02d-%02d-%02d %02d:%02d:%02d".format(java.util.Locale.ROOT, *pairs.toTypedArray())
     }
 
     /** "0x31A5": as many hex digits as the bits need. */

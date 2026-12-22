@@ -7,6 +7,7 @@ import android.graphics.RectF
 import android.os.SystemClock
 import android.view.MotionEvent
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.toArgb
@@ -190,6 +191,9 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
 
     /** Px the map's panels move down in the app's own shots (ui/shot), for the credits line over them. */
     var shotDrop: () -> Int = { 0 }
+
+    /** Px of the buttons over the legend, for the credits line above them; not part of the camera's padding. */
+    var creditsLift by mutableIntStateOf(0)
 
     var creditsRoom by mutableStateOf(CreditsRoom(left = false, bottom = 0, side = 0))
         private set
@@ -1545,6 +1549,20 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         if (draw == drawing) return
         drawing = draw
         if (draw) view.onStart() else view.onStop()
+        if (draw) for (listener in drawnListeners.toList()) listener()
+    }
+
+    /** Whether the map is drawn: the app is on screen and nothing covers the map. */
+    val drawn: Boolean get() = drawing
+    private val drawnListeners = LinkedHashSet<() -> Unit>()
+
+    /** [listener] runs each time the map begins to be [drawn] again. */
+    fun addDrawnListener(listener: () -> Unit) {
+        drawnListeners += listener
+    }
+
+    fun removeDrawnListener(listener: () -> Unit) {
+        drawnListeners -= listener
     }
 
     /** Stops the dot's frame loop and drops the style before destroying: a later frame on its style would crash. */

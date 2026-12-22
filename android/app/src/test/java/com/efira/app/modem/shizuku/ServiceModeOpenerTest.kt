@@ -14,8 +14,8 @@ class ServiceModeOpenerTest {
      */
     private class Phone(
         var now: Long,
-        private val resumeAt: Long,
-        private val dumps: MutableList<() -> String>,
+        private var resumeAt: Long,
+        val dumps: MutableList<() -> String>,
         override val displayId: Int = 7,
     ) : ServiceModeDevice {
         val lines = ArrayList<Pair<Long, String>>()
@@ -27,6 +27,9 @@ class ServiceModeOpenerTest {
         var focusMovesAfterResume: Long? = null
         var frontTaskKnown = true
         var refusesFocus = false
+
+        /** What pressing a row does and returns; null: rows can't be read this way (the dump then). */
+        var onPress: ((Regex, Long) -> PressedRow?)? = null
         var onTap: (Long) -> Unit = {}
         var onBack: (Long) -> Unit = {}
 
@@ -49,6 +52,14 @@ class ServiceModeOpenerTest {
 
         override fun resumed(): Boolean = now >= resumeAt
 
+        /** Another start brings the task up this long after it; null: there is none. */
+        var againAfter: Long? = null
+
+        override fun startAgain() {
+            calls += "again"
+            againAfter?.let { resumeAt = now + it }
+        }
+
         override fun focusedDisplay(): Int? {
             val after = focusMovesAfterResume
             if (after != null && now >= resumeAt + after) {
@@ -69,7 +80,15 @@ class ServiceModeOpenerTest {
             notes += step
         }
 
-        override fun dump(): String = dumps.removeAt(0)()
+        override fun press(row: Regex): PressedRow? = onPress?.let { press ->
+            calls += "press"
+            press(row, now)
+        }
+
+        override fun dump(): String {
+            calls += "dump"
+            return dumps.removeAt(0)()
+        }
 
         override fun tap(x: Int, y: Int) {
             taps += x to y
@@ -132,7 +151,7 @@ class ServiceModeOpenerTest {
         assertEquals(1, opened.slot)
         assertEquals(listOf(540 to 369), phone.taps)
         // The tap moved the focus to our display; it was given back before the page was waited for.
-        assertEquals(listOf("tap", "focusBack"), phone.calls)
+        assertEquals(listOf("dump", "tap", "focusBack"), phone.calls)
         assertEquals(0, phone.focus)
         assertEquals(
             listOf(
@@ -146,6 +165,84 @@ class ServiceModeOpenerTest {
             ),
             phone.notes,
         )
+    }
+
+    /** The row of [menu] that a press finds, as SIM 2's of [menuDump] lies. */
+    private fun found(menu: List<String>, row: Regex, clicked: Boolean) = PressedRow(menu.first(row::containsMatchIn).trim(), 540, 369, clicked)
+
+    @Test
+    fun aRowClickedByItselfNeedsNoDumpAndLeavesTheFocus() {
+        val phone = Phone(t0, resumeAt = t0 + 400, dumps = mutableListOf())
+        phone.screen(ServiceModeScreens.MENU_STACK, t0 + 450)
+        phone.onPress = { row, at -> found(ServiceModeScreens.MENU_STACK, row, clicked = true).also { phone.screen(ServiceModeScreens.E_LTE_CA, at + 100) } }
+        val opened = ServiceModeOpener(phone, sim = 2, launchedAt = t0).run()
+        assertEquals(ServiceModeKind.EXYNOS_LTE, opened.kind)
+        assertTrue(opened.chosen)
+        assertEquals(listOf("press"), phone.calls)
+        assertEquals(0, phone.focus)
+        assertEquals(
+            listOf(
+                "resumed on display 7", "focus after move: display 0", "menu", "clicked \"[2] STACK 2\"", "focus after click: display 0",
+                "page EXYNOS_LTE, slot -", "focus after page: display 0",
+            ),
+            phone.notes,
+        )
+        // The whole open: the move, the menu's row, the click, the page's rows and the quiet after them.
+        assertTrue("${phone.now - t0} ms", phone.now - t0 < 1_500)
+    }
+
+    @Test
+    fun theMenuIsTakenOnceItHasOurRowAndNotBefore() {
+        // Its rows come one by one, 100 ms apart.
+        val phone = Phone(t0, resumeAt = t0, dumps = mutableListOf())
+        ServiceModeScreens.log(ServiceModeScreens.MENU_STACK, t0 / 1_000, 0).forEachIndexed { row, line -> phone.lines += (t0 + row * 100) to line.replaceFirst(".000 ", ".${row}00 ") }
+        phone.onPress = { row, at -> found(ServiceModeScreens.MENU_STACK, row, clicked = true).also { assertTrue("${at - t0} ms", at - t0 in 200..400); phone.screen(ServiceModeScreens.E_LTE_CA, at + 100) } }
+        assertEquals(ServiceModeKind.EXYNOS_LTE, ServiceModeOpener(phone, sim = 2, launchedAt = t0).run().kind)
+        assertEquals(listOf("press"), phone.calls)
+    }
+
+    @Test
+    fun aRowThatTakesNoClickIsTappedWhereItIs() {
+        val phone = Phone(t0, resumeAt = t0 + 400, dumps = mutableListOf())
+        phone.screen(ServiceModeScreens.S26_MENU, t0 + 450)
+        phone.onPress = { row, _ -> found(ServiceModeScreens.S26_MENU, row, clicked = false) }
+        phone.onTap = { at -> phone.screen(ServiceModeScreens.S26_NR_SA, at + 600) }
+        assertEquals(1, ServiceModeOpener(phone, sim = 2, launchedAt = t0).run().slot)
+        assertEquals(listOf("press", "tap", "focusBack"), phone.calls)
+        assertEquals(listOf(540 to 369), phone.taps)
+        assertTrue("tap \"[2] SIM2 INFORMATION\" at 540,369" in phone.notes)
+    }
+
+    @Test
+    fun aClickNothingFollowsIsMadeWithATap() {
+        val phone = Phone(t0, resumeAt = t0 + 400, dumps = mutableListOf())
+        phone.screen(ServiceModeScreens.S26_MENU, t0 + 450)
+        phone.onPress = { row, _ -> found(ServiceModeScreens.S26_MENU, row, clicked = true) }
+        phone.onTap = { at -> phone.screen(ServiceModeScreens.S26_NR_SA, at + 600) }
+        assertEquals(1, ServiceModeOpener(phone, sim = 2, launchedAt = t0).run().slot)
+        assertEquals(listOf("press", "tap", "focusBack"), phone.calls)
+        assertTrue("the click brought nothing; tap at 540,369" in phone.notes)
+
+        // Rows of the page that come before the click is given up are waited for.
+        val slow = Phone(t0, resumeAt = t0 + 400, dumps = mutableListOf())
+        slow.screen(ServiceModeScreens.S26_MENU, t0 + 450)
+        slow.onPress = { row, at -> found(ServiceModeScreens.S26_MENU, row, clicked = true).also { slow.screen(ServiceModeScreens.S26_NR_SA, at + ServiceModeOpener.CLICK_WAIT_MS - 100) } }
+        assertEquals(1, ServiceModeOpener(slow, sim = 2, launchedAt = t0).run().slot)
+        assertEquals(listOf("press"), slow.calls)
+    }
+
+    @Test
+    fun aMovedTaskThatDoesNotComeUpIsStartedOnceMore() {
+        val phone = Phone(t0, resumeAt = Long.MAX_VALUE, dumps = mutableListOf())
+        phone.againAfter = 300
+        phone.screen(ServiceModeScreens.S26_NR_SA, t0 + ServiceModeOpener.RESUME_WAIT_MS + 1_100)
+        assertEquals(1, ServiceModeOpener(phone, sim = 2, launchedAt = t0).run().slot)
+        assertEquals(listOf("again"), phone.calls)
+
+        // Not even then: said so, without trying on and on.
+        val dead = Phone(t0, resumeAt = Long.MAX_VALUE, dumps = mutableListOf())
+        assertEquals("ServiceMode did not resume on the virtual display", expectFailure("timeout") { ServiceModeOpener(dead, sim = 2, launchedAt = t0).run() }.message)
+        assertEquals(listOf("again"), dead.calls)
     }
 
     @Test
@@ -169,7 +266,7 @@ class ServiceModeOpenerTest {
         phone.onTap = { at -> phone.screen(ServiceModeScreens.S26_NR_SA, at + 600) }
         ServiceModeOpener(phone, sim = 2, launchedAt = t0).run()
         // After the tap and again before the answer.
-        assertEquals(listOf("tap") + List(2 * FocusKeeper.TRIES) { "focusBack" }, phone.calls)
+        assertEquals(listOf("dump", "tap") + List(2 * FocusKeeper.TRIES) { "focusBack" }, phone.calls)
         assertTrue("focus after tap: display 7 -> 7 (3 tries)" in phone.notes)
 
         // No task in front known: nothing to give focus to, said so.
@@ -218,7 +315,7 @@ class ServiceModeOpenerTest {
         assertEquals(1, phone.backs)
         assertEquals(1, opened.slot)
         // Back and the tap each moved the focus to our display; each was followed by giving it back.
-        assertEquals(listOf("back", "focusBack", "tap", "focusBack"), phone.calls)
+        assertEquals(listOf("back", "focusBack", "dump", "tap", "focusBack"), phone.calls)
         assertEquals(0, phone.focus)
         assertTrue("page of SIM 1: Back" in phone.notes)
 
@@ -246,6 +343,8 @@ class ServiceModeOpenerTest {
         val opened = ServiceModeOpener(phone, sim = 1, launchedAt = t0).run()
         assertEquals(ServiceModeKind.EXYNOS_LTE, opened.kind)
         assertEquals(null, opened.slot)
+        // Not known whose page it is: no row was chosen for it.
+        assertEquals(false, opened.chosen)
     }
 
     @Test
@@ -280,8 +379,10 @@ class ServiceModeOpenerTest {
         expectFailure("menu") { ServiceModeOpener(stuck, sim = 2, launchedAt = t0).run() }
         assertEquals(1, stuck.taps.size)
 
-        // Nothing at all.
-        expectFailure("timeout") { ServiceModeOpener(Phone(t0, resumeAt = t0 + 100, dumps = mutableListOf()), sim = 1, launchedAt = t0).run() }
+        // Nothing at all: said sooner than a page would be waited for.
+        val mute = Phone(t0, resumeAt = t0 + 100, dumps = mutableListOf())
+        assertEquals("ServiceMode logged nothing from the virtual display", expectFailure("timeout") { ServiceModeOpener(mute, sim = 1, launchedAt = t0).run() }.message)
+        assertTrue("${mute.now - t0} ms", mute.now - t0 < ServiceModeOpener.WAIT_MS)
     }
 
     @Test

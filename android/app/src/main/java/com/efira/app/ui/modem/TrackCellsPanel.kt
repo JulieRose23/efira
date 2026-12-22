@@ -38,6 +38,7 @@ import com.efira.app.core.PciFormat
 import com.efira.app.map.ModemTrack
 import com.efira.app.map.ServedCell
 import com.efira.app.modem.ResolvedCell
+import com.efira.app.modem.SearchWords
 import com.efira.app.ui.components.GlassBox
 import com.efira.app.ui.components.easedListHeight
 import com.efira.app.ui.components.easedRow
@@ -254,21 +255,29 @@ private fun Counts(text: String, align: Alignment, modifier: Modifier = Modifier
 /** Least room between the title and the counts beside it, the counts' end padding included. */
 private val COUNTS_GAP = 18.dp
 
+private val SPACED_SLASH = Regex("""\s*/\s*""")
+
 /**
- * Filters by [query], ignoring case: a station whose name matches (eNB or gNB number, site) stays whole; otherwise only
- * its cells whose identity ("201134 / 13"), channel or PCI match. An empty query keeps all.
+ * Filters by the words of [query], ignoring case: a station whose name has them all (eNB or gNB number, site) stays
+ * whole; otherwise only its cells that have them, with the name, in their identity ("201134 / 13"), channel or PCI, a
+ * labelled number whole ("PCI 24"). An empty query keeps all.
  */
 private fun findStations(
     stations: List<ServedStation>, query: String, cells: Map<Long, ResolvedCell>, nci: NciShow, ids: IdFormats, pci: PciFormat,
 ): List<ServedStation> {
-    if (query.isEmpty()) return stations
-    fun holds(text: String?) = text != null && text.contains(query, ignoreCase = true)
+    fun flat(text: String) = text.lowercase().replace(SPACED_SLASH, "/")
+    val words = SearchWords.of(flat(query))
+    if (words.isEmpty()) return stations
     return stations.mapNotNull { station ->
-        if (holds(station.title)) return@mapNotNull station
+        val title = flat(station.title)
+        if (words.all { SearchWords.holds(title, it) }) return@mapNotNull station
         val found = station.cells.filter { served ->
             val radio = cells[served.id]?.cell
-            holds(cellIdentity(served.id, radio, nci, ids)) || holds(radio?.arfcn?.toString()) ||
-                holds(radio?.pci?.let { pci.id(radio.rat, it) }) || holds(radio?.pci?.toString()) || holds(radio?.cellId?.toString())
+            val text = listOfNotNull(
+                title, flat(cellIdentity(served.id, radio, nci, ids)), radio?.cellId?.toString(), radio?.pci?.let { flat(pci.id(radio.rat, it)) },
+                SearchWords.cell(radio?.pci, radio?.arfcn, umts = radio?.rat == com.efira.app.modem.Rat.WCDMA),
+            ).joinToString(" ")
+            words.all { SearchWords.holds(text, it) }
         }
         if (found.isEmpty()) null else ServedStation(station.key, station.title, station.operator, station.lat, station.lon, found)
     }

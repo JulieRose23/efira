@@ -85,13 +85,19 @@ internal class NvChannelLock(private val nv: ShannonNv) {
         /** The EARFCNs of [channels] in an LTE band while [switch] is on, in list order; empty while off. */
         fun held(switch: ByteArray, channels: List<ByteArray>): List<Int> {
             if (switch.isEmpty() || switch[0].toInt() != 1) return emptyList()
-            return channels.map { ShannonNv.numberOf(it) }.filter { it in 0..MAX_EARFCN && lteBandForEarfcn(it.toInt()) != null }.map { it.toInt() }.distinct()
+            return channels.mapNotNull(::channel).distinct()
         }
+
+        /**
+         * The channel an element holds; null for an unused one: all bits set, or 0 (the RIL's own lock fills one element
+         * and leaves zeros in the rest). No carrier has EARFCN 0, the very edge of band 1.
+         */
+        private fun channel(element: ByteArray): Int? =
+            ShannonNv.numberOf(element).takeIf { it in 1..MAX_EARFCN }?.toInt()?.takeIf { lteBandForEarfcn(it) != null }
 
         /** [EngMenu.lock]'s layout for [switch] and [channels]: locked to the first channel in an LTE band while on. */
         fun record(switch: ByteArray, channels: List<ByteArray>): IntArray {
-            val earfcn = channels.asSequence().map { ShannonNv.numberOf(it) }
-                .firstOrNull { it in 0..MAX_EARFCN && lteBandForEarfcn(it.toInt()) != null }?.toInt()
+            val earfcn = channels.firstNotNullOfOrNull(::channel)
             val on = switch.isNotEmpty() && switch[0].toInt() == 1 && earfcn != null
             return intArrayOf(if (on) 1 else 0, RIL_LTE, NO_PCI, earfcn ?: -1)
         }

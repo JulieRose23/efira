@@ -41,6 +41,9 @@ class ModemService : Service() {
     private var shown = ""
     @Volatile
     private var shownAt = 0L
+
+    /** The notification names a cell (not yet at the start). */
+    private var shownCell = false
     private var awake: PowerManager.WakeLock? = null
     /** The foreground service type the service runs with now; see [type]. */
     private var applied = 0
@@ -143,13 +146,14 @@ class ModemService : Service() {
     }
 
     /**
-     * Updates the notification from [state]: at most every [UPDATE_MS], only on change, and only with the screen on
-     * (each update makes SystemUI redraw it). It follows the mobile-data SIM even while that has no cell, so the SIMs
-     * don't swap places.
+     * Updates the notification from [state]: at most every [UPDATE_MS], only on change, and only with the screen on (each
+     * update makes SystemUI redraw it). With the app in front ([AppFront]) it can't be seen and is only kept from growing
+     * old ([FRONT_MS]); levels that only waver ([wavers]) wait for [WAVER_MS]. It follows the mobile-data SIM even while
+     * that has no cell, so the SIMs don't swap places.
      */
     private fun show(state: ModemState) {
         val now = System.currentTimeMillis()
-        if (now - shownAt < UPDATE_MS) return
+        if (now - shownAt < if (AppFront.focused && shownCell) FRONT_MS else UPDATE_MS) return
         if (getSystemService(PowerManager::class.java)?.isInteractive == false) return
         val data = dataSlot()
         val sim = state.sims.firstOrNull { it.sim.slot == data }
@@ -165,9 +169,10 @@ class ModemService : Service() {
             listOfNotNull(getString(R.string.modem_sim, other.sim.slot + 1), simTitle(other).ifEmpty { null }).joinToString(" · ") to cellLine(other)
         }
         val line = "$title|$text|$head|$others"
-        if (line == shown) return
+        if (line == shown || now - shownAt < WAVER_MS && wavers(shown, line)) return
         shown = line
         shownAt = now
+        shownCell = text != null
         val expanded = others.takeIf { it.isNotEmpty() }?.let { rest ->
             android.text.SpannableStringBuilder().apply {
                 text?.let { append(it) }
@@ -257,6 +262,22 @@ class ModemService : Service() {
         private const val CHANNEL = "modem"
         private const val NOTIFICATION = 7
         private const val UPDATE_MS = 2_000L
+        private const val FRONT_MS = 30_000L
+
+        /** Levels within [WAVER_DB] of those shown are a standing phone's noise, and are redrawn this rarely. */
+        private const val WAVER_MS = 10_000L
+        private const val WAVER_DB = 2
+        private val NUMBER = Regex("""\d+""")
+
+        /** Whether [now] differs from [before] only in numbers, and each by [WAVER_DB] at most. */
+        internal fun wavers(before: String, now: String): Boolean {
+            if (NUMBER.replace(before, "#") != NUMBER.replace(now, "#")) return false
+            val old = NUMBER.findAll(before).map { it.value }.toList()
+            val new = NUMBER.findAll(now).map { it.value }.toList()
+            return old.indices.all { index ->
+                old[index] == new[index] || old[index].length <= 3 && new[index].length <= 3 && kotlin.math.abs(old[index].toInt() - new[index].toInt()) <= WAVER_DB
+            }
+        }
         private const val DATA_SLOT_MS = 5_000L
         /** Stops reading; sent by the notification and the log widget. */
         internal const val ACTION_STOP = "com.efira.app.modem.STOP"

@@ -233,11 +233,12 @@ int main(void) {
     check_lte(0, "earfcn", "1300"); check_lte(0, "pci", "467");
     check_lte(0, "ul_pucch", "5.26"); check_lte(0, "ul_mcs", "5.19"); check_lte(0, "ul_bler", "11.43"); check_lte(0, "cp", "[1,0]");
 
-    /* The VoLTE call's RTP (version 22): both streams counted with no loss, codec and rate named. */
+    /* The VoLTE call's RTP (version 22): both streams counted with no loss, codec and rate named; five packets of 73
+     * bytes and one of 19 received, two of 73 and one of 19 sent, each 12 of them the header. */
     for (size_t i = 0; i < sizeof RTP_V22 / sizeof *RTP_V22; i++) feed(0x1568, 2, RTP_V22[i]);
     write_stats(out, sizeof out, 2);
-    found(",73,-1,0.00,16000,6,0,null,null,2974051265]");      /* received: last size 73, 16 kHz, 6 packets, SSRC */
-    found(",73,-1,0.00,16000,3,0,null,null,3975448235]");      /* sent */
+    found(",6,312,0,61,-1,0.00,16000,6,0,null,null,2974051265]");      /* received: 6 packets, 312 bytes, last 61, 16 kHz, SSRC */
+    found(",3,129,0,61,-1,0.00,16000,3,0,null,null,3975448235]");      /* sent */
     found("\"speech\":[\"AMR-WB 23.85\",\"AMR-WB 23.85\"]");
     found("\"rtp_logs\":[9,0,0]");
     puts(failed ? "FAILED" : "all ok");

@@ -45,6 +45,20 @@
  * once per paging cycle, connected ones many times a second), at least this long, at most HOLD_MS, so bursts of
  * measuring beside LTE leave the table with their burst. */
 #define NB_HOLD_MIN_MS 500
+/* DRX stands this long after its last log: an old modem sends 32 events together, two or three to a cycle, and a cycle
+ * is up to 10.24 s, commonly 40 to 320 ms. */
+#define DRX_QUIET_MS 20000
+/* The longest time between two DRX events, in their ticks: two of the longest cycles. */
+#define DRX_STEP_TICKS (2 * 10240 * 8)
+/* The shortest stretch an awake share is told of, in ticks. */
+#define DRX_SHARE_TICKS (400 * 8)
+/* How far behind the newest event the state is told, in ticks: the time between the last two logs, within these. */
+#define DRX_LAG_MIN (500 * 8)
+#define DRX_LAG_MAX (2500 * 8)
+/* A block's B139 comes up to this long after its subframe; B067 comes as its 100 ms end. */
+#define UP_LATE_MS 30
+/* The SIM that sent last is still the one sending this long after. */
+#define UP_SENDER_MS 1000
 /* Lists closer than this belong to one measurement round. */
 #define ONE_MEASURING_MS 30
 
@@ -233,6 +247,19 @@ struct cp_cell { struct seen seen; long normal, extended; };
  * PCell of the next "stats" ([adopted]), and the prefix is reported only for that cell. */
 struct ul_cp { int known, extended, adopted; struct cell cell; };
 
+/* Bytes the uplink grants gave, and those of them filled with data (B067). */
+struct lte_grants { double granted, used; };
+
+/* The uplink of the whole modem since the last lte_up_settle() (diag_lte.h): B067 is one count for both SIMs, whichever
+ * it is logged under. */
+static struct {
+    int on;                           /* a raw log is read: its recorder may have thinned B139 out */
+    struct lte_grants of[SIMS];       /* by the SIM that sent */
+    struct { double granted; long at; } last;   /* the latest record, and when it came */
+    double sent, since;               /* B139's bytes, both SIMs': up to the latest record, and after it */
+    struct stamped sender;            /* the SIM of the latest B139 block */
+} modem_up;
+
 /* A neighbour as measured: B193's best receiver, or the combined levels of B192 and B195 (no SNR there). */
 #define LTE_NB_MAX 24
 struct lte_nb { struct seen seen; int hold_ms, have_rsrq, have_sinr; double rsrp, rsrq, sinr; };
@@ -248,6 +275,8 @@ enum { NR_RX_RSRP, NR_RX_SINR, NR_RX_CSINR, NR_RX_RSSI, NR_RX_LEVELS };
 /* Uplink channels whose power is logged, and the logs that carry it. */
 enum { NR_PUSCH, NR_PUCCH, NR_SRS, NR_CHANNELS };
 enum { BY_B884, BY_B8D2, NR_POWER_LOGS };
+
+enum { DCI_LEVELS = 5, DCI_FORMATS = 4 };
 
 /* One NR carrier over a window. */
 struct nr_win {
@@ -265,13 +294,16 @@ struct nr_win {
     struct mean sent[NR_POWER_LOGS][NR_CHANNELS];
     struct mean level[NR_LEVELS], level_rx[NR_RX_LEVELS][RX_CHAINS];
     int cqi, ri, have_csf;            /* B8A7: the last report */
+    /* B885: the phone's own DCIs by aggregation level (1, 2, 4, 8, 16) and by format (0_0, 0_1, 1_0, 1_1). */
+    long dci_level[DCI_LEVELS], dci_format[DCI_FORMATS];
 };
 
 /* What B887's blocks say of the cell a carrier is. bwp: the downlink bandwidth part of the last one (0 initial, 1-4
  * added by RRC; -1 unknown); it stands through seconds without blocks, as a part stays active until a DCI switches it. */
 struct nr_tb_info { struct cell cell; int mhz, scs_khz, bwp; };
 
-/* The uplink bandwidth part of a carrier's last PUSCH block (B883; numbered as bwp above), and the cell it was sent on. */
+/* The uplink bandwidth part of a carrier's last PUSCH block (B883, in the X50's versions B885; numbered as bwp above),
+ * and the cell it was sent on. */
 struct nr_ul_bwp { struct cell cell; int known, id; };
 
 /* An NR carrier, under the modem's own number for it. For NR the cell's channel is the SSB's. */
@@ -283,6 +315,7 @@ struct nr_carrier {
     struct held held[NR_LEVELS], held_rx[NR_RX_LEVELS][RX_CHAINS];
     struct held held_sent[NR_CHANNELS];   /* last power of channels that are not sent continuously */
     long ll1_snr_at;                  /* when B8D8 / B8DD last gave SS-SINR; B97F's SNR then stays out (b97f_snr) */
+    int beam_left_out;                /* the last B97F named the serving beam without listing it (b975 then has its level) */
 };
 
 /* A cell of B825's list, with the channels of its SSB (0 where the log does not say), its carrier and its uplink. */
@@ -311,6 +344,26 @@ static struct cell nr_cell_name(const struct nr_cell *c) {
 struct nr_beam { struct cell cell; int ssb; double rsrp, rsrq; };
 struct beam_list { int n; struct nr_beam beam[NR_NB_MAX]; };
 
+/* Connected-mode DRX (B890): the network's timers (retransmission timers in slots, the rest in ms), and the last record's
+ * state and time. The awake share is of the records' own time, kept by "stats" windows: they come in batches, up to 32 a
+ * log, so the newest window may hold none. The modem hands a batch over while it is awake, so the last record nearly
+ * always says so (91 % of an X75's seconds where it was awake for 56 %): the state is looked up a little further back,
+ * in the changes between awake and asleep. */
+#define DRX_PARTS 5
+#define DRX_CHANGES 64
+struct nr_drx {
+    long at;                          /* when a log with DRX configured last came; 0: none yet */
+    int enabled;                      /* whether the last log had it configured */
+    int on_ms, idle_ms, long_ms, short_ms, shorts, down_retx, up_retx;   /* -1: not told */
+    int state;                        /* 0 off, 1 asleep, more: awake for one reason or another */
+    uint32_t ticks;                   /* 1/8 ms */
+    uint32_t lag;                     /* DRX_LAG_MIN … DRX_LAG_MAX */
+    long heard;                       /* when the last log came */
+    struct { uint32_t ticks; int awake; } change[DRX_CHANGES];
+    int changes;                      /* how many since the count began; the newest DRX_CHANGES are kept */
+    struct { double awake, all; } part[DRX_PARTS];   /* ticks; [0] is the current window */
+};
+
 /* The beam (SSB index) a cell is served on. */
 #define NR_SB_MAX 8
 struct serving_beam { struct seen seen; int ssb; };
@@ -329,6 +382,8 @@ struct sim_state {
     struct lte_nb lte_nb[LTE_NB_MAX];
     struct cp_cell cp[CP_CELLS];
     struct ul_cp ul_cp;
+    /* What the window's uplink was by B067, where B139 has less than half of it ([known]; lte_up_settle). */
+    struct { int known; struct lte_grants bytes; } lte_up;
     struct lte_width lte_widths[LTE_WIDTHS_MAX];  /* the cells' widths where B184 gives none; the oldest is replaced */
     int lte_widths_next;
 
@@ -342,6 +397,8 @@ struct sim_state {
     long nr_prach_at;                 /* when it came; 0: none yet */
     /* B823's PCell (its channel is the carrier's), its band and DL width (0: unknown), when it came. */
     struct { int known; struct cell cell; int band, mhz; long at; } nr_pcell;
+    int dci_read;                     /* a B885 was read: the DCI shares are known, if only as "none" */
+    struct nr_drx drx;
     struct serving_beam serving_beam[NR_SB_MAX];   /* outlives the window: idle cells measured once per paging cycle */
     /* The window's beams and serving beams (newest values of each), whether a measured list came in it, and the
      * list last reported; when the last measured list came and the gap before it. */

@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.modem.ModemMonitor
+import com.efira.app.modem.SearchWords
 import com.efira.app.modem.qc.ActiveLimit
 import com.efira.app.modem.sec.ShannonCombos
 import com.efira.app.modem.sec.UeCapMapping
@@ -481,7 +482,7 @@ private fun ProfileCard(
                     val filtered = remember(state.profiles, query) {
                         val q = query.trim()
                         if (q.isEmpty()) state.profiles.take(MAX_PROFILE_CHIPS)
-                        else state.profiles.filter { it.name.contains(q, ignoreCase = true) }.take(MAX_PROFILE_CHIPS)
+                        else state.profiles.filter { SearchWords.inAny(q, it.name) }.take(MAX_PROFILE_CHIPS)
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         for (profile in filtered) {

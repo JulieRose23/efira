@@ -3,12 +3,28 @@ package com.efira.app.modem.mtk
 /**
  * Which SIM an engineering message (type 0x13) serves, by its protocol stack: the high nibble of byte 4. Modems number
  * the stacks here from 1, with 0 for messages of no SIM such as the speech codec's (Dimensity 1050, 8400), or from 2,
- * with 1 for those (Dimensity 800U). The physical layer's and RRC's records are numbered from 1 on all of them.
+ * with 1 for those (Dimensity 800U). The physical layer's and RRC's records are numbered from 1 on all of them, 0 being
+ * no SIM's ([recordsFromZero]).
  */
 class MtkStacks {
     /** SIM 1's number; null until a message tells, then the modem's for good. */
     var first: Int? = null
         private set
+
+    /**
+     * True if the modem's records number the stacks from 0 ([MtkNr.slotOf]). A record of stack 0 alone does not say so:
+     * modems that count from 1 give it to records of no SIM. A serving cell measured by stack 0 does, unless a stack 2
+     * is there, which two SIMs counted from 0 never have.
+     */
+    var recordsFromZero = false
+        private set
+    private var second = false
+
+    /** Learns the records' numbering from one of logcode [code]. */
+    fun measured(stack: Int, code: Int) {
+        if (stack == 2) second = true
+        recordsFromZero = !second && (recordsFromZero || (stack == 0 && (code == MtkIcdLayouts.LTE_SERVING || code == MtkNrLayouts.SERVING)))
+    }
 
     /**
      * Learns from a message the app knows. 3 is there only when counting from 2. The registered cell's message

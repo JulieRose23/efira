@@ -278,19 +278,21 @@ class RepeatPick(hidden: Set<String>, asked: Set<String>) {
  * on a Snapdragon 888 (X60); 0xB0CD 41 and 0xB826 14 on an SM8550; NR 23 on an SM8750 (not checked
  * against UE Capability; no record had more than six bands, so a 3- or 4-bit band count is unproven); NR 24 on an
  * SM8850; NR 26 on an X105 (SM8975), where only the six-antenna codes are new and the phone encrypts the log
- * ([hasNrVersion]); NR 21 (version 17's layout plus one zero byte per record) and NR 22 (23's) on an SM7635.
+ * ([hasNrVersion]); NR 21 (version 17's layout plus one zero byte per record) and NR 22 (23's) on an SM7635. In no list
+ * seen: 15, 16 and 25 (laid out as 17), and 18–20, whose records start with 19 bytes, the band count in bits 6–9, and
+ * take 11 bytes per band: version 17's fields, then a 16-bit band group; 18 has that group after the band number.
  *
  * NR version 8 has 40 bits before the bands: a pruned-out bit, simultaneous Rx/Tx in EN-DC and in CA, 3 bits muting
  * state, 3 power class, 4 envelope mask, the 12-bit combination number, 2 intra-band type, the 4-bit band count, 3
- * more. Width codes above 63 are not in [newWidths]; versions 17 and 22 read 64 and 65 via [newerWidths], version
- * 21 leaves them unread.
+ * more. Width codes above 63 are not in [newWidths] but, for the versions that have them, in [newerWidths].
  *
  * In a version with a known layout a record is taken as written whatever its bands say (as many bands as its count,
  * including ones with a missing class or layers). A version without a known layout is accepted only where every band
  * of every record makes sense in the version 40 or 7 layout (a known band, a class matching the MIMO code's carriers)
  * and the records end exactly at the packet's end.
  *
- * UL Tx switching ([CaCombo.ulSwitched]): 2 bits of a record's head, bits 13–14 from version 22, 34–35 in 13–21.
+ * UL Tx switching ([CaCombo.ulSwitched]): 2 bits of a record's head, bits 34–35 in versions 13–17, 21 and 25, 13–14 in
+ * 18–20, 22–24 and 26.
  * Non-zero marks a switched row, not the switchedUL / dualUL / both option: on an SM8850, 3 means one UL carrier on
  * one band and two on the other (2T1T), 1 two and two (2T2T), matching its UE Capability's UplinkTxSwitch list.
  * Plain UL CA, single-band UL and EN-DC rows are 0.
@@ -365,12 +367,15 @@ object CaCombos {
         val modBits: Int, val srsBits: Int, val scsBits: Int, val widthBits: Int,
         /** Bit offset of the 2 UL Tx switching bits in a record's head (−1: absent); non-zero means switched. */
         val switchAt: Int = -1,
+        /** Bits between a band's number and its NR bit (the band group, where a version keeps it there). */
+        val groupBits: Int = 0,
     )
 
     private val NR_V7 = NrLayout(32, 80, 1, 7, 16, 7, 8, 1, 8, 8, 6, 5)
     private val NR_V8 = NrLayout(40, 64, 27, 4, 9, 5, 7, 0, 1, 4, 3, 5)
     private val NR_V10 = NrLayout(104, 64, 27, 4, 9, 5, 7, 0, 1, 4, 3, 6)
     private val NR_V17 = NrLayout(232, 72, 27, 4, 9, 5, 7, 0, 1, 4, 3, 7, switchAt = 34)
+    private val NR_V20 = NrLayout(152, 88, 6, 4, 9, 5, 7, 0, 1, 4, 3, 7, switchAt = 13)
     private val NR_V23 = NrLayout(120, 80, 6, 4, 9, 5, 7, 0, 1, 4, 0, 7, switchAt = 13)
 
     /** Version 4 onwards; older packets start differently (no total and first number). */
@@ -386,11 +391,17 @@ object CaCombos {
         12 to NR_V10,
         13 to NrLayout(104, 64, 27, 4, 9, 5, 7, 0, 1, 4, 3, 6, switchAt = 34),
         14 to NrLayout(232, 64, 27, 4, 9, 5, 7, 0, 1, 4, 3, 6, switchAt = 34),
+        15 to NR_V17,
+        16 to NR_V17,
         17 to NR_V17,
+        18 to NrLayout(152, 88, 6, 4, 9, 5, 7, 0, 1, 4, 3, 7, switchAt = 13, groupBits = 16),
+        19 to NR_V20,
+        20 to NR_V20,
         21 to NR_V17,
         22 to NR_V23,
         23 to NR_V23,
         24 to NR_V23,
+        25 to NR_V17,
         26 to NR_V23,
     )
 
@@ -437,9 +448,9 @@ object CaCombos {
     }
 
     /**
-     * [newWidths] plus two codes in versions 17 and 22+: 64 is 100 and 50 MHz, 65 is 100 and 80 (a guess, supported by
-     * a version 17 list whose n78C rows beside n40A always total 200 MHz). Version 21 writes 64–66 without a 100 MHz
-     * carrier, so it leaves them unread ([nr]).
+     * [newWidths] plus two codes in versions 17–20, 22–24 and 26: 64 is 100 and 50 MHz, 65 is 100 and 80 (a version 17
+     * list's n78C rows beside n40A always total 200 MHz). The other versions' own tables end at 63; version 21 writes
+     * 64–66 without a 100 MHz carrier, so they leave them unread ([nr]).
      */
     private val newerWidths: Map<Int, List<Int>> = newWidths + mapOf(64 to listOf(100, 50), 65 to listOf(100, 80))
 
@@ -455,20 +466,30 @@ object CaCombos {
 
     /**
      * MIMO codes for carriers with more than four receive antennas, antennas per carrier, highest first: six (X105
-     * 0xB826 version 26) and eight (81, in a version 17 list next to 85 on n77, n78 and n41). Six antennas carry four
+     * 0xB826 version 26) and eight (81, in a version 17 list next to 85 on n77, n78 and n41). Codes 82–84, 86 and 88
+     * are in no list seen; 86 and 88 are 82 and 87 with the carriers the other way round. Six antennas carry four
      * layers: NR has no six-layer capability (38.331 maxNumberMIMO-LayersPDSCH is two, four or eight), the phone's UE
      * Capability says four on every such band, and it sounds them as four (SRS t1r4, t2r4). Eight are also taken as
      * four, as no UE Capability has said otherwise yet.
      */
-    private val MANY_RX = mapOf(81 to listOf(8), 85 to listOf(6), 87 to listOf(6, 4), 89 to listOf(6, 6))
+    private val MANY_RX = mapOf(
+        81 to listOf(8), 82 to listOf(8, 4), 83 to listOf(8, 4, 4), 84 to listOf(8, 8), 85 to listOf(6), 86 to listOf(8, 4),
+        87 to listOf(6, 4), 88 to listOf(6, 4), 89 to listOf(6, 6),
+    )
 
-    /** Receive antennas per carrier for a MIMO code where they exceed its layers; empty for any other code. */
-    fun antennas(code: Int): List<Int> = MANY_RX[code].orEmpty()
+    /** [MANY_RX] of 0xB826 version 19, which numbers the codes from 84 on its own way. */
+    private val MANY_RX_19 = MANY_RX.filterKeys { it <= 83 } + mapOf(84 to listOf(6), 85 to listOf(6, 4), 86 to listOf(8, 8))
 
-    /** Per-carrier layers for a MIMO code, highest first; empty for 0 (not given). */
-    fun layers(code: Int): List<Int> {
+    /**
+     * Receive antennas per carrier for a MIMO code of a 0xB826 [version] (0: any but 19) where they exceed its layers;
+     * empty for any other code.
+     */
+    fun antennas(code: Int, version: Int = 0): List<Int> = (if (version == 19) MANY_RX_19 else MANY_RX)[code].orEmpty()
+
+    /** Per-carrier layers for a MIMO code, highest first; empty for 0 (not given). [version]: as in [antennas]. */
+    fun layers(code: Int, version: Int = 0): List<Int> {
         if (code <= 0) return emptyList()
-        MANY_RX[code]?.let { antennas -> return antennas.map { minOf(it, 4) } }
+        antennas(code, version).takeIf { it.isNotEmpty() }?.let { many -> return many.map { minOf(it, 4) } }
         val n = sqrt(code.toDouble()).toInt().let { if ((it + 1) * (it + 1) <= code) it + 1 else it }
         val k = code - n * n
         return when {
@@ -641,6 +662,7 @@ object CaCombos {
                 var o = first + slot * layout.band
                 fun take(width: Int): Int = bits(payload, o, width).also { o += width }
                 val band = take(layout.bandBits)
+                take(layout.groupBits)
                 val nr = take(1) == 1
                 val dlClass = take(layout.classBits)
                 val dlCode = take(layout.codeBits)
@@ -707,7 +729,7 @@ object CaCombos {
         // A guessed layout says nothing reliable about the fields after the MIMO codes.
         val widths = when {
             known == null -> emptyMap()
-            version == 17 || version >= 22 -> newerWidths
+            version in 17..20 || version in 22..24 || version == 26 -> newerWidths
             version >= 8 -> newWidths
             version < 6 -> emptyMap()
             (oldTableOf(payload) ?: old ?: OldWidths.WITHOUT_TEN) == OldWidths.WITHOUT_TEN -> withoutTenWidths
@@ -719,7 +741,7 @@ object CaCombos {
             for (f in record.bands) {
                 // Skip an empty band and one marked as such (214).
                 if (f.band == 0 || f.band == 214) continue
-                val read = if (known != null) nrBandAsSaid(f.band, f.nr, f.dlClass, f.dlCode, f.ulClass, f.ulCode) else nrBand(f.band, f.nr, f.dlClass, f.dlCode, f.ulClass, f.ulCode) ?: return null
+                val read = if (known != null) nrBandAsSaid(f, version) else nrBand(f.band, f.nr, f.dlClass, f.dlCode, f.ulClass, f.ulCode) ?: return null
                 // Bandwidth for NR carriers only: an LTE carrier is at most 20 MHz whatever the field says. Modulation:
                 // from version 8 the field plus one (a single bit); none for a guessed layout.
                 val qam = qams(if (known == null) 0 else if (version < 8) f.mod else f.mod + 1, read?.ulLayers?.size ?: 0)
@@ -762,13 +784,13 @@ object CaCombos {
      * A band of a known layout, taken as written, so nothing in a band rejects its packet. No class: the one implied
      * by the MIMO code's carriers. No DL carriers: the band is there for UL; neither: nothing to show (null).
      */
-    private fun nrBandAsSaid(band: Int, nr: Boolean, dlClass: Int, dlCode: Int, ulClass: Int, ulCode: Int): ComboBand? {
-        val down = layers(dlCode)
-        val up = layers(ulCode)
+    private fun nrBandAsSaid(f: NrFields, version: Int): ComboBand? {
+        val down = layers(f.dlCode, version)
+        val up = layers(f.ulCode, version)
         if (down.isEmpty() && up.isEmpty()) return null
         fun name(cls: Int, carriers: Int): Char = if (cls in 1..26) letter(cls) else classOf(carriers)
-        val ulLetter = if (up.isEmpty()) null else name(ulClass, up.size)
-        return ComboBand(band, nr, if (down.isEmpty()) ulLetter ?: 'A' else name(dlClass, down.size), down, ulLetter, up, dlRx = antennas(dlCode))
+        val ulLetter = if (up.isEmpty()) null else name(f.ulClass, up.size)
+        return ComboBand(f.band, f.nr, if (down.isEmpty()) ulLetter ?: 'A' else name(f.dlClass, down.size), down, ulLetter, up, dlRx = antennas(f.dlCode, version))
     }
 }
 

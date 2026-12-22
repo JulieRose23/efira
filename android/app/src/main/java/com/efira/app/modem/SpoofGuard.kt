@@ -2,6 +2,7 @@ package com.efira.app.modem
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.abs
 
 /** A position fix for [SpoofGuard]; [at] is elapsed realtime, ms (a spoofed receiver's own clock is spoofed too). */
 class Fix(val lat: Double, val lon: Double, val accuracyM: Double, val at: Long)
@@ -55,17 +56,21 @@ data class Spoofing(val since: Long, val lat: Double, val lon: Double, val signs
  * Detects GNSS spoofing. GPS is spoofed around war zones, the Baltic, the Middle East and elsewhere (a phone in Europe
  * may be told it is in Lima). GNSS fixes are checked against non-satellite evidence: the
  * country of the network on air ([NetworkReach]), the serving cell's station, where that cell was heard before, the
- * network location (Wi-Fi and cells), and plausible speed. Once spoofing is declared ([spoofing]) the network location
- * is used until GNSS fixes have agreed with the evidence for a while.
+ * network location (Wi-Fi and cells), plausible speed, and network time ([SkyClock]). Once spoofing is declared
+ * ([spoofing]) the network location is used until GNSS fixes have agreed with the evidence for a while.
  *
  * Any single witness may be wrong (the network location is a train's Wi-Fi learnt in another town, a station in a file
- * is misplaced, the previous location was wrong), so apart from the country it takes two signs, or one against a
- * location nothing supports. Without any witness (no network location, no cell file) only a sudden jump counts: from a
- * settled location, or while still on the cell the phone was on there.
+ * is misplaced, the previous location was wrong), so apart from the country and the time it takes two signs, or one
+ * against a location nothing supports. Without any witness (no network location, no cell file) only the time and a
+ * sudden jump count: from a settled location, or while still on the cell the phone was on there.
+ *
+ * What only tells of interference is no sign: a jammed receiver's fix may be true. So neither the gain (AGC) nor the
+ * number of satellites counts, nor QZSS over Europe (from eastern Europe one is always in the sky, three more for hours
+ * a day).
  */
-class SpoofGuard(private val clock: () -> Long = System::currentTimeMillis, private val say: (String) -> Unit = {}) {
-    /** Evidence against a fix: network country, cell station, cell's earlier location, network location, speed. */
-    enum class Sign { COUNTRY, STATION, CELL, NETWORK, JUMP }
+class SpoofGuard(private val clock: () -> Long = System::currentTimeMillis, clockProven: Boolean = false, private val say: (String) -> Unit = {}) {
+    /** Evidence against a fix: network country, cell station, cell's earlier location, network location, speed, time. */
+    enum class Sign { COUNTRY, STATION, CELL, NETWORK, JUMP, CLOCK }
 
     private val state = MutableStateFlow<Spoofing?>(null)
 
@@ -109,6 +114,15 @@ class SpoofGuard(private val clock: () -> Long = System::currentTimeMillis, priv
     private var lie: Fix? = null
     private var lieFrom = 0L
 
+    /** The receiver's latest time against network time, and the run of false ones up to it. */
+    private var gap: SkyClock.Gap? = null
+    private var gapAt = NEVER
+    private var wrong = Run()
+
+    /** True once this phone's receiver told the right time: one that never does has a faulty driver, and is no evidence. */
+    var clockProven: Boolean = clockProven
+        private set
+
     /** When listening began: the first fixes wait briefly for a witness. */
     private var beganAt = NEVER
 
@@ -150,6 +164,17 @@ class SpoofGuard(private val clock: () -> Long = System::currentTimeMillis, priv
         stationsAt = at
         recent.values.removeAll { at - it.second > RECENT_MS }
         for (place in places) recent[place.id] = place to at
+    }
+
+    /** The time of the receiver's own fix against network time; told before the fix itself ([satellites]). */
+    @Synchronized
+    fun timed(time: SkyClock.Gap?, at: Long) {
+        gap = time
+        gapAt = at
+        if (time != null && SkyClock.right(time.ms)) clockProven = true
+        if (time == null || !time.exact || !SkyClock.off(time.ms)) return wrong.clear()
+        wrong.restartAfter(at)
+        wrong.add(at)
     }
 
     /** Marks the start of listening. */
@@ -201,7 +226,8 @@ class SpoofGuard(private val clock: () -> Long = System::currentTimeMillis, priv
     fun forget(everything: Boolean = false) {
         if (everything) learnt.clear()
         state.value = null
-        for (r in listOf(run, vouched, strong, lonely, doubted, jumped, clean)) r.clear()
+        for (r in listOf(run, vouched, strong, lonely, doubted, jumped, clean, wrong)) r.clear()
+        gap = null
         jumpedTo = null
         lie = null
         last = null
@@ -287,7 +313,8 @@ class SpoofGuard(private val clock: () -> Long = System::currentTimeMillis, priv
         lie = fix
         lieFrom = fix.at
         state.value = Spoofing(clock(), fix.lat, fix.lon, signs)
-        say("GPS spoofed (${signs.joinToString(", ") { it.name.lowercase() }}): the place is the network's")
+        val time = gap?.takeIf { fix.at - gapAt <= CLOCK_FRESH_MS }?.let { ", its time ${it.ms / 1000} s off" }.orEmpty()
+        say("GPS spoofed (${signs.joinToString(", ") { it.name.lowercase() }})$time: the place is the network's")
     }
 
     // ── Spoofed ───────────────────────────────────────────────────────────
@@ -326,19 +353,25 @@ class SpoofGuard(private val clock: () -> Long = System::currentTimeMillis, priv
      * Nothing contradicts the fix and a witness supports it. A network location suffices; cells resolve locations only
      * to tens of kilometres, so with them alone the fix must also have left the spoofed position ([sameLie]). So must a
      * fix with only the country as witness, which must also be within reach of the last trusted location (or, without
-     * one, far from the spoof). A spoof that nothing else contradicts for [LIE_MS] is accepted.
+     * one, far from the spoof). A spoof known by its false time is over once the time is right. A spoof that nothing
+     * else contradicts for [LIE_MS] is accepted.
      */
     private fun agrees(fix: Fix, sameLie: Boolean): Boolean {
         val old = fix.at - lieFrom >= LIE_MS
-        val signs = against(fix) - Sign.JUMP
+        // The phone's clock, unlike network time, may itself be wrong: it must not hold true fixes back.
+        val signs = against(fix) - Sign.JUMP - setOfNotNull(Sign.CLOCK.takeIf { gap?.exact != true })
         if (signs.any { it != Sign.CELL || !old }) return false
-        if (networkAgrees(fix)) return true
+        if (networkAgrees(fix) || toldRightAgain()) return true
         if (sameLie) return old || placedByStations(fix)
         if (stationAgrees(fix) || cellAgrees(fix)) return true
         if (freshNetwork(fix) != null) return false
         val from = trusted ?: return state.value?.let { GnssWatch.distance(it.lat, it.lon, fix.lat, fix.lon) > ELSEWHERE_M } == true
         return leap(from, fix, RETURN_SPEED, REACH_STEP_M) == null
     }
+
+    /** The spoof had a false time and the receiver tells the right one again: these are other signals, however near. */
+    private fun toldRightAgain(): Boolean =
+        state.value?.let { Sign.CLOCK in it.signs } == true && gap?.let { it.exact && SkyClock.right(it.ms) } == true
 
     /** Spoofing declared without a jump, yet every recent station is in reach: the contradicting one was misplaced. */
     private fun placedByStations(fix: Fix): Boolean {
@@ -357,11 +390,26 @@ class SpoofGuard(private val clock: () -> Long = System::currentTimeMillis, priv
         if (known.isNotEmpty() && known.none { close(it, fix) } && !networkAgrees(fix) && !stationAgrees(fix)) add(Sign.CELL)
         if (networkAgainst(fix)) add(Sign.NETWORK)
         if (trusted?.let { leap(it, fix) } != null) add(Sign.JUMP)
+        if (clockAgainst(fix)) add(Sign.CLOCK)
     }
 
-    /** Conclusive signs: the country, two other signs, two stations, or a jump away from a settled location. */
+    /**
+     * The satellites' time is false, on a receiver known to tell it right. Where an exact network location is right
+     * there too, the fix does no harm whatever its time.
+     */
+    private fun clockAgainst(fix: Fix): Boolean {
+        val time = gap?.takeIf { clockProven && abs(fix.at - gapAt) <= CLOCK_FRESH_MS } ?: return false
+        if (!SkyClock.off(time.ms)) return false
+        val exact = (freshNetwork(fix)?.accuracyM ?: Double.MAX_VALUE) <= EXACT_M
+        return !(exact && (networkGap(fix) ?: 0.0) <= 0)
+    }
+
+    /**
+     * Conclusive signs: the country, time that stays false, two other signs, two stations, or a jump away from a settled
+     * location.
+     */
     private fun told(fix: Fix, signs: Set<Sign>): Boolean =
-        Sign.COUNTRY in signs || signs.size >= 2 || (Sign.STATION in signs && stationsApart(fix)) || (Sign.JUMP in signs && sure() && leaptOff(fix))
+        Sign.COUNTRY in signs || signs.size >= 2 || (Sign.CLOCK in signs && wrong.count >= CLOCK_FIXES && wrong.ms >= CLOCK_MS) || (Sign.STATION in signs && stationsApart(fix)) || (Sign.JUMP in signs && sure() && leaptOff(fix))
 
     /**
      * At least two recent stations (the other SIM's, the one before a handover), all out of the fix's reach but within
@@ -461,6 +509,11 @@ class SpoofGuard(private val clock: () -> Long = System::currentTimeMillis, priv
         private const val STATION_FRESH_MS = 30_000L
         private const val CELL_FRESH_MS = 30_000L
         private const val NETWORK_FRESH_MS = 90_000L
+
+        /** The receiver's time is of the fix this close; by itself it counts after this many false ones over this long. */
+        private const val CLOCK_FRESH_MS = 3_000L
+        private const val CLOCK_FIXES = 5
+        private const val CLOCK_MS = 4_000L
 
         private const val RECENT_MS = 180_000L
 

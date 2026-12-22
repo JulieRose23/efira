@@ -161,7 +161,8 @@ static struct lte_row lte_row_of(int i, long now) {
      * says; elsewhere the list decides. */
     int configured = i > 0 && S->scells_measured ? !was_pcell && fresh(c->seen.at, now, SCELL_GONE_MS)
                                                  : row.live || (row.listed && (i == 0 || c->listed.state > 0));
-    row.show = configured || c->win.blocks || c->win.ul_blocks || c->win.demaps || c->win.level[LTE_RSRP].n;
+    row.show = configured || c->win.blocks || c->win.ul_blocks || (i == 0 && S->lte_up.known) || c->win.demaps
+               || c->win.level[LTE_RSRP].n;
     return row;
 }
 
@@ -296,13 +297,19 @@ static void put_lte_carrier(struct out *o, int i, const struct lte_row *row, lon
 
     put(o, ",\"tb\":%ld,\"mbps\":%.3f,\"mbps_sched\":%.3f", w->blocks, mbps(w->bytes_passed, ms), mbps(w->cw[0].bytes + w->cw[1].bytes, ms));
     if (w->blocks > 0) put(o, ",\"mbps_cw\":[%.3f,%.3f]", mbps(w->cw[0].bytes, ms), mbps(w->cw[1].bytes, ms));
-    if (w->ul_blocks > 0) put(o, ",\"ul_mbps\":%.3f", mbps(w->ul_bytes, ms));
-    put_mean(o, "ul_rbs", w->ul_rbs);
-    if (w->ul_rbs.n) put_used(o, "ul_mod", w->ul_mod, UL_MODS, MOD_NAMES);
-    put_mean(o, "ul_mcs", w->ul_mcs);
+    /* B067 names no carrier: the SIM's whole uplink stands on the PCell. The few blocks of B139 are then no measure of
+     * the window, nor are B16D's, which nothing here shows to be whole. */
+    const int counted = S->lte_up.known;
+    if (counted && i == 0) put(o, ",\"ul_mbps\":%.3f", mbps(S->lte_up.bytes.granted, ms));
+    else if (!counted && w->ul_blocks > 0) put(o, ",\"ul_mbps\":%.3f", mbps(w->ul_bytes, ms));
+    if (!counted) {
+        put_mean(o, "ul_rbs", w->ul_rbs);
+        if (w->ul_rbs.n) put_used(o, "ul_mod", w->ul_mod, UL_MODS, MOD_NAMES);
+        put_mean(o, "ul_mcs", w->ul_mcs);
+    }
     put_mean(o, "ul_pwr", w->pusch_power);
     put_mean(o, "ul_pucch", w->pucch_power);
-    put_percent(o, "ul_bler", w->pusch_repeats, w->pusch);
+    if (!counted) put_percent(o, "ul_bler", w->pusch_repeats, w->pusch);
     put_percent(o, "bler", w->failed, w->decoded);
     if (w->blocks > 0) put_lte_blocks(o, w);
     put_mean(o, "layers", w->layers);
@@ -344,7 +351,24 @@ static int nr_leg_lost(long now) {
     return 1;
 }
 
-/* The carriers to report, by the modem's carrier number, and which is the PCell (-1: B823 named none of them). B825
+/* The reported PCell (NSA: PSCell); -1: not known. B823 names it, but the modem writes it on SA cells: beside LTE its
+ * last word is the cell NR served alone on before, and the leg may have that cell as an SCell. So a configuration that
+ * came later goes first, where only one of its cells has an uplink: the SpCell always has one. With several (uplink
+ * CA) or none B823 decides, beside LTE only if it came last. */
+static int nr_pcell_row(const struct nr_row *row) {
+    int named = -1, up = -1, ups = 0;
+    for (int i = 0; i < NR_SLOTS; i++) {
+        const struct nr_cell *cfg = row[i].cfg;
+        if (cfg && !cfg->scg && nr_valid_channel(cfg->ul_channel)) up = i, ups++;
+        if (named >= 0 || !S->nr_pcell.known) continue;
+        if ((cfg && nr_cell_is(cfg, S->nr_pcell.cell)) || (row[i].live && same_cell(S->nr[i].seen.cell, S->nr_pcell.cell))) named = i;
+    }
+    if (named >= 0 && S->nr_pcell.at > S->nr_cfg_at) return named;
+    if (ups == 1) return up;
+    return S->nr_mode == 1 ? -1 : named;
+}
+
+/* The carriers to report, by the modem's carrier number, and which is the PCell (-1: not known). B825
  * numbers its cells its own way, and the number changes when an SCell is replaced while the carrier stays: its cells
  * are matched to measured carriers by identity, and one no measured carrier matches stands under its own number. */
 static int nr_rows(struct nr_row *row, long now) {
@@ -360,11 +384,7 @@ static int nr_rows(struct nr_row *row, long now) {
         for (int i = 0; i < NR_SLOTS; i++) claimed |= row[i].cfg == cell;
         if (!claimed) own->cfg = cell;
     }
-    for (int i = 0; i < NR_SLOTS && S->nr_pcell.known; i++) {
-        if (row[i].cfg && nr_cell_is(row[i].cfg, S->nr_pcell.cell)) return i;
-        if (row[i].live && same_cell(S->nr[i].seen.cell, S->nr_pcell.cell)) return i;
-    }
-    return -1;
+    return nr_pcell_row(row);
 }
 
 /* A reported carrier's identity: as measured, else as configured. */
@@ -421,14 +441,15 @@ static void put_nr_carrier(struct out *o, int i, const struct nr_row *row, int p
     const struct nr_cell *c = row[i].cfg;
     const struct nr_tb_info *tb = &carrier->tb;
     const struct cell cell = nr_row_cell(row, i);
-    /* "pcell" only when B823 named one; otherwise the app decides. */
+    /* "pcell" only when it is known; otherwise the app decides. */
     put(o, "{\"cc\":%d,\"pcell\":%s,\"pci\":%d,\"arfcn\":%u", i, pcell < 0 ? "null" : pcell == i ? "true" : "false", cell.pci, cell.channel);
     /* Band: the configuration's, else for the PCell the one B823 named. Bandwidth and subcarrier spacing: the
      * configuration's too, else from the carrier's blocks if they are of this cell (for a carrier that is not
      * configured as far as the helper saw, and for the spacing the oldest configurations lack). A cell listed alone
      * without an uplink (initial) counts as not configured for the width, the DL channel and the layers. */
     const struct nr_cell *cfg = c && !c->initial ? c : NULL;
-    int band = c && c->band ? c->band : pcell == i ? S->nr_pcell.band : 0;
+    int named = pcell == i && (c ? nr_cell_is(c, S->nr_pcell.cell) : same_cell(cell, S->nr_pcell.cell));
+    int band = c && c->band ? c->band : named ? S->nr_pcell.band : 0;
     int by_blocks = c ? nr_cell_is(c, tb->cell) : same_cell(tb->cell, cell);
     int mhz = cfg ? cfg->mhz : by_blocks ? tb->mhz : 0, scs = c && c->scs_khz ? c->scs_khz : by_blocks ? tb->scs_khz : 0;
     /* In idle there may be neither a configuration nor a block. B823 names only the serving cell. */
@@ -473,7 +494,57 @@ static void put_nr_carrier(struct out *o, int i, const struct nr_row *row, int p
         put_used(o, "mod", w->mod, DL_MODS, DL_MOD_NAMES);
         if (receivers >= 0) put(o, ",\"rx\":%d", receivers + 1);
     }
+    /* From the first B885 on in every line, so the rows it fills stay through seconds without a DCI. */
+    if (S->dci_read) {
+        put(o, ",\"al\":");
+        put_counts(o, w->dci_level, DCI_LEVELS);
+        put(o, ",\"dci\":");
+        put_counts(o, w->dci_format, DCI_FORMATS);
+    }
     put(o, "}");
+}
+
+/* Whether DRX is told: configured by the last log, or a moment ago (a handover takes it off and sets it again), and the
+ * phone is still connected on NR as far as B825 said (older modems log no end of DRX when the connection is released). */
+static int nr_drx_shown(long now) {
+    const struct nr_drx *drx = &S->drx;
+    if (!fresh(drx->at, now, drx->enabled ? DRX_QUIET_MS : HOLD_MS)) return 0;
+    if (!S->nr_cfg_at) return 1;
+    int cells = 0;
+    for (int i = 0; i < NR_SLOTS; i++) cells += S->nr_cfg[i].known;
+    return cells > 0 && (!S->nr_rrc || S->nr_rrc == 1);
+}
+
+/* Whether the phone was listening [lag] before the modem's present time, as reckoned from the last log. */
+static int nr_drx_awake(const struct nr_drx *drx, long now) {
+    const uint32_t then = drx->ticks + (uint32_t)((now - drx->heard) * 8) - drx->lag;
+    const int oldest = drx->changes > DRX_CHANGES ? drx->changes - DRX_CHANGES : 0;
+    if (!drx->changes) return drx->state != 1;
+    for (int i = drx->changes - 1; i >= oldest; i--)
+        if ((int32_t)(then - drx->change[i % DRX_CHANGES].ticks) >= 0) return drx->change[i % DRX_CHANGES].awake;
+    /* Before all of them: the other state where older changes were dropped, else the first one known. */
+    return drx->change[oldest % DRX_CHANGES].awake != (oldest > 0);
+}
+
+/* ,"drx":{"active":true,"awake":67.1,"t":{"on":10,"idle":200,"long":80,"rtx_dl":8,"rtx_ul":16}} */
+static void put_nr_drx(struct out *o, long now) {
+    const struct nr_drx *drx = &S->drx;
+    if (!nr_drx_shown(now)) return;
+    const struct { const char *name; int value; } timers[] = {
+        { "on", drx->on_ms }, { "idle", drx->idle_ms }, { "long", drx->long_ms }, { "short", drx->short_ms },
+        { "shorts", drx->shorts }, { "rtx_dl", drx->down_retx }, { "rtx_ul", drx->up_retx },
+    };
+    double awake = 0, all = 0;
+    for (int i = 0; i < DRX_PARTS; i++) {
+        awake += drx->part[i].awake;
+        all += drx->part[i].all;
+    }
+    put(o, ",\"drx\":{\"active\":%s", nr_drx_awake(drx, now) ? "true" : "false");
+    if (all >= DRX_SHARE_TICKS) put(o, ",\"awake\":%.1f", 100.0 * awake / all);
+    put(o, ",\"t\":{");
+    for (size_t i = 0, told = 0; i < sizeof timers / sizeof timers[0]; i++)
+        if (timers[i].value >= 0) put(o, "%s\"%s\":%d", told++ ? "," : "", timers[i].name, timers[i].value);
+    put(o, "}}");
 }
 
 /* How long the last list stands: twice the interval between the last two lists, within NB_HOLD_MIN_MS … HOLD_MS
@@ -540,6 +611,10 @@ static void put_layers(struct out *o, long ms) {
         mac[0][0] += c->win.bytes_passed;
         mac[0][1] += c->win.ul_bytes * fresh_share;
     }
+    if (S->lte_up.known) {
+        blocks[0][1] = 1;
+        mac[0][1] = S->lte_up.bytes.used;
+    }
     for (const struct nr_carrier *c = S->nr; c < S->nr + NR_SLOTS; c++) {
         blocks[1][0] += c->win.blocks;
         blocks[1][1] += c->win.ul_blocks;
@@ -573,6 +648,9 @@ static void window_restart(long now) {
     S->beams.n = 0;
     S->serving_beams.n = 0;
     S->beams_seen = 0;
+    S->lte_up.known = 0;
+    memmove(&S->drx.part[1], &S->drx.part[0], (DRX_PARTS - 1) * sizeof S->drx.part[0]);
+    memset(&S->drx.part[0], 0, sizeof S->drx.part[0]);
     memset(layer_bytes_s[sim], 0, sizeof layer_bytes_s[sim]);
     memset(layer_seen_s[sim], 0, sizeof layer_seen_s[sim]);
     S->window_start = now;
@@ -604,6 +682,8 @@ static int write_stats(char *text, size_t cap, int for_sim) {
      * modem_probe), with the probe's answers per file system subsystem and the driver's DCI list per processor */
     put(&o, "\"modem_diag\":\"%s\",\"probe\":[%d,%d],\"dci_modem\":[%d,%d],", modem_diag_word(), probe_said[0], probe_said[1],
         probe_dci[0], probe_dci[1]);
+    char beside[512];
+    if (second_json(beside, sizeof beside)) put(&o, "%s", beside);
     if (md_only) put(&o, "\"dci_off\":\"%s\",\"md_events\":%ld,\"md_cmds\":[%ld,%ld],", logs_off, md_events_in, md_asked_n_total, md_answered_n);
     put(&o, "\"md_mode\":\"%s\",\"md_want\":%d,\"md\":\"%s\",\"md_logs\":[%ld,%ld,%ld,%ld,%ld],\"md_told\":%ld,\"md_lost\":%ld,\"dci_logs\":[[%ld,%ld],[%ld,%ld]],\"carriers\":[",
         md_mode, md_want, md_state, md_subs[0], md_subs[1], md_subs[2], md_subs[3], md_subs[4], md_kicks, md_lost, dci_logs[0][0], dci_logs[0][1], dci_logs[1][0], dci_logs[1][1]);
@@ -616,10 +696,12 @@ static int write_stats(char *text, size_t cap, int for_sim) {
     }
     const int pcell = nr_rows(nr, now);
     /* A timing advance is reported only while its cell is the PCell. For LTE that is the first slot's measured cell;
-     * for NR the PCell B823 named, else (before any B823) the first measured carrier, which is the PCell when there
-     * is one carrier. */
+     * for NR the PCell where it is known, else the first measured carrier, which is the PCell when there is one
+     * carrier. */
     const struct seen *lte_pcell = &S->lte[0].seen;
-    const int nr_ta_carrier = pcell < 0 ? nr_first_measured(nr) : pcell;
+    int nr_ta_carrier = pcell < 0 ? nr_first_measured(nr) : pcell;
+    /* A leg's first configuration may lack its SSB: until then, or until it is measured, it is not known which cell. */
+    if (nr_ta_carrier >= 0 && !nr[nr_ta_carrier].live && !nr[nr_ta_carrier].cfg->ssb_channel) nr_ta_carrier = -1;
     const struct cell nr_ta_cell = nr_ta_carrier < 0 ? (struct cell){ 0, -1 } : nr_row_cell(nr, nr_ta_carrier);
     const int lte_ta = ta_shown(&S->lte_ta, fresh(lte_pcell->at, now, HOLD_MS) ? &lte_pcell->cell : NULL, now);
     const int nr_ta = ta_shown(&S->nr_ta, nr_ta_carrier < 0 ? NULL : &nr_ta_cell, now);
@@ -634,11 +716,14 @@ static int write_stats(char *text, size_t cap, int for_sim) {
     if (!silent) {
         put_lte_neighbours(&o, now);
         put_layers(&o, ms);
+        /* LTE's uplink by B067: its blocks' figures are unknown, not absent for want of traffic */
+        if (S->lte_up.known) put(&o, ",\"lte_ul_part\":true");
         if (lte_ta) put(&o, ",\"lte_ta\":%d", S->lte_ta.value);
         if (nr_ta) put(&o, ",\"nr_ta\":%d", S->nr_ta.value);
         if (S->nr_rrc) put(&o, ",\"nr_rrc\":\"%s\"", NR_RRC_WORDS[S->nr_rrc]);
         const char *mode = nr_mode();
         if (mode) put(&o, ",\"nr_mode\":\"%s\"", mode);
+        put_nr_drx(&o, now);
         /* The last NR preamble's power, held until the next access */
         if (S->nr_prach_at) put(&o, ",\"nr_prach\":%.1f", S->nr_prach_tenths / 10.0);
         if (S->nas.has_emm || S->nas.has_cm) {

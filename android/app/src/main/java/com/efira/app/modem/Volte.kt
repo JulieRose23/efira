@@ -7,7 +7,8 @@ import com.efira.app.modem.qc.L3Message
 /**
  * One direction of a call's RTP over about a second, summed by the Shannon helper from the modem's packet items
  * (efira-sdmd, group 0x83: 3 received, 4 sent) and by the Qualcomm helper from 0x1568 logs (efira-diagd,
- * modemd/diag_ims.h). [jitterMs] is RFC 3550 interarrival jitter over the whole stream; [total] and [totalLost] count
+ * modemd/diag_ims.h); where the modem writes none (the IMS stack of Samsung phones runs outside it), from its RoHC logs
+ * and vocoder frames (helper efira-128+): no SSRC then, and [bytes] are the speech frames'. [jitterMs] is RFC 3550 interarrival jitter over the whole stream; [total] and [totalLost] count
  * since the stream (SSRC) began. MediaTek counts the stream itself ([com.efira.app.modem.mtk.MtkCall]); its bytes are
  * known only for the whole call, once it is over.
  */
@@ -67,9 +68,9 @@ data class SpeechCodecs(val down: String?, val up: String?)
  * report block during the call. [rohcDown] and [rohcUp] are
  * compressed header bytes as a share of the original over the last second, % (smaller means better compression).
  * [access] is what the modem tagged the last speech packet with (0x1568 RAT, helper efira-81+): LTE, WLAN or NR5G.
- * Null where the modem reported none.
+ * [outgoing]: the phone made the call, where a source without its SIP says so. Null where the modem reported none.
  */
-data class CallLink(val roundTripMs: Int?, val rohcDown: Double?, val rohcUp: Double?, val access: ImsVoice? = null) {
+data class CallLink(val roundTripMs: Int?, val rohcDown: Double?, val rohcUp: Double?, val access: ImsVoice? = null, val outgoing: Boolean? = null) {
     /** Half the round trip, whole ms. */
     val latencyMs: Int? get() = roundTripMs?.let { it / 2 }
 
@@ -89,6 +90,15 @@ data class CallLink(val roundTripMs: Int?, val rohcDown: Double?, val rohcUp: Do
             else -> null
         }
     }
+}
+
+/**
+ * The payload size of [stream]'s last packet, bytes; null if unknown. A Qualcomm stream counted without 0x1568 (no SSRC)
+ * has the speech frame's own size there: the whole payload in EVS's compact format, but not under hf-only=1, where each
+ * payload starts with a table of contents. Shannon's own statistics have no SSRC either, but count whole payloads.
+ */
+fun payloadSize(stream: RtpStream?, call: VolteCall?): Int? = stream?.payloadBytes?.takeIf {
+    it > 0 && (stream.ssrc != 0L || stream.modemDropped != null || call?.headerFull.isNullOrEmpty())
 }
 
 enum class CallState(val label: String) { CALLING("Calling"), RINGING("Ringing"), CONNECTED("Connected"), ENDED("Ended"), FAILED("Failed") }

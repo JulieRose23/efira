@@ -55,7 +55,8 @@ data class RachConfig(
 
 /**
  * A random access response's uplink grant, as TS 36.213 §6.2 packs it into 20 bits, without its resource blocks: those
- * depend on the carrier bandwidth, which the log lacks, and Msg3's own log gives them directly.
+ * depend on the carrier bandwidth, which the log lacks ([Msg3Blocks] with it), and Qualcomm's own Msg3 log gives them
+ * directly.
  */
 data class RachGrant(val hopping: Boolean, val mcs: Int, val tpcDb: Int, val delayed: Boolean, val csiRequest: Boolean)
 
@@ -66,6 +67,36 @@ data class RachGrant(val hopping: Boolean, val mcs: Int, val tpcDb: Int, val del
  */
 sealed class RachLog : ModemLog
 
+/**
+ * Msg3's resource blocks, and its size in bytes where the table has it, from a response's 20-bit grant [bits] on an
+ * uplink [width] blocks wide: a resource indication value (TS 36.213 §8.1.1). Null with frequency hopping, whose blocks
+ * take part of the value, or for one that does not fit the carrier.
+ */
+data class Msg3Blocks(val start: Int, val count: Int, val bytes: Int?) {
+    companion object {
+        fun of(bits: Int, width: Int): Msg3Blocks? {
+            if (width <= 0 || bits and 0x80000 != 0) return null
+            val value = (bits shr 9) and 0x3FF
+            var count = value / width + 1
+            var start = value % width
+            if (start + count > width) {
+                count = width - count + 2
+                start = width - 1 - start
+            }
+            if (count < 1 || start < 0 || start + count > width) return null
+            return Msg3Blocks(start, count, BLOCK_BITS.getOrNull((bits shr 5) and 0xF)?.getOrNull(count - 1)?.div(8))
+        }
+
+        /** Transport block bits by MCS 0–10 (the same I_TBS, TS 36.213 Table 8.6.1-1) and 1–6 blocks (Table 7.1.7.2.1-1). */
+        private val BLOCK_BITS = listOf(
+            intArrayOf(16, 32, 56, 88, 120, 152), intArrayOf(24, 56, 88, 144, 176, 208), intArrayOf(32, 72, 144, 176, 208, 256),
+            intArrayOf(40, 104, 176, 208, 256, 328), intArrayOf(56, 120, 208, 256, 328, 408), intArrayOf(72, 144, 224, 328, 424, 504),
+            intArrayOf(328, 176, 256, 392, 504, 600), intArrayOf(104, 224, 328, 472, 584, 712), intArrayOf(120, 256, 392, 536, 680, 808),
+            intArrayOf(136, 296, 456, 616, 776, 936), intArrayOf(144, 328, 504, 680, 872, 1032),
+        )
+    }
+}
+
 /** 0xB061: the MAC starts an access. */
 class RachTrigger(
     override val number: Long, override val at: Long, override val sim: Int,
@@ -75,6 +106,8 @@ class RachTrigger(
     /** Path loss the preamble power is computed from, dB. */
     val pathLoss: Int?,
     val config: RachConfig?,
+    /** Another try of the access whose last try just failed (Shannon tells of each preamble alike). */
+    val retry: Boolean = false,
 ) : RachLog()
 
 /** 0xB167 / 0xB240: a preamble sent (LTE, Cat-M1, or NB-IoT). */
@@ -164,6 +197,14 @@ class RachAttemptEnd(
     /** The try's cell, where the record names it (Shannon 0x17). */
     val earfcn: Int? = null,
     val pci: Int? = null,
+    /** Msg3's blocks, where only the grant names them (Shannon); Qualcomm's come with Msg3. */
+    val rbStart: Int? = null,
+    val rbCount: Int? = null,
+    /**
+     * A success told at the response, before contention resolution (Shannon): should that fail, another end with the same
+     * temporary C-RNTI says so.
+     */
+    val early: Boolean = false,
 ) : RachLog()
 
 /** A step of an NR random access try (Shannon 0xF1 20, its last byte). */

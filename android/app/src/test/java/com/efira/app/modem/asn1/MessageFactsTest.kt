@@ -318,6 +318,12 @@ class MessageFactsTest {
             facts(L3Layer.LTE_EMM, "Attach Accept", accepted),
         )
         assertEquals(listOf(fact(FactKind.PERIODIC_UPDATE_HOURS, "3")), facts(L3Layer.LTE_EMM, "Tracking Area Update Accept", node("EMM", leaf("t3412Value", "3 h"))))
+        // The extended value takes the place of the plain one beside it.
+        val extended = node("EMM", leaf("t3412Value", "54 min"), leaf("t3412ExtendedValue", "1 h"))
+        assertEquals(listOf(fact(FactKind.PERIODIC_UPDATE_HOURS, "1")), facts(L3Layer.LTE_EMM, "Tracking Area Update Accept", extended))
+        // Causes every NAS protocol shares have words too.
+        assertEquals(listOf(fact(FactKind.REJECTED_BECAUSE, "protocol error, unspecified")), emm("07 4e 6f", uplink = false))
+        assertEquals(listOf(fact(FactKind.VOICE_BEARER)), facts(L3Layer.LTE_ESM, "Modify EPS Bearer Context Request", node("ESM", node("newEpsQos", leaf("qci", "1")))))
         // Bearer data: integrity protection when on, ciphering when off.
         val guarded = node(
             "RadioBearerConfig",
@@ -342,7 +348,8 @@ class MessageFactsTest {
     fun measurementsAsTheEventsTheyReport() {
         val sim = MessageFacts()
         fun measObject(id: Int, kind: String, field: String, channel: Int) = node("x", leaf("measObjectId", "$id"), node("measObject", node(kind, leaf(field, "$channel"))))
-        fun report(id: Int, event: String) = node("x", leaf("reportConfigId", "$id"), node("reportConfig", node("reportConfigEUTRA", node("triggerType", node("event", node("eventId", node(event)))))))
+        fun report(id: Int, event: String, vararg condition: AsnNode) = node("x", leaf("reportConfigId", "$id"), node("reportConfig", node("reportConfigEUTRA", node("triggerType", node("event", node("eventId", node(event, *condition)))))))
+        fun rsrp(name: String, code: Int) = node(name, leaf("threshold-RSRP", "$code"))
         fun measId(id: Int, measObject: Int, report: Int) = node("x", leaf("measId", "$id"), leaf("measObjectId", "$measObject"), leaf("reportConfigId", "$report"))
         fun lte(vararg parts: AsnNode) = node("DL-DCCH-Message", node("rrcConnectionReconfiguration-r8", *parts))
         // The network's measurement config: A2 and A3 on the serving carrier (B3), A5 towards B7, gaps to measure B7.
@@ -350,13 +357,16 @@ class MessageFactsTest {
             node(
                 "measConfig",
                 list("measObjectToAddModList", measObject(1, "measObjectEUTRA", "carrierFreq", 1300), measObject(2, "measObjectEUTRA", "carrierFreq", 2850)),
-                list("reportConfigToAddModList", report(1, "eventA3"), report(2, "eventA5"), report(4, "eventA2")),
+                list(
+                    "reportConfigToAddModList", report(1, "eventA3", leaf("a3-Offset", "4")), report(2, "eventA5", rsrp("a5-Threshold1", 30), rsrp("a5-Threshold2", 35)),
+                    report(4, "eventA2", rsrp("a2-Threshold", 30)),
+                ),
                 list("measIdToAddModList", measId(1, 1, 1), measId(2, 2, 2), measId(4, 1, 4)),
                 node("measGapConfig", node("setup", node("gapOffset", leaf("gp0", "12")))),
             ),
         )
         assertEquals(
-            listOf(fact(FactKind.MEASURES, "A2 B3 · A3 B3 · A5 B7"), fact(FactKind.GAPS_ON, "40")),
+            listOf(fact(FactKind.MEASURES, "A2 B3 < −110 dBm · A3 B3 +2 dB · A5 B7 < −110, > −105 dBm"), fact(FactKind.GAPS_ON, "40")),
             facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", config, facts = sim),
         )
         fun results(id: Int, level: Int, quality: Int?, vararg cells: Pair<Int, Int>) = node(
@@ -369,7 +379,7 @@ class MessageFactsTest {
         )
         // Each report as its measurement's event: RSRP 40 is −101 dBm, RSRQ 10 is −15 dB.
         assertEquals(listOf(fact(FactKind.MEAS_A3, "B3 · PCI 245 −95 dBm", "−101 dBm")), facts(L3Layer.LTE_RRC, "Measurement Report", results(1, 40, null, 245 to 46), facts = sim, uplink = true))
-        assertEquals(listOf(fact(FactKind.MEAS_A2, "B3 · −112 dBm · −15 dB")), facts(L3Layer.LTE_RRC, "Measurement Report", results(4, 29, 10), facts = sim, uplink = true))
+        assertEquals(listOf(fact(FactKind.MEAS_A2, "−110 dBm", "B3 · −112 dBm · −15 dB")), facts(L3Layer.LTE_RRC, "Measurement Report", results(4, 29, 10), facts = sim, uplink = true))
         assertEquals(
             listOf(fact(FactKind.MEAS_A5, "B7 · PCI 77 −99 dBm, PCI 78 −104 dBm +1", "−118 dBm")),
             facts(L3Layer.LTE_RRC, "Measurement Report", results(2, 23, null, 77 to 42, 78 to 37, 79 to 30), facts = sim, uplink = true),
@@ -396,7 +406,7 @@ class MessageFactsTest {
         assertEquals(listOf(fact(FactKind.MEAS, "−101 dBm · PCI 245 −95 dBm")), facts(L3Layer.LTE_RRC, "Measurement Report", results(1, 40, null, 245 to 46), facts = sim, uplink = true))
         // Removing and re-adding in one message is not a stop; removing an object removes its measurements (the
         // periodic one is unnamed); a removal the log never saw set up is reported without a name.
-        assertEquals(listOf(fact(FactKind.MEASURES, "A2 B3")), removal(list("measIdToRemoveList", leaf("x", "4")), list("measIdToAddModList", measId(4, 1, 4))))
+        assertEquals(listOf(fact(FactKind.MEASURES, "A2 B3 < −110 dBm")), removal(list("measIdToRemoveList", leaf("x", "4")), list("measIdToAddModList", measId(4, 1, 4))))
         assertEquals(listOf(fact(FactKind.MEASURES_OFF, "A5 B7")), removal(list("measObjectToRemoveList", leaf("x", "2"))))
         assertEquals(listOf(fact(FactKind.MEASURES_OFF_ANY)), removal(list("measIdToRemoveList", leaf("x", "9"))))
         facts(L3Layer.LTE_RRC, "RRC Connection Request", node("UL-CCCH-Message", leaf("establishmentCause", "mo-Data")), facts = sim, uplink = true)
@@ -433,6 +443,291 @@ class MessageFactsTest {
             listOf(fact(FactKind.MEAS, "−97 dBm · PCI 235 −102 dBm")),
             facts(L3Layer.NR_RRC, "Measurement Report", node("UL-DCCH-Message", nrResults), facts = leg, uplink = true),
         )
+    }
+
+    /** A measurement on LTE's own carrier (B3, object 1), its event with [condition], and a report of it. */
+    private fun measured(event: String, vararg condition: AsnNode, serving: Array<AsnNode>, cells: List<AsnNode> = emptyList(), trigger: String? = null): MessageFact {
+        val sim = MessageFacts()
+        val config = node(
+            "measConfig",
+            list("measObjectToAddModList", node("x", leaf("measObjectId", "1"), node("measObject", node("measObjectEUTRA", leaf("carrierFreq", "1300"))))),
+            list(
+                "reportConfigToAddModList",
+                node(
+                    "x", leaf("reportConfigId", "1"),
+                    node("reportConfig", node("reportConfigEUTRA", *listOfNotNull(node("triggerType", node("event", node("eventId", node(event, *condition)))), trigger?.let { leaf("triggerQuantity", it) }).toTypedArray())),
+                ),
+            ),
+            list("measIdToAddModList", node("x", leaf("measId", "1"), leaf("measObjectId", "1"), leaf("reportConfigId", "1"))),
+        )
+        facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", node("DL-DCCH-Message", node("rrcConnectionReconfiguration-r8", config)), facts = sim)
+        val report = node(
+            "measResults", leaf("measId", "1"), node("measResultPCell", *serving),
+            *(if (cells.isEmpty()) emptyArray() else arrayOf(node("measResultNeighCells", list("measResultListEUTRA", *cells.toTypedArray())))),
+        )
+        return facts(L3Layer.LTE_RRC, "Measurement Report", node("UL-DCCH-Message", report), facts = sim, uplink = true).single()
+    }
+
+    @Test
+    fun aReportClaimsOnlyWhatItsThresholdMeans() {
+        fun rsrp(name: String, code: Int) = node(name, leaf("threshold-RSRP", "$code"))
+        fun rsrq(name: String, code: Int) = node(name, leaf("threshold-RSRQ", "$code"))
+        fun cell(pci: Int, rsrp: Int, rsrq: Int) = node("x", leaf("physCellId", "$pci"), node("measResult", leaf("rsrpResult", "$rsrp"), leaf("rsrqResult", "$rsrq")))
+        val here = arrayOf(leaf("rsrpResult", "46"), leaf("rsrqResult", "14"))
+        val seen = listOf(cell(245, 51, 24))
+        // A5 whose first threshold is −43 dBm holds at any serving level: only the neighbour's one counts.
+        assertEquals(
+            fact(FactKind.MEAS_A5_ANY, "B3 · PCI 245 −90 dBm", "−95 dBm"),
+            measured("eventA5", rsrp("a5-Threshold1", 97), rsrp("a5-Threshold2", 40), serving = here, cells = seen),
+        )
+        assertEquals(
+            fact(FactKind.MEAS_A5, "B3 · PCI 245 −90 dBm", "−95 dBm"),
+            measured("eventA5", rsrp("a5-Threshold1", 46), rsrp("a5-Threshold2", 40), serving = here, cells = seen),
+        )
+        // On RSRQ, its values stand beside the levels: −13 dB is below −11.5 dB, whatever the level.
+        assertEquals(
+            fact(FactKind.MEAS_A5, "B3 · PCI 245 −90 dBm −8 dB", "−95 dBm −13 dB"),
+            measured("eventA5", rsrq("a5-Threshold1", 17), rsrq("a5-Threshold2", 3), serving = here, cells = seen, trigger = "rsrq"),
+        )
+        assertEquals(fact(FactKind.MEAS_A3, "B3 · PCI 245 −90 dBm −8 dB", "−95 dBm −13 dB"), measured("eventA3", leaf("a3-Offset", "4"), serving = here, cells = seen, trigger = "rsrq"))
+        // A1 and A2 with their thresholds; an A1 above −140 dBm reports the serving cell as it is.
+        assertEquals(fact(FactKind.MEAS_A1, "−112 dBm", "B3 · −95 dBm · −13 dB"), measured("eventA1", rsrp("a1-Threshold", 28), serving = here))
+        assertEquals(fact(FactKind.MEAS_A2, "−11.5 dB", "B3 · −95 dBm · −13 dB"), measured("eventA2", rsrq("a2-Threshold", 17), serving = here))
+        assertEquals(fact(FactKind.MEAS_SERVING, "A1", "B3 · −95 dBm · −13 dB"), measured("eventA1", rsrp("a1-Threshold", 0), serving = here))
+        assertEquals(fact(FactKind.MEAS_SERVING, "A2", "B3 · −95 dBm · −13 dB"), measured("eventA2", rsrp("a2-Threshold", 97), serving = here))
+        // Thresholds in each range of codes: NR's own, an EUTRA one in an NR configuration, UTRA and GERAN.
+        fun edge(field: AsnNode, nr: Boolean = false) = Edge.of(field, nr).toString()
+        assertEquals("−110 dBm", edge(node("a2-Threshold", leaf("rsrp", "46")), nr = true))
+        assertEquals("−18 dB", edge(node("a2-Threshold", leaf("rsrq", "51")), nr = true))
+        assertEquals("−5 dB SINR", edge(node("a2-Threshold", leaf("sinr", "36")), nr = true))
+        assertEquals("−113 dBm", edge(node("b1-ThresholdEUTRA", leaf("rsrp", "27")), nr = true))
+        assertEquals("−120 dBm", edge(node("b1-ThresholdNR-r15", leaf("nr-RSRP-r15", "36"))))
+        assertEquals("−108 dBm", edge(node("b2-Threshold2", node("b2-Threshold2UTRA", leaf("utra-RSCP", "7")))))
+        assertEquals("−103 dBm", edge(node("b1-Threshold", leaf("b1-ThresholdGERAN", "7"))))
+    }
+
+    @Test
+    fun measurementsSayAtWhatLevels() {
+        fun entry(vararg fields: AsnNode) = node("x", *fields)
+        fun rsrp(name: String, code: Int) = node(name, leaf("threshold-RSRP", "$code"))
+        fun report(id: Int, event: AsnNode, quantity: String = "rsrp") = entry(leaf("reportConfigId", "$id"), node("reportConfig", node("reportConfigEUTRA", node("triggerType", node("event", node("eventId", event))), leaf("triggerQuantity", quantity))))
+        fun measured(vararg pairs: Pair<Int, Int>) = list("measIdToAddModList", *pairs.mapIndexed { index, (carrier, trigger) -> entry(leaf("measId", "${index + 1}"), leaf("measObjectId", "$carrier"), leaf("reportConfigId", "$trigger")) }.toTypedArray())
+        val carriers = list(
+            "measObjectToAddModList",
+            entry(leaf("measObjectId", "1"), node("measObject", node("measObjectEUTRA", leaf("carrierFreq", "1300")))), entry(leaf("measObjectId", "2"), node("measObject", node("measObjectEUTRA", leaf("carrierFreq", "2850")))),
+            entry(leaf("measObjectId", "3"), node("measObject", node("measObjectEUTRA", leaf("carrierFreq", "6400")))), entry(leaf("measObjectId", "4"), node("measObject", node("measObjectNR-r15", leaf("carrierFreq-r15", "372750")))),
+            entry(leaf("measObjectId", "5"), node("measObject", node("measObjectNR-r15", leaf("carrierFreq-r15", "156510")))),
+        )
+        fun measures(reports: AsnNode, ids: AsnNode) =
+            facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", node("DL-DCCH-Message", node("rrcConnectionReconfiguration-r8", node("measConfig", carriers, reports, ids))))
+        // Two levels of one event on a carrier share the unit, the higher first; an A5 whose own threshold is out of reach
+        // leaves the neighbour's alone, and one without any condition leaves just the carriers.
+        assertEquals(
+            listOf(fact(FactKind.MEASURES, "A1 B3 · A2 B3 < −110/−118 dBm · A5 B7/B20 > −105 dBm")),
+            measures(
+                list("reportConfigToAddModList", report(1, node("eventA2", rsrp("a2-Threshold", 22))), report(2, node("eventA2", rsrp("a2-Threshold", 30))), report(3, node("eventA5", rsrp("a5-Threshold1", 97), rsrp("a5-Threshold2", 35))), report(4, node("eventA1", rsrp("a1-Threshold", 0)))),
+                measured(1 to 1, 1 to 2, 2 to 3, 3 to 3, 1 to 4),
+            ),
+        )
+        // Levels and qualities of one event apart from each other.
+        assertEquals(
+            listOf(fact(FactKind.MEASURES, "A2 B3 < −110/−118 dBm / < −18 dB")),
+            measures(
+                list("reportConfigToAddModList", report(1, node("eventA2", rsrp("a2-Threshold", 22))), report(2, node("eventA2", node("a2-Threshold", leaf("threshold-RSRQ", "4")))), report(3, node("eventA2", rsrp("a2-Threshold", 30)))),
+                measured(1 to 1, 1 to 2, 1 to 3),
+            ),
+        )
+        // Offsets with their sign, by RSRQ where that is compared; one carrier's conditions apart from the other's.
+        assertEquals(
+            listOf(fact(FactKind.MEASURES, "A3 B3 +2/−10 dB · A3 B7 +1.5 dB RSRQ · A6 B20 +3 dB")),
+            measures(
+                list("reportConfigToAddModList", report(1, node("eventA3", leaf("a3-Offset", "-20"))), report(2, node("eventA3", leaf("a3-Offset", "4"))), report(3, node("eventA3", leaf("a3-Offset", "3")), "rsrq"), report(4, node("eventA6-r10", leaf("a6-Offset-r10", "6")))),
+                measured(1 to 1, 1 to 2, 2 to 3, 3 to 4),
+            ),
+        )
+        // The search for a 5G cell: the carriers with the level each needs.
+        fun b1(id: Int, code: Int) = report(id, node("eventB1-NR-r15", node("b1-ThresholdNR-r15", leaf("nr-RSRP-r15", "$code"))))
+        assertEquals(listOf(fact(FactKind.LOOK_FOR_NR, "n3 > −105 dBm · n28 > −115 dBm")), measures(list("reportConfigToAddModList", b1(1, 51), b1(2, 41)), measured(4 to 1, 5 to 2)))
+        assertEquals(listOf(fact(FactKind.LOOK_FOR_NR, "n3/n28")), measures(list("reportConfigToAddModList", b1(1, 0)), measured(4 to 1, 5 to 1)))
+    }
+
+    @Test
+    fun idleLevelsAreAboveTheCellsOwnMinimum() {
+        val sim = MessageFacts()
+        val sib3 = node(
+            "sib3", node("cellReselectionServingFreqInfo", leaf("s-NonIntraSearch", "5"), leaf("threshServingLow", "2"), leaf("cellReselectionPriority", "5")),
+            node("intraFreqCellReselectionInfo", leaf("q-RxLevMin", "-60")),
+        )
+        fun broadcast(sib: AsnNode, pci: Int = 1) = sim.of(L3Message(1, 0, 1, L3Layer.LTE_RRC, false, "BCCH-DL-SCH", "System Information", null, pci, 1300, ByteArray(0))) { node("BCCH-DL-SCH-Message", sib) }
+        // Without the cell's SIB1 its minimum is unknown: SIB3's own is for neighbours.
+        assertEquals(listOf(fact(FactKind.OWN_PRIORITY, "5")), broadcast(sib3))
+        val sib1 = node("systemInformationBlockType1", node("cellAccessRelatedInfo"), node("cellSelectionInfo", leaf("q-RxLevMin", "-64")), node("nonCriticalExtension", node("cellSelectionInfo-v920", leaf("q-QualMin-r9", "-20"))))
+        sim.of(L3Message(1, 0, 1, L3Layer.LTE_RRC, false, "BCCH-DL-SCH", "System Information Block Type 1", null, 1, 1300, ByteArray(0))) { node("BCCH-DL-SCH-Message", sib1) }
+        assertEquals(listOf(fact(FactKind.OWN_PRIORITY, "5"), fact(FactKind.IDLE_SEARCH, "−118 dBm"), fact(FactKind.IDLE_LEAVE, "−124 dBm")), broadcast(sib3))
+        assertEquals("another cell", listOf(fact(FactKind.OWN_PRIORITY, "5")), broadcast(sib3, pci = 2))
+        // Rel-9's values for level and quality take over; a quality threshold decides alone.
+        val later = node("sib3", *sib3.children.toTypedArray(), node("s-NonIntraSearch-v920", leaf("s-NonIntraSearchP-r9", "7"), leaf("s-NonIntraSearchQ-r9", "4")), leaf("threshServingLowQ-r9", "3"))
+        assertEquals(listOf(fact(FactKind.OWN_PRIORITY, "5"), fact(FactKind.IDLE_SEARCH, "−114 dBm / −16 dB"), fact(FactKind.IDLE_LEAVE, "−17 dB")), broadcast(later))
+        // 5G's SIB2, against its own SIB1.
+        fun nr(name: String, tree: AsnNode) = sim.of(L3Message(1, 0, 1, L3Layer.NR_RRC, false, "BCCH-DL-SCH", name, null, 1, 156510, ByteArray(0))) { tree }
+        nr("SIB1", node("sib1", node("cellSelectionInfo", leaf("q-RxLevMin", "-59"))))
+        assertEquals(
+            listOf(fact(FactKind.OWN_PRIORITY, "6"), fact(FactKind.IDLE_SEARCH, "−112 dBm"), fact(FactKind.IDLE_LEAVE, "−108 dBm")),
+            nr("SIB2", node("SIB2", node("cellReselectionServingFreqInfo", leaf("s-NonIntraSearchP", "3"), leaf("threshServingLowP", "5"), leaf("cellReselectionPriority", "6")))),
+        )
+    }
+
+    @Test
+    fun carriersPastTheOldListsLimits() {
+        fun entry(vararg fields: AsnNode) = node("x", *fields)
+        // SIB5 as US and German cells send it: EARFCNs past 65535 and sub-priorities in parallel lists, and Rel-12's second list.
+        val sib5 = node(
+            "BCCH-DL-SCH-Message",
+            node(
+                "sib5",
+                list(
+                    "interFreqCarrierFreqList", entry(leaf("dl-CarrierFreq", "2850"), leaf("cellReselectionPriority", "6")), entry(leaf("dl-CarrierFreq", "65535"), leaf("cellReselectionPriority", "5")),
+                ),
+                node("lateNonCriticalExtension", node("nonCriticalExtension", list("interFreqCarrierFreqList-v9e0", entry(), entry(leaf("dl-CarrierFreq-v9e0", "66786"))))),
+                list("interFreqCarrierFreqListExt-r12", entry(leaf("dl-CarrierFreq-r12", "6400"), leaf("cellReselectionPriority-r12", "2")), entry(leaf("dl-CarrierFreq-r12", "1300"), leaf("cellReselectionPriority-r12", "6"))),
+                list("interFreqCarrierFreqList-v1310", entry(), entry(leaf("cellReselectionSubPriority-r13", "oDot2"))),
+                list("interFreqCarrierFreqListExt-v1310", entry(), entry(leaf("cellReselectionSubPriority-r13", "oDot4"))),
+            ),
+        )
+        assertEquals(listOf(fact(FactKind.LTE_CARRIERS, "B3 › B7 › B66 › B20")), facts(L3Layer.LTE_RRC, "System Information", sib5))
+        // The same in a release and in measurements, of which LTE has a second list too (IDs from 33).
+        val release = node(
+            "DL-DCCH-Message",
+            node(
+                "idleModeMobilityControlInfo",
+                list("freqPriorityListEUTRA", entry(leaf("carrierFreq", "65535"), leaf("cellReselectionPriority", "4")), entry(leaf("carrierFreq", "5035"), leaf("cellReselectionPriority", "0"))),
+                list("freqPriorityListExtEUTRA-r12", entry(leaf("carrierFreq-r12", "850"), leaf("cellReselectionPriority-r12", "3"))),
+            ),
+            node("idleModeMobilityControlInfo-v9e0", list("freqPriorityListEUTRA-v9e0", entry(leaf("carrierFreq-v9e0", "68711")), entry())),
+        )
+        assertEquals(listOf(fact(FactKind.PRIORITIES, "B71 › B2 › B12")), facts(L3Layer.LTE_RRC, "RRC Connection Release", release))
+        assertEquals(
+            listOf(fact(FactKind.REDIRECT, "B66 · 66786")),
+            facts(L3Layer.LTE_RRC, "RRC Connection Release", node("DL-DCCH-Message", node("redirectedCarrierInfo-v9e0", leaf("eutra-v9e0", "66786")))),
+        )
+        val sim = MessageFacts()
+        val config = node(
+            "measConfig",
+            list("measObjectToAddModList", entry(leaf("measObjectId", "1"), node("measObject", node("measObjectEUTRA", leaf("carrierFreq", "65535"))))),
+            list("measObjectToAddModList-v9e0", entry(node("measObjectEUTRA-v9e0", leaf("carrierFreq-v9e0", "66811")))),
+            list("reportConfigToAddModList", entry(leaf("reportConfigId", "30"), node("reportConfig", node("eventId", node("eventA3", leaf("a3-Offset", "4")))))),
+            list("measIdToAddModListExt-r12", entry(leaf("measId-v1250", "33"), leaf("measObjectId-r12", "1"), leaf("reportConfigId-r12", "30"))),
+        )
+        assertEquals(
+            listOf(fact(FactKind.MEASURES, "A3 B66 +2 dB")),
+            facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", node("DL-DCCH-Message", node("rrcConnectionReconfiguration-r8", config)), facts = sim),
+        )
+        val report = node(
+            "measResults", leaf("measId", "32"), leaf("measId-v1250", "33"), node("measResultPCell", leaf("rsrpResult", "40")),
+            node("measResultNeighCells", list("measResultListEUTRA", entry(leaf("physCellId", "7"), node("measResult", leaf("rsrpResult", "46"))))),
+        )
+        assertEquals(listOf(fact(FactKind.MEAS_A3, "B66 · PCI 7 −95 dBm", "−101 dBm")), facts(L3Layer.LTE_RRC, "Measurement Report", node("UL-DCCH-Message", report), facts = sim, uplink = true))
+        // Without the real channel anywhere, no number is made up.
+        val unknown = node("DL-DCCH-Message", node("mobilityControlInfo", leaf("targetPhysCellId", "7"), node("carrierFreq", leaf("dl-CarrierFreq", "65535"))))
+        assertEquals("LTE · PCI 7", facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", unknown).single().args.single())
+    }
+
+    @Test
+    fun accessBarringGoesByTheSetsInUse() {
+        fun sib1(vararg info: AsnNode, networks: Int = 1) = node(
+            "sib1",
+            node("cellAccessRelatedInfo", list("plmn-IdentityInfoList", node("x", list("plmn-IdentityList", *(1..networks).map { node("x", digits("mcc", "440"), digits("mnc", "0$it")) }.toTypedArray())))),
+            node("uac-BarringInfo", *info),
+        )
+        fun sets(vararg rates: String) = list("uac-BarringInfoSetList", *rates.map { node("x", leaf("uac-BarringFactor", it), leaf("uac-BarringTime", "s4")) }.toTypedArray())
+        fun category(number: Int, index: Int) = node("x", leaf("accessCategory", "$number"), leaf("uac-barringInfoSetIndex", "$index"))
+        fun barring(tree: AsnNode) = facts(L3Layer.NR_RRC, "SIB1", node("BCCH-DL-SCH-Message", tree)).filter { it.kind.name.startsWith("BARRING") }
+        // Sets no category points to say nothing (the third, a full bar), nor does an index past the last set.
+        assertEquals(
+            listOf(fact(FactKind.BARRING_SIGNALLING, "90"), fact(FactKind.BARRING_SMS, "90"), fact(FactKind.BARRING_DATA, "50")),
+            barring(sib1(list("uac-BarringForCommon", category(3, 1), category(6, 1), category(7, 2), category(4, 8)), sets("p90", "p50", "p00"))),
+        )
+        assertEquals(emptyList<MessageFact>(), barring(sib1(sets("p00"))))
+        assertEquals(listOf(fact(FactKind.BARRING_EMERGENCY)), barring(sib1(list("uac-BarringForCommon", category(2, 1)), sets("p00"))))
+        assertEquals(listOf(fact(FactKind.BARRING_ACCESS, "25")), barring(sib1(list("uac-BarringForCommon", category(3, 1), category(4, 1), category(6, 1), category(7, 1)), sets("p25"))))
+        // One of two networks has its own list: the common one is the other's.
+        val own = list("uac-BarringPerPLMN-List", node("x", leaf("plmn-IdentityIndex", "2"), node("uac-ACBarringListType", list("uac-ImplicitACBarringList", leaf("x", "8"), leaf("x", "2")))))
+        assertEquals(
+            listOf(fact(FactKind.BARRING_ACCESS, "440-02 · 50"), fact(FactKind.BARRING_DATA, "90")),
+            barring(sib1(list("uac-BarringForCommon", category(7, 1)), own, sets("p90", "p50"), networks = 2)),
+        )
+    }
+
+    @Test
+    fun aFiveGCellSaysItsBeamsAndWhomItServesAlone() {
+        fun network(mnc: String, vararg more: AsnNode) = node("x", list("plmn-IdentityList", node("x", digits("mcc", "001"), digits("mnc", mnc))), *more)
+        fun sib1(positions: AsnNode?, vararg networks: AsnNode) = facts(
+            L3Layer.NR_RRC, "SIB1",
+            node("BCCH-DL-SCH-Message", node("sib1", node("cellAccessRelatedInfo", list("plmn-IdentityInfoList", *networks)), *listOfNotNull(positions?.let { node("ssb-PositionsInBurst", *it.children.toTypedArray()) }).toTypedArray())),
+        ).filter { it.kind != FactKind.CELL && it.kind != FactKind.SHARED_NETWORK }
+        val area = leaf("trackingAreaCode", "00000c (24 bits)")
+        assertEquals(listOf(fact(FactKind.SSB_BEAMS, "6")), sib1(node("x", leaf("inOneGroup", "'11111100'B")), network("01", area)))
+        // Above 6 GHz SIB1 has one bitmap for all its groups; one beam is not worth a word.
+        assertEquals(listOf(fact(FactKind.SSB_BEAMS, "24")), sib1(node("x", leaf("inOneGroup", "'11110000'B"), leaf("groupPresence", "'11111100'B")), network("01", area)))
+        assertEquals(emptyList<MessageFact>(), sib1(node("x", leaf("inOneGroup", "'00010000'B")), network("01", area)))
+        assertEquals(listOf(fact(FactKind.NSA_ONLY)), sib1(null, network("01")))
+        assertEquals(listOf(fact(FactKind.NSA_ONLY_FOR, "001-02")), sib1(null, network("01", area), network("02")))
+        // A cell being added gives them in a bitmap of its range's size.
+        val sync = node("reconfigurationWithSync", node("spCellConfigCommon", leaf("physCellId", "748"), node("ssb-PositionsInBurst", leaf("longBitmap", "ff00000000000001 (64 bits)"))))
+        assertEquals(
+            listOf(fact(FactKind.NR_CELL, "PCI 748"), fact(FactKind.SSB_BEAMS, "9")),
+            facts(L3Layer.NR_RRC, "RRC Reconfiguration", node("DL-DCCH-Message", node("secondaryCellGroup", node("spCellConfig", sync)))),
+        )
+    }
+
+    @Test
+    fun registeringSaysWhereThePhoneComesFromAndWhatFailedToResume() {
+        fun status(lte: String, nr: String) = node("ueStatus", leaf("n1Mode", nr), leaf("s1Mode", lte))
+        assertEquals(
+            listOf(fact(FactKind.TAU_NEW_AREA), fact(FactKind.FROM_NR)),
+            facts(L3Layer.LTE_EMM, "Tracking Area Update Request", node("EMM", leaf("epsUpdateType", "0 (TA updating)"), status("registered", "registered")), uplink = true),
+        )
+        fun registration(type: String, lte: String) = facts(L3Layer.NR_MM, "Registration Request", node("5GMM", leaf("messageType", "0x41"), leaf("registrationType", type), status(lte, "registered")), uplink = true)
+        assertEquals(listOf(fact(FactKind.TAU_NEW_AREA), fact(FactKind.FROM_LTE)), registration("2 (mobility registration updating)", "registered"))
+        assertEquals(listOf(fact(FactKind.TAU_NEW_AREA)), registration("2 (mobility registration updating)", "not registered"))
+        assertEquals(listOf(fact(FactKind.REGISTRATION)), registration("1 (initial registration)", "registered"))
+        // Sessions left without data, with the reason where the network gives one.
+        val accept = node(
+            "5GMM", leaf("messageType", "0x4e"), leaf("pduSessionReactivationResult", "failed: 1, 5"),
+            list("pduSessionReactivationResultErrorCause", node("x", leaf("pduSessionIdentity", "5"), leaf("mmCause", "22 (congestion)"))),
+        )
+        assertEquals(listOf(fact(FactKind.SESSION_NOT_RESUMED, "1"), fact(FactKind.SESSION_NOT_RESUMED_BECAUSE, "5", "congestion")), facts(L3Layer.NR_MM, "Service Accept", accept))
+        assertEquals(emptyList<MessageFact>(), facts(L3Layer.NR_MM, "Service Accept", node("5GMM", leaf("messageType", "0x4e"), leaf("pduSessionReactivationResult", "none failed"))))
+        // How long to wait after a refusal, in each unit; "deactivated" means until the phone is switched off.
+        fun refused(timer: String) = facts(L3Layer.LTE_ESM, "PDN Connectivity Reject", node("ESM", leaf("esmCause", "26 (insufficient resources)"), leaf("t3396Value", timer))).drop(1)
+        assertEquals(listOf(fact(FactKind.RETRY, "30")), refused("30 min"))
+        assertEquals(listOf(fact(FactKind.RETRY_HOURS, "2")), refused("2 h"))
+        assertEquals(listOf(fact(FactKind.RETRY_SECONDS, "40")), refused("40 s"))
+        assertEquals(listOf(fact(FactKind.RETRY_OFF)), refused("deactivated"))
+        assertEquals(emptyList<MessageFact>(), refused("0 s"))
+        val session = node("5GSM", leaf("extendedProtocolDiscriminator", "5GS session management"), leaf("messageType", "0xc3"), leaf("smCause", "69 (insufficient resources for specific slice)"), leaf("backOffTimerValue", "12 min"))
+        assertEquals(listOf(fact(FactKind.REJECTED_BECAUSE, "insufficient resources for specific slice"), fact(FactKind.RETRY, "12")), facts(L3Layer.NR_SM, "PDU Session Establishment Reject", session))
+    }
+
+    @Test
+    fun aCellForStaffOnlyNamesTheNetwork() {
+        fun sib1(vararg use: String) = node(
+            "BCCH-DL-SCH-Message",
+            node(
+                "systemInformationBlockType1",
+                node(
+                    "cellAccessRelatedInfo",
+                    // The second network leaves out its MCC, the same as before it.
+                    list("plmn-IdentityList", *use.mapIndexed { index, value ->
+                        node("x", node("plmn-Identity", *listOfNotNull(digits("mcc", "440").takeIf { index == 0 }, digits("mnc", "1$index")).toTypedArray()), leaf("cellReservedForOperatorUse", value))
+                    }.toTypedArray()),
+                ),
+            ),
+        )
+        fun use(vararg values: String) = facts(L3Layer.LTE_RRC, "System Information Block Type 1", sib1(*values)).filter { it.kind.name.startsWith("OPERATOR") }
+        assertEquals(listOf(fact(FactKind.OPERATOR_ONLY_FOR, "440-11")), use("notReserved", "reserved"))
+        assertEquals(listOf(fact(FactKind.OPERATOR_ONLY)), use("reserved", "reserved"))
+        assertEquals(emptyList<MessageFact>(), use("notReserved", "notReserved"))
     }
 
     @Test
@@ -514,7 +809,7 @@ class MessageFactsTest {
                 node(
                     "x", leaf("rat-Type", "nr"),
                     node(
-                        "ue-CapabilityRAT-Container", leaf("accessStratumRelease", "rel17"),
+                        "ue-CapabilityRAT-Container", leaf("accessStratumRelease", "rel17"), node("ims-Parameters", node("ims-ParametersFRX-Diff", leaf("voiceOverNR", "supported"))),
                         list(
                             "supportedBandListNR",
                             node("x", leaf("bandNR", "78"), leaf("ue-PowerClass", "pc2")), node("x", leaf("bandNR", "1"), leaf("ue-PowerClass", "pc3")),
@@ -526,7 +821,7 @@ class MessageFactsTest {
             ),
         )
         assertEquals(
-            listOf(fact(FactKind.CAPS_SENT, "LTE Cat 20/18 · 5G Rel-17 · PC2 n78/n41 · PC1.5 n41 · EN-DC")),
+            listOf(fact(FactKind.CAPS_SENT, "LTE Cat 20/18 · 5G Rel-17 · VoNR · PC2 n78/n41 · PC1.5 n41 · EN-DC")),
             facts(L3Layer.NR_RRC, "UE Capability Information", answer, uplink = true),
         )
         val older = node("UL-DCCH-Message", list("ue-CapabilityRAT-ContainerList", node("x", leaf("rat-Type", "utra"), leaf("ueCapabilityRAT-Container", "4000")), node("x", leaf("rat-Type", "geran-cs")), node("x", leaf("rat-Type", "geran-ps"))))
@@ -636,6 +931,33 @@ class MessageFactsTest {
         // The 1024QAM table (Rel-15) overrides the 256QAM one beside it.
         val most = physical(node("cqi-ReportConfigPCell-v1250", leaf("altCQI-Table-r12", "allSubframes")), node("cqi-ReportConfig-v1530", leaf("altCQI-Table-1024QAM-r15", "allSubframes")))
         assertEquals(listOf(fact(FactKind.LTE_LINK, "↓1024QAM")), facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", most, facts = sim))
+        // The transmission mode, and four layers from the Rel-10 field beside the configuration.
+        val four = node(
+            "DL-DCCH-Message",
+            node(
+                "rrcConnectionReconfiguration-r8", node("radioResourceConfigDedicated", node("physicalConfigDedicated", node("antennaInfo-r10", node("explicitValue-r10", leaf("transmissionMode-r10", "tm9-v1020"))))),
+                node("nonCriticalExtension", node("antennaInfoDedicatedPCell-v10i0", leaf("maxLayersMIMO-r10", "fourLayers"))),
+            ),
+        )
+        assertEquals(listOf(fact(FactKind.LTE_LINK, "TM9 · ↓4×4")), facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", four, facts = sim))
+        // Secondary cells: the same settings with the carriers that have them, also where a later message changes a cell.
+        fun changed(index: Int, vararg more: AsnNode) = node("x", leaf("sCellIndex-r10", "$index"), node("radioResourceConfigDedicatedSCell-r10", node("physicalConfigDedicatedSCell-r10", *more)))
+        val table = node("cqi-ReportConfigSCell-v1250", leaf("altCQI-Table-r12", "allSubframes"))
+        facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", add, facts = sim)
+        val later = node("DL-DCCH-Message", list("sCellToAddModList-r10", changed(1, table, node("pusch-ConfigDedicatedSCell-v1430", node("enable256QAM-r14", node("setup")))), changed(2, table), changed(5, table)))
+        assertEquals(listOf(fact(FactKind.SCELL_LINK, "↓256QAM B7/B20/SCell 5 · ↑256QAM B7")), facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", later, facts = sim))
+        fun nrSecondary(index: Int, vararg up: AsnNode) = node(
+            "x", leaf("sCellIndex", "$index"),
+            node(
+                "sCellConfigDedicated", node("initialDownlinkBWP", node("pdsch-Config", node("setup", leaf("mcs-Table", "qam256")))),
+                *(if (up.isEmpty()) emptyArray() else arrayOf(node("uplinkConfig", node("initialUplinkBWP", node("pusch-Config", node("setup", *up)))))),
+            ),
+        )
+        facts(L3Layer.NR_RRC, "RRC Reconfiguration", nrAdd, facts = sim)
+        assertEquals(
+            listOf(fact(FactKind.SCELL_LINK, "↓256QAM n1/SCell 2 · ↑DFT-s-OFDM n1")),
+            facts(L3Layer.NR_RRC, "RRC Reconfiguration", node("DL-DCCH-Message", node("masterCellGroup", list("sCellToAddModList", nrSecondary(1, leaf("transformPrecoder", "enabled")), nrSecondary(2)))), facts = sim),
+        )
         // NR's uplink MCS table depends on the waveform: with DFT-s-OFDM the transform precoder table applies.
         fun uplink(vararg fields: AsnNode) = node("DL-DCCH-Message", node("masterCellGroup", node("spCellConfig", node("spCellConfigDedicated", node("uplinkConfig", node("initialUplinkBWP", node("pusch-Config", node("setup", *fields))))))))
         fun nrLink(vararg fields: AsnNode) = facts(L3Layer.NR_RRC, "RRC Reconfiguration", uplink(*fields), facts = sim)
@@ -1009,6 +1331,124 @@ class MessageFactsTest {
     }
 
     @Test
+    fun aDropNamesTheCellLost() {
+        val sim = MessageFacts()
+        fun lte(name: String, channel: String, tree: AsnNode, arfcn: Int?, pci: Int?) = sim.of(L3Message(1, 0, 1, L3Layer.LTE_RRC, true, channel, name, null, pci, arfcn, ByteArray(0))) { tree }
+        fun lost(pci: Int) = lte("RRC Connection Reestablishment Request", "UL-CCCH", node("UL-CCCH-Message", node("ue-Identity", leaf("physCellId", "$pci")), leaf("reestablishmentCause", "handoverFailure")), 1300, 9)
+        fun answered(arfcn: Int, pci: Int) = lte("RRC Connection Reconfiguration Complete", "UL-DCCH", node("UL-DCCH-Message"), arfcn, pci)
+        // The carrier is that of the cell's own messages, even with the failed target's in between; else only the PCI is known.
+        answered(6400, 40)
+        answered(1300, 37)
+        val told = lost(40)
+        assertEquals(listOf(fact(FactKind.DROP_HANDOVER), fact(FactKind.LOST_CELL, "B20 · PCI 40")), told)
+        assertEquals(listOf("LTE(6400/40) PCI 40"), cells(told))
+        assertEquals(fact(FactKind.LOST_CELL, "PCI 77"), lost(77).last())
+        // The 5G leg's own level when it failed.
+        val values = node("measResult", node("cellResults", node("resultsSSB-Cell", leaf("rsrp", "51"), leaf("rsrq", "63"))))
+        val failure = node("UL-DCCH-Message", leaf("failureType-r15", "randomAccessProblem"), list("measResultPerMOList", node("x", leaf("ssbFrequency", "372750"), node("measResultServingCell", leaf("physCellId", "214"), values))))
+        assertEquals(listOf(fact(FactKind.NR_LOST_RACH), fact(FactKind.LOST_LEVEL, "n3 · PCI 214 · −106 dBm −12 dB")), facts(L3Layer.LTE_RRC, "SCG Failure Information NR", failure, uplink = true))
+        // A stored drop's strongest neighbour, on any carrier; the count of logged measurements.
+        fun heard(pci: Int, level: Int) = node("x", leaf("physCellId", "$pci"), node("measResult", leaf("rsrpResult", "$level")))
+        val report = node(
+            "UL-DCCH-Message",
+            node(
+                "rlf-Report-r9", node("measResultLastServCell-r9", leaf("rsrpResult-r9", "23")),
+                node(
+                    "measResultNeighCells-r9",
+                    list("measResultListEUTRA-r9", node("x", leaf("carrierFreq-r9", "6200"), list("measResultList-r9", heard(438, 34))), node("x", leaf("carrierFreq-r9", "65535"), list("measResultList-r9", heard(5, 46), heard(6, 40)))),
+                ),
+                list("measResultListEUTRA-v9e0", node("x"), node("x", leaf("carrierFreq-v9e0", "66786"))),
+            ),
+            list("logMeasInfoList-r10", node("x"), node("x")),
+        )
+        assertEquals(
+            listOf(fact(FactKind.REPORT_DROP, "−118 dBm"), fact(FactKind.REPORT_NEIGHBOUR, "B66 · PCI 5 −95 dBm"), fact(FactKind.REPORT_LOGGED, "2")),
+            facts(L3Layer.LTE_RRC, "UE Information Response", report, uplink = true),
+        )
+        // A report nobody asks for is announced with every answer: said once, and again on the next connection.
+        val phone = MessageFacts()
+        val waiting = node("UL-DCCH-Message", leaf("rlf-InfoAvailable-r16", "true"))
+        fun complete(name: String) = facts(L3Layer.NR_RRC, name, waiting, facts = phone, uplink = true)
+        assertEquals(listOf(fact(FactKind.REPORT_WAITING_DROP)), complete("RRC Setup Complete"))
+        assertEquals(emptyList<MessageFact>(), complete("RRC Reconfiguration Complete"))
+        assertEquals(listOf(fact(FactKind.REPORT_WAITING_DROP)), complete("RRC Setup Complete"))
+    }
+
+    @Test
+    fun aCellsFurtherBandsNetworksAndLimits() {
+        // One carrier in several bands: 64 stands for a band past it, named in the later list.
+        val sib1 = node(
+            "systemInformationBlockType1", node("cellAccessRelatedInfo"), leaf("freqBandIndicator", "4"), list("multiBandInfoList", leaf("x", "10"), leaf("x", "64"), leaf("x", "4")),
+            node("nonCriticalExtension", list("multiBandInfoList-v9e0", node("x"), node("x", leaf("freqBandIndicator-v9e0", "66")), node("x"))),
+        )
+        assertEquals(listOf(fact(FactKind.CELL, "B4"), fact(FactKind.ALSO_BANDS, "B10/B66")), facts(L3Layer.LTE_RRC, "System Information Block Type 1", node("BCCH-DL-SCH-Message", sib1)))
+        val past = node("systemInformationBlockType1", node("cellAccessRelatedInfo"), leaf("freqBandIndicator", "64"), node("nonCriticalExtension", leaf("freqBandIndicator-v9e0", "71")))
+        assertEquals(listOf(fact(FactKind.CELL, "B71")), facts(L3Layer.LTE_RRC, "System Information Block Type 1", node("BCCH-DL-SCH-Message", past)))
+        val nr = node("sib1", node("frequencyInfoDL-SIB", list("frequencyBandList", node("x", leaf("freqBandIndicatorNR", "41")), node("x", leaf("freqBandIndicatorNR", "90")))), leaf("cellBarredNTN-r17", "notBarred"))
+        assertEquals(listOf(fact(FactKind.ALSO_BANDS, "n90"), fact(FactKind.SATELLITE)), facts(L3Layer.NR_RRC, "SIB1", node("BCCH-DL-SCH-Message", nr)).filter { it.kind != FactKind.CELL })
+        assertEquals(listOf(fact(FactKind.SATELLITE)), facts(L3Layer.NR_RRC, "SIB19", node("SIB19")))
+        // Private networks: one of its own by NID, a closed group of cells in a public one.
+        val own = node("snpn-r16", node("plmn-Identity-r16", digits("mcc", "999"), digits("mnc", "01")), list("nid-List-r16", leaf("x", "00000abcdef (44 bits)")))
+        val group = node("pni-npn-r16", node("plmn-Identity-r16", digits("mcc", "001"), digits("mnc", "01")), list("cag-IdentityList-r16", node("x", leaf("cag-Identity-r16", "00000011 (32 bits)"))))
+        val private = node("sib1", list("npn-IdentityInfoList-r16", node("x", list("npn-IdentityList-r16", node("x", own), node("x", group)))))
+        assertEquals(
+            listOf(fact(FactKind.PRIVATE_NETWORK, "999-01 · NID 00000ABCDEF, 001-01 · CAG 00000011")),
+            facts(L3Layer.NR_RRC, "SIB1", node("BCCH-DL-SCH-Message", private)).filter { it.kind != FactKind.CELL },
+        )
+        // A shared cell that limits one of its networks.
+        val sim = MessageFacts()
+        val networks = list("plmn-IdentityList", node("x", node("plmn-Identity", digits("mcc", "440"), digits("mnc", "10"))), node("x", node("plmn-Identity", digits("mnc", "93"))))
+        facts(L3Layer.LTE_RRC, "System Information Block Type 1", node("BCCH-DL-SCH-Message", node("systemInformationBlockType1", node("cellAccessRelatedInfo", networks))), facts = sim)
+        val limits = node("ac-BarringInfo-r12", leaf("ac-BarringForEmergency-r12", "false"), node("ac-BarringForMO-Signalling-r12", leaf("ac-BarringFactor", "p10")), node("ac-BarringForMO-Data-r12", leaf("ac-BarringFactor", "p95")))
+        assertEquals(
+            listOf(fact(FactKind.BARRING_DATA, "440-93 · 95"), fact(FactKind.BARRING_SIGNALLING, "440-93 · 10")),
+            facts(L3Layer.LTE_RRC, "System Information", node("BCCH-DL-SCH-Message", node("sib2", list("ac-BarringPerPLMN-List-r12", node("x", leaf("plmn-IdentityIndex-r12", "2"), limits)))), facts = sim),
+        )
+        // The phone's own change, on LTE and 5G.
+        assertEquals(
+            listOf(fact(FactKind.TAU_NEW_AREA), fact(FactKind.CAPS_CHANGED)),
+            facts(L3Layer.LTE_EMM, "Tracking Area Update Request", node("EMM", leaf("epsUpdateType", "0 (TA updating)"), leaf("ueRadioCapabilityInformationUpdateNeeded", "1")), uplink = true),
+        )
+        val changed = node("5GMM", leaf("messageType", "0x41"), leaf("registrationType", "2 (mobility registration updating)"), node("updateType", leaf("ngRanRadioCapabilityUpdate", "needed")))
+        assertEquals(listOf(fact(FactKind.TAU_NEW_AREA), fact(FactKind.CAPS_CHANGED)), facts(L3Layer.NR_MM, "Registration Request", changed, uplink = true))
+    }
+
+    @Test
+    fun positioningUssdAndWhatACallIsGiven() {
+        // LPP by itself and inside NAS: asked for a place, answered with one or with measurements for the network to work it out.
+        val place = node("ellipsoidPoint", leaf("latitudeSign", "north"), leaf("degreesLatitude", "4194304"), leaf("degreesLongitude", "4194304"))
+        fun answer(vararg fields: AsnNode) = node("LPP-Message", node("provideLocationInformation", *fields))
+        assertEquals(listOf(fact(FactKind.LOCATION_ASKED)), facts(L3Layer.LPP, "Request Location Information", node("LPP-Message")))
+        assertEquals(listOf(fact(FactKind.POSITION_SENT_AT, "45.00000° N, 90.00000° E")), facts(L3Layer.LPP, "Provide Location Information", answer(node("locationEstimate", place)), uplink = true))
+        assertEquals(listOf(fact(FactKind.POSITION_MEASURED)), facts(L3Layer.LPP, "Provide Location Information", answer(node("ecid-ProvideLocationInformation")), uplink = true))
+        val nas = node("EMM", leaf("genericMessageContainerType", "1 (LPP)"), node("genericMessageContainer", node("requestLocationInformation")))
+        assertEquals(listOf(fact(FactKind.LOCATION_ASKED)), facts(L3Layer.LTE_EMM, "Downlink Generic NAS Transport", nas))
+        // SUPL: the server's request, and the phone's position under ULP's names; the server's own is not the phone's.
+        assertEquals(listOf(fact(FactKind.LOCATION_ASKED)), facts(L3Layer.ULP, "SUPL INIT", node("ULP-PDU")))
+        val estimate = node("ULP-PDU", node("positionEstimate", leaf("latitudeSign", "south"), leaf("latitude", "4194304"), leaf("longitude", "-4194304")))
+        assertEquals(listOf(fact(FactKind.POSITION_SENT_AT, "45.00000° S, 90.00000° W")), facts(L3Layer.ULP, "SUPL POS INIT", estimate, uplink = true))
+        assertEquals(emptyList<MessageFact>(), facts(L3Layer.ULP, "SUPL END", estimate))
+        // USSD on 2G and 3G: process request (operation 59) with "*100#", in the GSM alphabet, and an answer in UCS-2.
+        fun facility(hex: String, name: String = "SS Register", layer: L3Layer = L3Layer.SS) = facts(layer, name, node("SS", leaf("facility", hex)))
+        assertEquals(listOf(fact(FactKind.USSD, "*100#")), facility("a112" + "020101" + "02013b" + "300a" + "04010f" + "0405" + "aa180c3602"))
+        assertEquals(listOf(fact(FactKind.USSD, "5 €")), facility("a216" + "020101" + "3011" + "02013b" + "300c" + "040148" + "0406" + "0035002020ac" + "0500", name = "SS Release Complete"))
+        // A caller's name beside an incoming call: 24.080's nameIndicator.
+        assertEquals(listOf(fact(FactKind.CALLER_NAME, "Test 123")), facility("a120" + "020100" + "020110" + "3018" + "810119" + "b413" + "a011" + "a00f" + "80010f" + "810108" + "8207" + "d4f29c0e8ac966", name = "Facility", layer = L3Layer.GSM_CC).take(1))
+        assertEquals(emptyList<MessageFact>(), facility("a10e0201000201103006810128840107", name = "Facility", layer = L3Layer.GSM_CC))
+        // A call's bearer with its rate, on LTE and 5G; a default bearer has none.
+        val bearer = node("ESM", node("epsQos", leaf("qci", "1"), leaf("gbrUplink", "53 Kbps"), leaf("gbrDownlink", "53 Kbps")))
+        assertEquals(listOf(fact(FactKind.VOICE_BEARER), fact(FactKind.GUARANTEED, "53 Kbps", "53 Kbps")), facts(L3Layer.LTE_ESM, "Activate Dedicated EPS Bearer Context Request", bearer))
+        val free = node("ESM", node("newEpsQos", leaf("qci", "9"), leaf("gbrUplink", "0 Kbps"), leaf("gbrDownlink", "0 Kbps")))
+        assertEquals(listOf(fact(FactKind.BEARER_QCI, "9")), facts(L3Layer.LTE_ESM, "Modify EPS Bearer Context Request", free))
+        // EVS with the widest audio band agreed; why a call was given up.
+        fun sip(text: String) = MessageFacts().of(L3Message(1, 0, 1, L3Layer.SIP, false, null, "SIP", null, null, null, text.toByteArray())) { null }
+        fun evs(more: String) = sip("SIP/2.0 200 OK\r\nCSeq: 1 INVITE\r\n\r\nm=audio 6000 RTP/AVP 126\r\na=rtpmap:126 EVS/16000/1\r\n$more").last()
+        assertEquals(fact(FactKind.CODEC_HD, "EVS SWB"), evs("a=fmtp:126 br=5.9-24.4;bw=nb-swb;max-red=0\r\n"))
+        assertEquals(fact(FactKind.CODEC_HD, "EVS"), evs("a=fmtp:126 br=5.9-24.4\r\n"))
+        assertEquals(listOf(fact(FactKind.CALL_CANCEL_REASON, "Call completed elsewhere")), sip("CANCEL sip:a SIP/2.0\r\nCSeq: 1 CANCEL\r\nReason: SIP;cause=200;text=\"Call completed elsewhere\"\r\n"))
+    }
+
+    @Test
     fun aDropSaysHowItEnded() {
         val nothing = node("DL-CCCH-Message")
         assertEquals(listOf(fact(FactKind.REESTABLISHED)), facts(L3Layer.LTE_RRC, "RRC Connection Reestablishment", nothing))
@@ -1028,6 +1468,104 @@ class MessageFactsTest {
     }
 
     @Test
+    fun aPublicWarningIsReadOnceAllItsPartsAreSeen() {
+        fun written(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
+        // CB data: the number of pages, each 82 octets filled with carriage returns, then how many are used.
+        fun page(content: ByteArray, fill: ByteArray): ByteArray = generateSequence { fill.asList() }.flatten().take(82 - content.size).toList().let { content + it.toByteArray() } + content.size.toByte()
+        val warning = "Bandymas: įjungtos sirenos. Just a test!"
+        val whole = byteArrayOf(2) + page(warning.take(20).toByteArray(Charsets.UTF_16BE), byteArrayOf(0, 13)) + page(warning.drop(20).toByteArray(Charsets.UTF_16BE), byteArrayOf(0, 13))
+        fun part(number: Int, from: Int, to: Int, coding: String? = null, identifier: Int = 4371, serial: Int = 0x4060) = node(
+            "BCCH-DL-SCH-Message",
+            node(
+                "sib12-v920", leaf("messageIdentifier-r9", bits(identifier.toLong(), 16)), leaf("serialNumber-r9", bits(serial.toLong(), 16)),
+                leaf("warningMessageSegmentType-r9", if (to == whole.size) "lastSegment" else "notLastSegment"), leaf("warningMessageSegmentNumber-r9", "$number"),
+                leaf("warningMessageSegment-r9", written(whole.copyOfRange(from, to))), *listOfNotNull(coding?.let { leaf("dataCodingScheme-r9", it) }).toTypedArray(),
+            ),
+        )
+        val sim = MessageFacts()
+        fun heard(tree: AsnNode) = facts(L3Layer.LTE_RRC, "System Information", tree, facts = sim)
+        // The log begins in the middle; the first part, with the alphabet, completes the text, and later repeats keep it.
+        assertEquals(listOf(fact(FactKind.PUBLIC_WARNING_PART, "extreme alert", "2")), heard(part(1, 60, 120)))
+        assertEquals(listOf(fact(FactKind.PUBLIC_WARNING_PART, "extreme alert", "3")), heard(part(2, 120, whole.size)))
+        assertEquals(listOf(fact(FactKind.PUBLIC_WARNING_TEXT, "extreme alert", warning)), heard(part(0, 0, 60, coding = "59")))
+        assertEquals(listOf(fact(FactKind.PUBLIC_WARNING_TEXT, "extreme alert", warning)), heard(part(1, 60, 120)))
+        // A new serial number is another text.
+        assertEquals(listOf(fact(FactKind.PUBLIC_WARNING_PART, "extreme alert", "2")), heard(part(1, 60, 120, serial = 0x4070)))
+        // The GSM alphabet, 5G's block, and ETWS's short notification of the kind alone.
+        assertEquals("Test 123", PublicWarnings.text(byteArrayOf(1) + page(hex("d4f29c0e8ac966"), byteArrayOf(13)), 0x01))
+        val nr = node(
+            "SIB8", leaf("messageIdentifier", bits(4380, 16)), leaf("serialNumber", bits(1, 16)), leaf("warningMessageSegmentType", "lastSegment"), leaf("warningMessageSegmentNumber", "0"),
+            leaf("warningMessageSegment", written(whole)), leaf("dataCodingScheme", "48"),
+        )
+        assertEquals(listOf(fact(FactKind.PUBLIC_WARNING_TEXT, "test", warning)), facts(L3Layer.NR_RRC, "SIB8", nr))
+        assertEquals(listOf(fact(FactKind.PUBLIC_WARNING, "tsunami")), facts(L3Layer.LTE_RRC, "System Information", node("BCCH-DL-SCH-Message", node("sib10", leaf("warningType", "0380")))))
+        // An anonymous copy zeroes the text.
+        val zeroed = node("SIB8", leaf("messageIdentifier", bits(0, 16)), leaf("warningMessageSegmentNumber", "0"), leaf("warningMessageSegment", "0000"), leaf("dataCodingScheme", "00"))
+        assertEquals(emptyList<MessageFact>(), facts(L3Layer.NR_RRC, "SIB8", zeroed))
+    }
+
+    @Test
+    fun thePhoneGivesItselfAway() {
+        // A position in a measurement report: 23 and 24 bits of latitude and longitude.
+        fun report(latitude: String, longitude: String) = node(
+            "UL-DCCH-Message",
+            node(
+                "measResults", leaf("measId", "1"),
+                node("locationInfo-r10", node("locationCoordinates-r10", node("ellipsoidPointWithAltitude-r10", leaf("latitudeSign", "south"), leaf("degreesLatitude", latitude), leaf("degreesLongitude", longitude), leaf("altitude", "91")))),
+            ),
+        )
+        fun sent(tree: AsnNode) = facts(L3Layer.LTE_RRC, "Measurement Report", tree, uplink = true)
+        assertEquals(listOf(fact(FactKind.POSITION_SENT_AT, "45.00000° S, 90.00000° E")), sent(report("4194304", "4194304")))
+        // Zeroed in an anonymous copy; a fix's time without a place.
+        assertEquals(listOf(fact(FactKind.POSITION_SENT)), sent(report("0", "-8388608")))
+        assertEquals(emptyList<MessageFact>(), sent(node("UL-DCCH-Message", node("measResults", leaf("measId", "1"), node("locationInfo-r10", leaf("gnss-TOD-msec-r10", "2282153"))))))
+        // In an IMS registration, as a GML point.
+        fun register(point: String) = "REGISTER sip:ims.example.org SIP/2.0\r\nCSeq: 3 REGISTER\r\nContent-Type: application/pidf+xml\r\n\r\n<gs:Circle><gml:pos>$point</gml:pos></gs:Circle>\r\n"
+        fun registered(point: String) = MessageFacts().of(L3Message(1, 0, 1, L3Layer.SIP, true, null, "REGISTER", null, null, null, register(point).toByteArray())) { null }
+        assertEquals(listOf(fact(FactKind.IMS_REGISTER), fact(FactKind.POSITION_SENT_AT, "45.12346° N, 90.50000° W")), registered("45.123456 -90.5"))
+        assertEquals(listOf(fact(FactKind.IMS_REGISTER)), registered("0.0 0.0"))
+        // Identities given when asked; a first message with the IMSI itself is never ciphered.
+        fun answer(type: String) = node("EMM", node("mobileIdentity", leaf("type", type), leaf("digits", "001010000000001")))
+        assertEquals(listOf(fact(FactKind.IMSI_GIVEN)), facts(L3Layer.LTE_EMM, "Identity Response", answer("IMSI"), uplink = true))
+        assertEquals(listOf(fact(FactKind.IMEI_GIVEN)), facts(L3Layer.GMM, "Identity Response", answer("IMEISV"), uplink = true))
+        assertEquals(emptyList<MessageFact>(), facts(L3Layer.GSM_MM, "Identity Response", answer("TMSI"), uplink = true))
+        fun nr(scheme: String) = node("5GMM", leaf("messageType", "0x5c"), node("mobileIdentity", leaf("type", "SUCI"), leaf("protectionScheme", scheme)))
+        assertEquals(listOf(fact(FactKind.SUCI_PLAIN)), facts(L3Layer.NR_MM, "Identity Response", nr("null scheme"), uplink = true))
+        assertEquals(emptyList<MessageFact>(), facts(L3Layer.NR_MM, "Identity Response", nr("ECIES profile A"), uplink = true))
+        val update = node("MM", leaf("locationUpdatingType", "0 (normal location updating)"), node("mobileIdentity", leaf("type", "IMSI")))
+        assertEquals(listOf(fact(FactKind.IMSI_SENT), fact(FactKind.TAU_NEW_AREA)), facts(L3Layer.GSM_MM, "Location Updating Request", update, uplink = true))
+        // The network forbids what a fake cell would ask for.
+        assertEquals(listOf(fact(FactKind.GSM_REDIRECT_FORBIDDEN)), facts(L3Layer.LTE_EMM, "Tracking Area Update Accept", node("EMM", leaf("networkPolicy", "1"))))
+    }
+
+    @Test
+    fun aCellThatWantsThePhoneForItselfOrOn2g() {
+        val sim = MessageFacts()
+        fun broadcast(name: String, tree: AsnNode) = sim.of(L3Message(1, 0, 1, L3Layer.LTE_RRC, false, "BCCH-DL-SCH", name, null, 1, 1300, ByteArray(0))) { node("BCCH-DL-SCH-Message", tree) }
+        fun gsm(rank: Int) = node("sib7", list("carrierFreqsInfoList", node("x", node("carrierFreqs", leaf("startingARFCN", "62"), leaf("bandIndicator", "dcs1800")), node("commonInfo", leaf("cellReselectionPriority", "$rank")))))
+        // Before the cell's own priority is known, nothing is claimed.
+        assertEquals(listOf(fact(FactKind.GSM_CARRIERS, "900")), broadcast("System Information", gsm(6)))
+        broadcast("System Information", node("sib3", node("cellReselectionServingFreqInfo", leaf("cellReselectionPriority", "5"))))
+        assertEquals(listOf(fact(FactKind.GSM_CARRIERS, "900"), fact(FactKind.GSM_ABOVE_LTE)), broadcast("System Information", gsm(6)))
+        assertEquals(listOf(fact(FactKind.GSM_CARRIERS, "900")), broadcast("System Information", gsm(1)))
+        // A log without channels and PCIs: another cell's priority is not this one's.
+        val blind = MessageFacts()
+        fun unnamed(name: String, tree: AsnNode) = facts(L3Layer.LTE_RRC, name, node("BCCH-DL-SCH-Message", tree), facts = blind)
+        fun named(cell: Long) = unnamed("System Information Block Type 1", node("systemInformationBlockType1", node("cellAccessRelatedInfo", leaf("cellIdentity", bits(cell, 28)))))
+        named(256)
+        unnamed("System Information", node("sib3", node("cellReselectionServingFreqInfo", leaf("cellReselectionPriority", "5"))))
+        assertEquals(listOf(fact(FactKind.GSM_CARRIERS, "900"), fact(FactKind.GSM_ABOVE_LTE)), unnamed("System Information", gsm(6)))
+        named(512)
+        assertEquals(listOf(fact(FactKind.GSM_CARRIERS, "900")), unnamed("System Information", gsm(6)))
+        fun sib1(vararg blocks: String) = node(
+            "systemInformationBlockType1", node("cellAccessRelatedInfo"),
+            list("schedulingInfoList", node("x", list("sib-MappingInfo")), node("x", list("sib-MappingInfo", *blocks.map { leaf("x", it) }.toTypedArray()))),
+        )
+        assertEquals(listOf(fact(FactKind.NO_NEIGHBOURS)), broadcast("System Information Block Type 1", sib1("sibType13-v920")))
+        assertEquals(emptyList<MessageFact>(), broadcast("System Information Block Type 1", sib1("sibType3")))
+    }
+
+    @Test
     fun sipFollowsTheCall() {
         fun sip(text: String, uplink: Boolean): List<MessageFact> {
             val parsed = com.efira.app.modem.SipText(text)
@@ -1041,6 +1579,7 @@ class MessageFactsTest {
         assertEquals(listOf(fact(FactKind.ANSWERED), fact(FactKind.CODEC_HD, "AMR-WB")), sip(answer, uplink = false))
         val registered = "SIP/2.0 200 OK\r\nCSeq: 2 REGISTER\r\nContact: <sip:x@[::1]:5060>;expires=3600;+g.3gpp.smsip\r\n"
         assertEquals(listOf(fact(FactKind.IMS_REGISTERED, "60")), sip(registered, uplink = false))
+        assertEquals(listOf(fact(FactKind.IMS_REGISTERED_ANY)), sip("SIP/2.0 200 OK\r\nCSeq: 2 REGISTER\r\n", uplink = false))
         assertEquals(listOf(fact(FactKind.CALL_END_REASON, "Normal call clearing")), sip("BYE sip:a SIP/2.0\r\nCSeq: 3 BYE\r\nReason: Q.850;cause=16;text=\"Normal call clearing\"\r\n", uplink = true))
         assertEquals(listOf(fact(FactKind.BUSY)), sip("SIP/2.0 486 Busy Here\r\nCSeq: 1 INVITE\r\n", uplink = false))
         // Call events beyond its start and end.
@@ -1115,6 +1654,8 @@ class MessageFactsTest {
         // A session request (both address families), UE policy delivery, the network's time.
         assertEquals(listOf(fact(FactKind.SESSION_REQUEST, "IPv4v6")), nr("2e 05 01 c1 ffff 93", sm = true))
         assertEquals(listOf(fact(FactKind.UE_POLICY)), nr("7e 00 68 05 0002 0001"))
+        // The same request returned undelivered, with the reason (5GMM cause 91).
+        assertEquals(listOf(fact(FactKind.REJECTED_BECAUSE, "DNN not supported or not subscribed in the slice")), nr("7e 00 68 01 0007 2e0501c1ffff93 12 05 58 5b"))
         assertEquals(listOf(fact(FactKind.NETWORK_TIME, "2026-11-21 09:51:39 UTC+1")), nr("7e 00 54 47 62 11 12 90 15 93 40"))
         // A session accepted with one of the two requested address families; the IMS signalling flow.
         assertEquals(
@@ -1159,6 +1700,7 @@ class MessageFactsTest {
         // away by its timing advance.
         val assignment = node("RR", leaf("assigns", "a TBF"), leaf("timingAdvance", "3"), node("iaRestOctets", node("egprsPacketUplinkAssignment", leaf("egprsChannelCodingCommand", "MCS-6"))))
         assertEquals(listOf(fact(FactKind.PACKET_CHANNEL, "↑ EDGE MCS-6"), fact(FactKind.TIMING_ADVANCE, "3", "1.7")), facts(L3Layer.GSM_RR, "Immediate Assignment", assignment))
+        assertEquals(listOf(fact(FactKind.TIMING_ADVANCE_NEAR, "0", "0.6")), facts(L3Layer.GSM_RR, "Physical Information", node("RR", leaf("timingAdvance", "0"))))
         val sim = MessageFacts()
         val down = node("RLC/MAC", leaf("timeslotAllocation", "4, 5, 6, 7"), leaf("egprsWindowSize", "512"))
         assertEquals(listOf(fact(FactKind.PACKET_CHANNEL, "↓ EDGE 4 TS")), facts(L3Layer.GSM_RMAC, "Packet Downlink Assignment", down, facts = sim))
@@ -1229,7 +1771,131 @@ class MessageFactsTest {
         assertEquals(listOf(fact(FactKind.CONGESTION)), umts("DL-DCCH", "3c06"))
         assertEquals(listOf(fact(FactKind.NO_CIPHERING, "RRC")), umts("DL-DCCH", "40800030003000"))
         // A CM Service Request inside an Initial Direct Transfer: an outgoing call.
-        assertEquals(listOf(fact(FactKind.CAUSE_VOICE)), umts("UL-DCCH", "14000000782920881a98cd104148808192a3b4c7c8"))
+        assertEquals(listOf(fact(FactKind.IMSI_SENT), fact(FactKind.CAUSE_VOICE)), umts("UL-DCCH", "14000000782920881a98cd104148808192a3b4c7c8"))
+    }
+
+    @Test
+    fun threeGMeasurementsAsTheirEvents() {
+        val sim = MessageFacts()
+        fun umts(name: String, tree: AsnNode) = sim.of(L3Message(1, 0, 1, L3Layer.UMTS_RRC, name == "Measurement Report", "DL-DCCH", name, null, 5, 10663, ByteArray(0))) { tree }
+        fun order(id: Int, vararg criteria: AsnNode) = umts("Measurement Control", node("DL-DCCH-Message", node("measurementControl", leaf("measurementIdentity", "$id"), node("measurementCommand", node("setup", *criteria)))))
+        // Thresholds: from −24 up Ec/N0, below RSCP; ranges in half dB; the traffic volume's event is a value.
+        assertEquals(
+            listOf(fact(FactKind.MEASURES, "2d < −105 dBm · 2f > −102 dBm")),
+            order(1, node("interFrequencyMeasurement", list("interFreqEventList", node("x", node("event2d", leaf("usedFreqThreshold", "-105"))), node("x", node("event2f", leaf("usedFreqThreshold", "-102")))))),
+        )
+        assertEquals(
+            listOf(fact(FactKind.MEASURES, "1a 4 dB · 1b 6 dB · 1f < −16 dB")),
+            order(
+                2,
+                list(
+                    "eventCriteriaList", node("x", node("event", node("e1a", leaf("reportingRange", "8")))), node("x", node("event", node("e1b", leaf("reportingRange", "12")))),
+                    node("x", node("event", node("e1f", leaf("thresholdUsedFrequency", "-16")))),
+                ),
+            ),
+        )
+        assertEquals(listOf(fact(FactKind.MEASURES, "4a > 512 B · 4b < 2 kB")), order(3, list("transChCriteriaList", node("x", leaf("eventID", "e4a"), leaf("reportingThreshold", "th512")), node("x", leaf("eventID", "e4b"), leaf("reportingThreshold", "th2k")))))
+        assertEquals(listOf(fact(FactKind.MEASURES, "6a > 23 dBm · 6d")), order(4, list("ue-InternalEventParamList", node("x", node("event6a", leaf("transmittedPowerThreshold", "23"))), node("x", node("event6d")))))
+        fun report(id: Int, results: AsnNode?, vararg more: AsnNode) =
+            umts("Measurement Report", node("UL-DCCH-Message", node("measurementReport", *listOfNotNull(leaf("measurementIdentity", "$id"), *more, results?.let { node("eventResults", it) }).toTypedArray())))
+        fun cell(code: Int, level: Int, quality: Int) =
+            node("x", node("modeSpecificInfo", node("fdd", node("primaryCPICH-Info", leaf("primaryScramblingCode", "$code")), leaf("cpich-Ec-N0", "$quality"), leaf("cpich-RSCP", "$level"))))
+        val heard = node("measuredResults", list("intraFreqMeasuredResultsList", cell(172, 18, 31), cell(9, 30, 37)))
+        fun about(event: String, code: Int) = node("intraFreqEventResults", leaf("eventID", event), node("cellMeasurementEventResults", list("fdd", node("x", leaf("primaryScramblingCode", "$code")))))
+        // The event's cell with its values from the same report; RSCP 18 is −98 dBm, Ec/N0 31 is −9 dB.
+        val joins = report(2, about("e1a", 172), heard)
+        assertEquals(listOf(fact(FactKind.MEAS_1A, "PSC 172 −98 dBm −9 dB")), joins)
+        assertEquals(listOf("WCDMA(10663/172 -98) PSC 172"), cells(joins))
+        assertEquals(listOf(fact(FactKind.MEAS_1D, "PSC 9 −86 dBm −6 dB")), report(2, about("e1d", 9), heard))
+        // Events of the cell itself, by the threshold ordered; without the order in the log, in words.
+        assertEquals(listOf(fact(FactKind.SIGNAL_BELOW, "2d", "−105 dBm")), report(1, node("interFreqEventResults", leaf("eventID", "e2d"))))
+        assertEquals(listOf(fact(FactKind.SIGNAL_ABOVE, "2f", "−102 dBm")), report(1, node("interFreqEventResults", leaf("eventID", "e2f"))))
+        assertEquals(listOf(fact(FactKind.SIGNAL_WEAK, "2d")), report(9, node("interFreqEventResults", leaf("eventID", "e2d"))))
+        assertEquals(listOf(fact(FactKind.TRAFFIC_ABOVE, "512 B")), report(3, node("trafficVolumeEventResults", leaf("trafficVolumeEventIdentity", "e4a"))))
+        assertEquals(listOf(fact(FactKind.TRANSMIT_ABOVE, "23 dBm")), report(4, node("ue-InternalEventResults", node("event6a"))))
+        assertEquals(listOf(fact(FactKind.TRANSMIT_FULL)), report(4, node("ue-InternalEventResults", node("event6d"))))
+        // Periodic: the cells heard. LTE found from 3G is in an extension of the report.
+        assertEquals(listOf(fact(FactKind.MEAS, "PSC 172 −98 dBm −9 dB, PSC 9 −86 dBm −6 dB")), report(5, null, heard))
+        val lte = node("eutra-EventResults", leaf("eventID", "e3c"), list("eutra-EventResultsList", node("x", leaf("earfcn", "1850"), list("reportedCells", leaf("x", "450")))))
+        assertEquals(listOf(fact(FactKind.MEAS_3C, "B3 · PCI 450")), report(6, null, lte))
+        // Compressed mode, told once; the end of a measurement; a new connection forgets the orders.
+        fun pattern(status: String) = node("DL-DCCH-Message", list("tgp-SequenceList", node("x", leaf("tgpsi", "1"), node("tgps-Status", node(status)))))
+        assertEquals(listOf(fact(FactKind.GAPS_ON_ANY)), umts("Physical Channel Reconfiguration", pattern("activate")))
+        assertEquals(emptyList<MessageFact>(), umts("Physical Channel Reconfiguration", pattern("activate")))
+        assertEquals(listOf(fact(FactKind.GAPS_OFF)), umts("Physical Channel Reconfiguration", pattern("deactivate")))
+        assertEquals(
+            listOf(fact(FactKind.MEASURES_OFF, "2d · 2f")),
+            umts("Measurement Control", node("DL-DCCH-Message", node("measurementControl", leaf("measurementIdentity", "1"), node("measurementCommand", node("release"))))),
+        )
+        umts("RRC Connection Request", node("UL-CCCH-Message"))
+        assertEquals(listOf(fact(FactKind.MEAS, "4a")), report(3, node("trafficVolumeEventResults", leaf("trafficVolumeEventIdentity", "e4a"))))
+    }
+
+    @Test
+    fun threeGsBroadcastAndCapabilities() {
+        fun umts(name: String, tree: AsnNode) = facts(L3Layer.UMTS_RRC, name, tree)
+        assertEquals(listOf(fact(FactKind.PERIODIC_UPDATE_HOURS, "6")), umts("SysInfoType 1", node("SysInfoType1", list("cn-DomainSysInfoList", node("x", node("cn-Type", node("gsm-MAP", leaf("t3212", "360 min"))))))))
+        assertEquals(
+            listOf(fact(FactKind.CAMP_LEVEL, "−115"), fact(FactKind.CELL_UPLINK_POWER, "24")),
+            umts("SysInfoType 3", node("SysInfoType3", node("cellSelectReselectInfo", leaf("q-RxlevMin", "-58"), leaf("maxAllowedUL-TX-Power", "24")))),
+        )
+        assertEquals(
+            listOf(fact(FactKind.REFERENCE_POWER, "33"), fact(FactKind.HSPA_CELL, "HSDPA/HSUPA")),
+            umts("SysInfoType 5", node("SysInfoType5", leaf("primaryCPICH-TX-Power", "33"), leaf("hsdpa-CellIndicator", "hsdpa-CapableCell"), leaf("edch-CellIndicator", "edch-CapableCell"))),
+        )
+        // Blocks inside a BCH message, and one that ended in it after several.
+        fun block(type: String, data: AsnNode) = node("x", leaf("sib-Type", type), node("sib-Data-variable", data))
+        val bch = node(
+            "BCCH-BCH-Message", list("completeSIB-List", block("systemInformationBlockType7", leaf("ul-Interference", "-103"))),
+            node("assembledSystemInformation", node("systemInformationBlockType5", leaf("pieces", "3"), leaf("primaryCPICH-TX-Power", "30"))),
+        )
+        assertEquals(listOf(fact(FactKind.UPLINK_NOISE, "−103"), fact(FactKind.REFERENCE_POWER, "30")), umts("System Information-BCH", bch))
+        // Shared networks: without an MCC of their own they have the master block's, and that one itself may be left out.
+        fun mib(own: String) = node(
+            "MasterInformationBlock", node("plmn-Identity", digits("mcc", "001"), digits("mnc", "01")),
+            node("multiplePLMN-List", leaf("mibPLMN-Identity", own), list("multiplePLMNs", node("x", digits("mnc", "02")), node("x", digits("mcc", "999"), digits("mnc", "03")))),
+        )
+        assertEquals(listOf(fact(FactKind.CELL, "001-01"), fact(FactKind.SHARED_NETWORK, "001-01, 001-02, 999-03")), umts("MIB", mib("true")))
+        assertEquals(listOf(fact(FactKind.CELL, "001-01"), fact(FactKind.SHARED_NETWORK, "001-02, 999-03")), umts("MIB", mib("false")))
+        val phone = node("UL-DCCH-Message", leaf("hsdsch-physical-layer-category", "10"), leaf("hsdsch-physical-layer-category-ext2", "24"), leaf("edch-PhysicalLayerCategory", "6"), leaf("supportOfEUTRAFDD", "doesSupportEUTRAFDD"))
+        assertEquals(listOf(fact(FactKind.CAPS_SENT, "HSDPA Cat 24 · HSUPA Cat 6 · LTE")), umts("RRC Connection Setup Complete", phone))
+        assertEquals(listOf(fact(FactKind.UMTS_LINK, "↓64QAM")), umts("Radio Bearer Reconfiguration", node("DL-DCCH-Message", leaf("dl-64QAM-Configured", "true"))))
+    }
+
+    @Test
+    fun twoGsCellAndReports() {
+        fun gsm(name: String, vararg fields: AsnNode, arfcn: Int? = 62) = MessageFacts().of(L3Message(1, 0, 1, L3Layer.GSM_RR, null, null, name, null, null, arfcn, ByteArray(0))) { node("RR", *fields) }
+        val selection = node("cellSelectionParameters", leaf("msTxpwrMaxCch", "5"), leaf("rxlevAccessMin", "-106 dBm"))
+        assertEquals(listOf(fact(FactKind.CAMP_LEVEL, "−106"), fact(FactKind.CELL_UPLINK_POWER, "33"), fact(FactKind.PERIODIC_UPDATE_HOURS, "1")), gsm("System Information Type 3", selection, leaf("t3212", "60 min")))
+        assertEquals(listOf(fact(FactKind.CAMP_LEVEL, "−106"), fact(FactKind.CELL_UPLINK_POWER, "20")), gsm("System Information Type 4", selection, arfcn = 712))
+        assertEquals("the band is not known", listOf(fact(FactKind.CAMP_LEVEL, "−106")), gsm("System Information Type 4", selection, arfcn = null))
+        assertEquals(listOf(fact(FactKind.CELL_CHANNELS, "9, 48")), gsm("System Information Type 1", node("cellChannelDescription", leaf("count", "2"), leaf("arfcns", "9, 48"))))
+        assertEquals(listOf(fact(FactKind.GPRS_ONLY)), gsm("System Information Type 13", leaf("egprs", "not supported")))
+        // SI 2quater: several LTE channels at one priority, a bandwidth beside some; 3G's channels in an earlier part.
+        val quater = arrayOf(
+            node("servingCellPriority", leaf("geranPriority", "1")),
+            node("eutranParameters", leaf("eutranStart", "0"), node("[0]", leaf("earfcns", "1300, 6400 (6 RB)"), leaf("eutranPriority", "6")), node("[1]", leaf("earfcns", "3749"), leaf("eutranPriority", "4"))),
+        )
+        assertEquals(listOf(fact(FactKind.OWN_PRIORITY, "1"), fact(FactKind.LTE_CARRIERS, "B3/B20 › B8")), gsm("System Information Type 2quater", *quater))
+        // The same sent in pieces to a phone busy with data.
+        val pieces = node("RLC/MAC", node("assembledSystemInformation", node("BCCH", leaf("pieces", "2"), leaf("messageType", "0x07 (System Information Type 2quater)"), *quater)))
+        val busy = L3Message(1, 0, 1, L3Layer.GSM_RMAC, false, null, "Packet Serving Cell Data", null, null, null, ByteArray(0)).with(null, null, emptyList(), listOf(JoinedBlock("BCCH", ByteArray(1), 2)))
+        assertEquals(listOf(fact(FactKind.OWN_PRIORITY, "1"), fact(FactKind.LTE_CARRIERS, "B3/B20 › B8")), MessageFacts().of(busy) { pieces })
+        assertEquals(listOf(fact(FactKind.UMTS_CARRIERS, "B1")), gsm("System Information Type 2quater", list("utranFdd", node("x", leaf("uarfcn", "10688"), leaf("scramblingCodes", "54")))))
+        // A report in a call: BSIC in its two colour codes. A serving cell not measured is left out.
+        fun report(valid: String) = gsm(
+            "Measurement Report",
+            node(
+                "measurementResults", leaf("measValid", valid), leaf("rxlevFullServingCell", "-81 dBm"), leaf("rxqualFullServingCell", "0"), leaf("neighbours", "3"),
+                node("neighbour1", leaf("rxlev", "-78 dBm"), leaf("bsic", "65")), node("neighbour2", leaf("rxlev", "-91 dBm"), leaf("bsic", "40")), node("neighbour3", leaf("rxlev", "-95 dBm"), leaf("bsic", "12")),
+            ),
+        )
+        assertEquals(listOf(fact(FactKind.MEAS, "−81 dBm · RxQual 0 · BSIC 65 −78 dBm, BSIC 40 −91 dBm +1")), report("valid"))
+        assertEquals(listOf("GSM(-1/53 -78) BSIC 65", "GSM(-1/32 -91) BSIC 40", "GSM(-1/10 -95) BSIC 12"), cells(report("valid")))
+        assertEquals(listOf(fact(FactKind.MEAS, "BSIC 65 −78 dBm, BSIC 40 −91 dBm +1")), report("not valid"))
+        // What an accept on 2G and 3G adds.
+        val accept = node("GMM", leaf("periodicRaUpdateTimer", "54 min"), list("equivalentPlmns", leaf("x", "262-03"), leaf("x", "262-07")))
+        assertEquals(listOf(fact(FactKind.EQUIVALENT_NETWORKS, "262-03, 262-07"), fact(FactKind.PERIODIC_UPDATE, "54")), facts(L3Layer.GMM, "Routing Area Update Accept", accept))
     }
 
     @Test

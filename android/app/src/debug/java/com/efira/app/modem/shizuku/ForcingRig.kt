@@ -18,6 +18,7 @@ import kotlin.system.exitProcess
  *     types <slot> <GSM,WCDMA,LTE,NR>    allowed network types
  *     bands <slot> <LTE|NR|…> <3,7|all>  band lock, or its release
  *     channel <slot> <LTE|NR> <channel>  channel lock          free <slot>   release every lock
+ *     channel <slot> <GSM|WCDMA> <6,77>  the same for 2G and 3G; the SIM has to be on them already
  *     network <slot> <26201|auto>        manual network selection
  *     endc <slot> <on|off>               EN-DC                 restart <slot>   the modem, else the SIM's radio
  *     at <slot> <command>                AT command through the vendor's telephony ([OemAt])
@@ -129,6 +130,10 @@ object ForcingRig {
             }
             "channel" -> {
                 val rat = Rat.valueOf(args[2].uppercase())
+                if (rat == Rat.GSM || rat == Rat.WCDMA) {
+                    said(runBlocking { searches.lockOlder(sim, rat, args[3].split(',').map { it.trim().toInt() }, pcs1900 = false, known) })
+                    return println("the radio holds: " + runCatching { radio.searches(sim.subId).toString() }.getOrElse { "(${it.message})" })
+                }
                 val channel = args[3].toInt()
                 val band = (if (rat == Rat.LTE) com.efira.app.modem.qc.lteBandForEarfcn(channel) else com.efira.app.modem.qc.nrBandForArfcn(channel.toLong())) ?: error("no band for $channel")
                 said(runBlocking { searches.lockChannel(sim, rat, channel, band, pciAsked = false, known) })

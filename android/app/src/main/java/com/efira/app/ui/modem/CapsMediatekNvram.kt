@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.modem.ModemMonitor
+import com.efira.app.modem.SearchWords
 import com.efira.app.modem.mtk.MtkDatabase
 import com.efira.app.modem.mtk.MtkNvram
 import com.efira.app.modem.mtk.NvramBits
@@ -272,12 +273,12 @@ private fun ColumnScope.NvramIndexGate(nvram: MtkNvram, index: MtkNvram.Index?, 
     }
 }
 
-/** By name (without NVRAM_EF_ and _LID) or by number, decimal or 0x hex. */
+/** By the words of the name (without NVRAM_EF_ and _LID) or by number, decimal or 0x hex. */
 private fun filter(lids: List<NvramLid>, query: String): List<NvramLid> {
     val q = query.trim()
     if (q.isEmpty()) return lids
     val number = if (q.startsWith("0x", ignoreCase = true)) q.drop(2).toIntOrNull(16) else q.toIntOrNull()
-    return lids.filter { it.name.contains(q, ignoreCase = true) || (number != null && it.number == number) }
+    return lids.filter { SearchWords.inAny(q, it.name) || (number != null && it.number == number) }
 }
 
 @Composable
@@ -464,9 +465,8 @@ private fun ColumnScope.NvramRecordView(nvram: MtkNvram, database: MtkDatabase, 
     }
 }
 
-/** The field's name, its value's name or the database's note holds [query] (case ignored). */
-private fun NvramField.matches(query: String): Boolean =
-    name.contains(query, ignoreCase = true) || label.contains(query, ignoreCase = true) || note.contains(query, ignoreCase = true)
+/** The field's name, its value's name or the database's note holds each word of [query] (case ignored). */
+private fun NvramField.matches(query: String): Boolean = SearchWords.inAny(query, name, label, note)
 
 /**
  * How a field row edits: [changeable] it may change now, [kept] it never changes here (in a record that can), [pending]
