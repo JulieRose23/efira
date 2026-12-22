@@ -44,8 +44,8 @@ A mobile network monitor for Android that reads straight from the modem.
 own decoders.
 
 ```bash
-viewer/run.sh                            # JDK 21, Python 3, the Android SDK
-cd viewer && docker compose up --build   # or Docker
+docker run -p 127.0.0.1:8792:8792 ghcr.io/reyzzxx/efira-viewer
+viewer/run.sh      # or from source: JDK 21, Python 3, the Android SDK
 ```
 
 Then open http://127.0.0.1:8792/viewer. Details are in [`viewer/README.md`](viewer/README.md).

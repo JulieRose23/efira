@@ -1,10 +1,11 @@
-# cd viewer && docker compose up --build   → http://127.0.0.1:8792/viewer   (the first build takes several minutes)
+# cd viewer && docker compose up             → http://127.0.0.1:8792/viewer, the ready image from ghcr.io
+#              docker compose up --build     the same from this checkout (the first build takes several minutes)
 services:
   viewer:
+    image: ghcr.io/reyzzxx/efira-viewer
     build:
       context: ..
       dockerfile: viewer/Dockerfile
-    image: efira-viewer
     ports:
       - "127.0.0.1:8792:8792"
     restart: unless-stopped

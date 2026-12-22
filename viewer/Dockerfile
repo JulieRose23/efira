@@ -1,4 +1,5 @@
 # Efira Viewer in a container, built from this repository: the app's modem code, the viewer and the raw log readers.
+# Ready-made: ghcr.io/reyzzxx/efira-viewer (.github/workflows/viewer-image.yml). From source:
 #   cd viewer && docker compose up --build        → http://127.0.0.1:8792/viewer
 # (or from the root: docker build -f viewer/Dockerfile -t efira-viewer . && docker run -p 127.0.0.1:8792:8792 efira-viewer)
 
@@ -44,6 +45,10 @@ RUN cc -O2 -w -I android/modemd -I android/modemd/test/host -o efira-qdss viewer
     done
 
 FROM eclipse-temurin:21-jre
+LABEL org.opencontainers.image.title="Efira Viewer" \
+      org.opencontainers.image.source="https://github.com/reyzzxx/efira" \
+      org.opencontainers.image.description="Efira Viewer: modem logs in the browser, on your own computer" \
+      org.opencontainers.image.licenses="GPL-3.0-only"
 COPY --from=app /src/viewer/build/efira-mlog.jar /src/viewer/build/efira-raw.jar /app/
 COPY --from=readers /src/efira-qdss /src/efira-sdmread /src/efira-muxread /app/
 # In a container it listens on all its interfaces; compose.yaml publishes the port on the host's 127.0.0.1 only.
