@@ -2840,7 +2840,7 @@ object SdmDecode {
     }
 
     /** Per-antenna CSI-RS SINR (helper v52); same single-carrier guard as [csiSinr]. */
-    internal fun csiSinrRx(legs: List<NrLeg>, index: Int, sums: CsiSinrs): List<Double?>? = if (legs.size == 1 && index == 0) sums.perRx() else null
+    internal fun csiSinrRx(legs: List<NrLeg>, index: Int, sums: CsiSinrs): List<Double?>? = if (index == 0) sums.perRx() else null
 
     /** The rank each PHY carrier last reported (item 8's thirteenth word), scheduled or not. */
     fun nrCarrierRanks(p: Bytes): List<Int?> = (0 until 4).map { k -> p.u32(4 + 52 * k + 48).takeIf { it in 1..8 } }
