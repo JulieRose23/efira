@@ -450,8 +450,9 @@ private fun ModemPage(
     // still show, for signalling over Wi-Fi in flight mode.
     val unserved = sim != null && sim.primary == null && stale == null && !state.waiting && state.blocked == null
     // 0 = live, 1 = the kept reading.
+    val dimStale by services.settings.modemDimStale.state.collectAsStateWithLifecycle()
     val staleness = androidx.compose.animation.core.animateFloatAsState(
-        if (stale != null) 1f else 0f, androidx.compose.animation.core.tween(STALE_FADE_MS), label = "stale",
+        if (dimStale && stale != null) 1f else 0f, androidx.compose.animation.core.tween(STALE_FADE_MS), label = "stale",
     )
 
     val history = sim?.sim?.slot?.let { view?.history?.get(it) }.orEmpty()

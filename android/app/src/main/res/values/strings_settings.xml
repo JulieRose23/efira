@@ -23,6 +23,8 @@
     <string name="set_splash_hint">The logo draws itself when the app opens.</string>
     <string name="set_bar_button_right">Start button on the right</string>
     <string name="set_bar_button_right_hint">In the speed test and script bars, for the right thumb.</string>
+    <string name="set_dim_stale">Gray out when out of service</string>
+    <string name="set_dim_stale_hint">Dim and desaturate readings when stale or without service.</string>
 
     <!-- How the DIAG helper reads a Qualcomm modem with root (QualcommSource). -->
     <string name="set_diag_mode">DIAG reading</string>

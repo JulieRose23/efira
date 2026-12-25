@@ -191,6 +191,7 @@ class Settings(private val context: Context) {
     val mapSatelliteLabels: Stored<Boolean> = boolValue("mapSatelliteLabels", false)
     /** Map lines from the phone to the sites (from imported cell files) its cells are named after. */
     val modemOnMap: Stored<Boolean> = boolValue("modemOnMap", true)
+    val modemDimStale: Stored<Boolean> = boolValue("modemDimStale", true)
     /** Automatic download of new versions; off, the app only checks for them. */
     val autoUpdate: Stored<Boolean> = boolValue("autoUpdate", true)
     /** With root, installs a downloaded build right away rather than at the next start. Default off. */

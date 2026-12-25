@@ -61,6 +61,7 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
     val glassOn by settings.glass.collectAsStateWithLifecycle()
     val splashOn by settings.splashAnimation.state.collectAsStateWithLifecycle()
     val barButtonRight by settings.barButtonRight.state.collectAsStateWithLifecycle()
+    val dimStale by settings.modemDimStale.state.collectAsStateWithLifecycle()
     val locationAlways by settings.locationAlways.state.collectAsStateWithLifecycle()
     val keepScreenOn by settings.keepScreenOn.state.collectAsStateWithLifecycle()
     val shotButton by settings.screenshotButton.state.collectAsStateWithLifecycle()
@@ -130,6 +131,7 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                     // Takes effect at the next launch.
                     SwitchRow(stringResource(R.string.set_splash), stringResource(R.string.set_splash_hint), splashOn) { settings.splashAnimation.set(it) }
                     SwitchRow(stringResource(R.string.set_bar_button_right), stringResource(R.string.set_bar_button_right_hint), barButtonRight) { settings.barButtonRight.set(it) }
+        SwitchRow(stringResource(R.string.set_dim_stale), stringResource(R.string.set_dim_stale_hint), dimStale) { settings.modemDimStale.set(it) }
                 }
 
                 // Stored default for the map lines (the map's layer toggles are separate); hidden without files.
